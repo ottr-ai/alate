@@ -17,6 +17,7 @@ import { originCovers, withoutOrigin, withOwnText } from './web/dashboard.mjs';
 import { mergeLineSources, mergeNamedSources } from './lib/bundles.mjs';
 import { checkUpdates, cmpVer, initUpdates, isValidUpdateRecord, loadUpdates, rowErrorText } from './lib/updates.mjs';
 import { SHIPPED_REPO, SHIPPED_PIN, shippedSkills } from './lib/shipped.mjs';
+import { makeServerFixture } from './lib/server-fixture.mjs';
 
 // ALAT-191 digest regressions start
 {
@@ -687,57 +688,10 @@ delete serverEnv.ALATE_API_KEY;
 // ALATE_LAYER would flip the /health layers flag this suite asserts on; the true case
 // spawns its own server with the flag set.
 delete serverEnv.ALATE_LAYER;
-// Every server this suite starts dies with it. A failed assertion (a killed mutant) exits the
-// suite early; an untracked server would outlive it forever and hold the mutation runner's pipes.
-const servers = new Set();
-// detached: the server leads its own POSIX process group, so teardown can kill its whole
-// tree (provision grandchildren included). All pipes: the child inherits no fd of this
-// process, so a stray server cannot keep the mutation runner's output pipes open; the tap
-// keeps server stderr as visible as the old inherited fd was.
-const spawnServer = (args, env = serverEnv) => {
-  const p = spawn(process.execPath, [join(repoRoot, 'server.ts'), ...args], {
-    cwd: repoRoot, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32',
-  });
-  p.stderr.on('data', chunk => process.stderr.write(chunk));
-  servers.add(p);
-  p.once('exit', () => servers.delete(p));
-  return p;
-};
-const alive = p => p.exitCode === null && p.signalCode === null;
-// Signals the whole group; the direct p.kill() fallback is Windows, where groups are not
-// addressable and a SIGTERM cannot be ignored in the first place.
-const signalGroup = (p, signal) => {
-  if (process.platform === 'win32') {
-    if (signal === 'SIGKILL') spawnSync('taskkill', ['/pid', String(p.pid), '/T', '/F']);
-    else p.kill(signal);
-    return;
-  }
-  try { process.kill(-p.pid, signal); } catch { /* the group is already gone */ }
-};
-const settled = (ps, ms) => new Promise(resolve => {
-  const pending = ps.filter(alive);
-  if (pending.length === 0) return resolve();
-  let left = pending.length;
-  const timer = setTimeout(() => resolve(), ms).unref();
-  for (const p of pending) p.once('close', () => { if (--left === 0) { clearTimeout(timer); resolve(); } });
-});
-const KILL_GRACE_MS = 2000; // generous for a loaded mutation worker; a healthy server exits in ms
-// SIGTERM the group, then SIGKILL whatever ignored it (a mutant can install a SIGTERM
-// handler). Resolves with the survivors, normally an empty list.
-const stopGroups = async ps => {
-  const first = ps.filter(alive);
-  for (const p of first) signalGroup(p, 'SIGTERM');
-  await settled(first, KILL_GRACE_MS);
-  const stubborn = first.filter(alive);
-  for (const p of stubborn) signalGroup(p, 'SIGKILL');
-  await settled(stubborn, KILL_GRACE_MS);
-  return stubborn.filter(alive);
-};
-const stopServer = p => stopGroups([p]);
-const stopAllServers = () => stopGroups([...servers]);
-// Synchronous best effort for exits that bypass the awaited teardown (errors thrown in
-// callbacks): SIGKILL is the only signal that is certain, and a grace period is impossible here.
-process.on('exit', () => { for (const p of servers) if (alive(p)) signalGroup(p, 'SIGKILL'); });
+// The server fixture (spawn, the detached process group, the group teardown, and the
+// runner-death stdin tie) lives in lib/server-fixture.mjs: the SIGKILL acceptance probe
+// child boots a server through the same code, so its proof covers the real fixture path.
+const { spawnServer, alive, stopServer, stopAllServers } = makeServerFixture({ serverPath: join(repoRoot, 'server.ts'), env: serverEnv });
 let child = spawnServer(['--port', '0', '--config', join(tmp, 'server-config.json'), '--interval', '1', '--db', stateFile]);
 
 const waitFor = async (fn, ms) => {
@@ -745,6 +699,17 @@ const waitFor = async (fn, ms) => {
   for (;;) {
     if (await fn()) return;
     assert.ok(Date.now() < end, 'waitFor timed out');
+    await new Promise(r => setTimeout(r, 100));
+  }
+};
+
+// True once `pid` is gone (ESRCH) within `ms`; a poll, because an exited grandchild stays
+// a zombie until init reaps it.
+const goneWithin = async (pid, ms) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    try { process.kill(pid, 0); } catch (err) { return err.code === 'ESRCH'; }
+    if (Date.now() >= end) return false;
     await new Promise(r => setTimeout(r, 100));
   }
 };
@@ -10039,6 +10004,48 @@ exit 0
     assert.deepEqual(outcome.left, [], 'the SIGTERM-ignoring server did not survive teardown');
     assert.throws(() => process.kill(IGN.pid, 0), err => err.code === 'ESRCH', 'no server process is left behind');
     assert.equal(IGN.signalCode, 'SIGKILL', 'SIGTERM was ignored; only the SIGKILL escalation stopped the server');
+  }
+
+  // Acceptance (ALAT-219): a runner that dies without cleanup must leave no server. The
+  // probe child boots a server through the shared fixture; this test SIGKILLs the probe
+  // the way a Stryker hang timeout kills the runner, and requires the server process to
+  // be gone within a few seconds. The finally does not fake the proof: on a red run it
+  // only kills the leaked server, so the suite still leaves nothing behind.
+  {
+    const probeCfg = join(tmp, 'server-config-sigkill.json');
+    writeFileSync(probeCfg, JSON.stringify({ apiKey: null }));
+    const probe = spawn(process.execPath, [join(repoRoot, 'lib', 'server-fixture-probe.mjs'), probeCfg, join(tmp, 'state-sigkill.db')], { stdio: ['pipe', 'pipe', 'pipe'], env: serverEnv });
+    let probeOut = '';
+    let serverPid;
+    probe.stdout.on('data', chunk => {
+      probeOut += chunk;
+      const m = /server-pid (\d+)/.exec(probeOut);
+      if (m) serverPid = +m[1];
+    });
+    probe.stderr.on('data', chunk => process.stderr.write(chunk));
+    try {
+      await waitFor(() => serverPid !== undefined, 30_000);
+      probe.kill('SIGKILL');
+      assert.ok(await goneWithin(serverPid, 5_000), `the server (${serverPid}) outlived its SIGKILLed test runner`);
+    } finally {
+      probe.kill('SIGKILL');
+      if (serverPid !== undefined) { try { process.kill(serverPid, 'SIGKILL'); } catch { /* already gone */ } }
+    }
+  }
+
+  // The graceful form of the same tie: the runner closes the server's stdin itself, and
+  // the server must exit without any signal.
+  {
+    const eofCfg = join(tmp, 'server-config-eof.json');
+    writeFileSync(eofCfg, JSON.stringify({ apiKey: null }));
+    const eof = spawnServer(['--port', '0', '--config', eofCfg, '--db', join(tmp, 'state-eof.db')]);
+    try {
+      await awaitStartup(eof);
+      eof.stdin.end();
+      assert.ok(await goneWithin(eof.pid, 5_000), `the server (${eof.pid}) stayed up after its stdin closed`);
+    } finally {
+      if (alive(eof)) await stopServer(eof);
+    }
   }
 
 } finally {

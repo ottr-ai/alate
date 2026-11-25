@@ -23,6 +23,29 @@ import { ensureEnvProxy } from './lib/env-proxy.mjs'
 // lib/env-proxy.mjs re-spawns once with NODE_USE_ENV_PROXY=1 (the image sets it).
 await ensureEnvProxy()
 
+// Test-fixture tie: the holder of our stdin pipe (lib/server-fixture.mjs) drops it exactly
+// when the test runner dies -- a Stryker hang timeout SIGKILLs the runner -- so stdin EOF
+// means the runner is gone and this server must not outlive it. Opt-in: a production
+// runner with no kept-open stdin (compose, systemd) would otherwise exit at once. When
+// this server leads its own process group (the fixture spawns it detached), the exit
+// takes the group with it, so a provision child mid-flight cannot outlive the server.
+if (process.argv.includes('--exit-when-stdin-closes')) {
+  const stdin = process.stdin
+  const exitOnStdinEnd = () => {
+    try {
+      process.kill(-process.pid, 0) // a group named by our pid exists only while we lead it
+      process.kill(-process.pid, 'SIGKILL')
+    } catch {
+      process.exit(0)
+    }
+  }
+  stdin.on('end', exitOnStdinEnd)
+  stdin.on('close', exitOnStdinEnd)
+  stdin.on('error', () => {}) // EPIPE and friends must not crash the exit path
+  stdin.resume()
+  if (stdin.readableEnded || stdin.destroyed) exitOnStdinEnd()
+}
+
 const repoRoot = import.meta.dirname
 const CONFIG_FILE = flagValue('--config') ?? join(repoRoot, 'server-config.json')
 const CAP = 200000
