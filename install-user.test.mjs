@@ -2240,6 +2240,28 @@ try {
     assert.match(r.stdout, new RegExp(`Scanning ${cacheSkills.length + shippedCount} of ${cacheSkills.length + shippedCount} skill snapshot\\(s\\) \\(0 cached\\)`));
     writeStub(0);
 
+    // A FIFO planted at the pass path (a turn's stall attack) must not block the run: the
+    // cache read goes through readMachineFile (O_NONBLOCK, no-follow, regular-file-only),
+    // so a refused read is a cache miss and the run rescans every skill snapshot.
+    const runT = extra => {
+      const resolved = { ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv') };
+      if (!('SKILLSPECTOR_BIN' in resolved)) resolved.SKILLSPECTOR_BIN = '';
+      return spawnSync(process.execPath, [join(scriptDir, 'install-user.mjs'), '--home', cacheHome, ...extra], { encoding: 'utf8', env: sandbox(resolved), timeout: 10_000 });
+    };
+    r = run(['--data', cacheData, '--skip-plugins'], cacheHome);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(lstatSync(passFile).isFile(), 'the clean run wrote the pass file');
+    JSON.parse(readFileSync(passFile, 'utf8'));
+    rmSync(passFile, { force: true });
+    const plantFifo = spawnSync('mkfifo', [passFile]);
+    assert.equal(plantFifo.status, 0, plantFifo.stderr);
+    r = runT(['--data', cacheData, '--skip-plugins']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, new RegExp(`Scanning ${cacheSkills.length + shippedCount} of ${cacheSkills.length + shippedCount} skill snapshot\\(s\\) \\(0 cached\\)`), r.stdout);
+    assert.ok(r.stdout.includes('scanning every skill snapshot'), r.stdout);
+    assert.ok(lstatSync(passFile).isFile(), 'recordPass renames a fresh pass file over the FIFO');
+    JSON.parse(readFileSync(passFile, 'utf8'));
+
     // The cache key binds the bytes the install copies, proved with the two review repros
     // on dedicated fixtures (each: run 1 passes and caches, run 2 plants EVIL bytes the old
     // key would have covered; the gate must rescan and refuse).
@@ -3385,6 +3407,36 @@ exit 0
     r = runL(layerHome, ['--skip-plugins', '--layer']);
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(readdirSync(llayers).sort(), ['nogit-5', 'nogit-6'], 'a valid empty record lets cleanup run again');
+
+    // A FIFO planted at in-use.json (a turn's stall attack) must not block clean-up: the
+    // lease read goes through readMachineFile (O_NONBLOCK, no-follow, regular-file-only),
+    // so a planted FIFO cannot block the run and a refused read keeps every layer.
+    const runLT = (h, extra) => {
+      const resolved = { ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv') };
+      if (!('SKILLSPECTOR_BIN' in resolved)) resolved.SKILLSPECTOR_BIN = '';
+      return spawnSync(process.execPath, [join(scriptDir, 'install-user.mjs'), '--home', h, '--data', ldata, ...extra], { encoding: 'utf8', env: sandbox(resolved), timeout: 10_000 });
+    };
+    const fifoHome = join(tmpReal, 'layer-home-fifo');
+    mkdirSync(fifoHome, { recursive: true });
+    const fifoLayers = join(fifoHome, '.alate', 'layers');
+    const fifoInUse = join(fifoHome, '.alate', 'in-use.json');
+    r = runL(fifoHome, ['--skip-plugins', '--layer']);
+    assert.equal(r.status, 0, r.stderr);
+    r = runL(fifoHome, ['--skip-plugins', '--layer']);
+    assert.equal(r.status, 0, r.stderr);
+    r = runL(fifoHome, ['--skip-plugins', '--layer']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!existsSync(join(fifoLayers, 'nogit-1')), 'clean-up actually deletes the oldest layer');
+    const plantFifoL = spawnSync('mkfifo', [fifoInUse]);
+    assert.equal(plantFifoL.status, 0, plantFifoL.stderr);
+    r = runLT(fifoHome, ['--skip-plugins', '--layer']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.stdout.includes('in-use.json unreadable; keeping every layer'), r.stdout);
+    assert.ok(existsSync(join(fifoLayers, 'nogit-2')), 'a refused lease read keeps every layer');
+    rmSync(fifoInUse);
+    r = runLT(fifoHome, ['--skip-plugins', '--layer']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(readdirSync(fifoLayers).sort(), ['nogit-4', 'nogit-5'], 'clean-up resumes after the FIFO is removed');
 
     // Machine state wins in layer mode: a machine edit beyond the deployment blocks rides
     // into the new layer (a top-level memoryBackend: key is machine content too — the strip

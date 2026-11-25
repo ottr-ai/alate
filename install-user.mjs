@@ -512,8 +512,10 @@ const hashSkillDir = dir => {
 // A missing file is just the first run. The read goes through readMachineFile: O_NOFOLLOW,
 // one regular single-link file — a link a turn planted at the cache in the shared home is
 // refused, never read, so the merge below cannot carry the pointed-at machine state (for
-// example the server config's apiKey and token) into the rewritten cache. Unreadable or
-// malformed means prove nothing: scan everything and rewrite the file fresh.
+// example the server config's apiKey and token) into the rewritten cache. The open is
+// O_NONBLOCK too, so a FIFO a turn planted at the path is refused instead of blocking the
+// run. Unreadable or malformed means prove nothing: scan everything and rewrite the file
+// fresh.
 /** @returns {Record<string, boolean>} */
 const readPasses = () => {
   let raw = null;
@@ -2629,10 +2631,13 @@ try {
       const inUsePath = join(base, 'in-use.json');
       let stopCleanup = false;
       try {
-        // lstat distinguishes an absent registry from an unreadable dangling symlink.
-        if (lstatSync(inUsePath, { throwIfNoEntry: false })) {
+        // The read goes through readMachineFile (O_NONBLOCK, no-follow, regular-file-only),
+        // so a planted FIFO cannot block the run and a refused read keeps every layer. The
+        // absent-vs-dangling distinction survives: null means absent, a dangling link throws.
+        const bytes = readMachineFile(layerHome, inUsePath);
+        if (bytes !== null) {
           /** @type {unknown} */
-          const inUse = JSON.parse(readFileSync(inUsePath, 'utf8'));
+          const inUse = JSON.parse(bytes.toString('utf8'));
           if (!inUse || typeof inUse !== 'object' || Array.isArray(inUse) ||
               !('layers' in inUse) || !Array.isArray(inUse.layers) ||
               !inUse.layers.every(lease => lease && typeof lease === 'object' && !Array.isArray(lease) &&
