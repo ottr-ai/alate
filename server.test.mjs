@@ -1793,6 +1793,70 @@ try {
     }
   }
 
+  // Provision deadline: a child that never exits (the audit's turn-planted FIFO at a
+  // bookkeeping read) must not hold the provision lock forever. While any provision child
+  // runs, /provision, /config, /api/import and editor writes answer 409, so the server
+  // must SIGTERM the child at its deadline, SIGKILL it after the grace period, store the
+  // killed run as a failure, and clear `running` so the next provision is accepted.
+  {
+    const home3 = join(tmp, 'srv3-home');
+    const tmp3 = join(tmp, 'srv3-tmp');
+    const cfg3 = join(tmp, 'srv3-config.json');
+    const db3 = join(tmp, 'srv3.db');
+    mkdirSync(home3, { recursive: true });
+    mkdirSync(tmp3, { recursive: true });
+    const env3 = { ...serverEnv, HOME: home3, USERPROFILE: home3, TMPDIR: tmp3, TEMP: tmp3, TMP: tmp3, ALATE_TEST_PROVISION_GATE: join(tmp3, 'provision-gate'), ALATE_TEST_SCRIPT_GATE: join(tmp3, 'script-gate'), ALATE_TEST_NO_RESULTS_FILE: join(tmp3, 'no-results-gate'), ALATE_TEST_CHILD_HANG: join(tmp3, 'child-hang-gate'), ALATE_TEST_CHILD_TIMEOUT_MS: '500' };
+    rmSync(cfg3, { force: true });
+    const p3 = spawnServer(['--port', '0', '--config', cfg3, '--db', db3], env3);
+    try {
+      const { key: key3, listen: listen3 } = await new Promise((resolve, reject) => {
+        let buf = '';
+        p3.stdout.on('data', chunk => {
+          buf += chunk;
+          const k = /alate API key: (\S+)\n/.exec(buf);
+          const l = /alate server on (http:\/\/127\.0\.0\.1:\d+)\n/.exec(buf);
+          if (k && l) resolve({ key: k[1], listen: l[1] });
+        });
+        p3.once('exit', code => reject(new Error(`deadline server exited early (${code})`)));
+        setTimeout(() => reject(new Error(`deadline server startup timeout: ${buf}`)), 10_000).unref();
+      });
+      const postJson3 = (path, payload, signal) => fetch(new URL(path, listen3), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key3}` }, body: JSON.stringify(payload), signal });
+      // Data validity does not matter while the hang gate swaps the sync.mjs child, but the
+      // follow-up run below provisions the same source for real, so it keeps the minimal
+      // path-source shape the other fixtures use.
+      const src3 = join(tmp3, 'deadline-src');
+      mkdirSync(join(src3, 'user', 'omp', 'agent'), { recursive: true });
+      mkdirSync(join(src3, 'projects'), { recursive: true });
+      writeFileSync(join(src3, 'deadline.md'), '---\ndescription: deadline rule\n---\n\nBody\n');
+      writeFileSync(join(src3, 'user', 'omp', 'agent', 'config.yml'), 'model: test\n');
+      writeFileSync(join(src3, 'projects', 'projects.json'), JSON.stringify({ contextFiles: [], projects: {} }));
+      assert.equal((await postJson3('/config', { path: src3 })).status, 200, 'the deadline server accepts its path source');
+      // While the hang gate exists, the sync.mjs child never exits. The POST must come back
+      // inside the deadline (SIGTERM at ALATE_TEST_CHILD_TIMEOUT_MS, SIGKILL 5 s later), the
+      // killed child must fail the run closed, and the lock must clear for the next run.
+      writeFileSync(env3.ALATE_TEST_CHILD_HANG, '');
+      const started = Date.now();
+      const r3 = await postJson3('/provision', {}, AbortSignal.timeout(30_000));
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed < 20_000, `the hung provision returned inside the deadline (${elapsed} ms)`);
+      assert.equal(r3.status, 200, 'the deadline kill answers /provision with a stored result, not a hang');
+      const body3 = await r3.json();
+      assert.equal(body3.ok, false, 'the timed-out run fails closed');
+      assert.equal(body3.results.length, 1, 'the null-code child stops the pipeline at sync.mjs');
+      assert.equal(body3.results[0].script, 'sync.mjs');
+      assert.equal(body3.results[0].code, null, 'the killed child reports a null code');
+      assert.match(body3.results[0].output, /deadline/, 'the stored output names the provision deadline');
+      // POST /provision returns { ok, results } only; the stored failures list is the
+      // provision state that /api/state serves.
+      const state3 = await (await fetch(new URL('/api/state', listen3), { headers: { Authorization: `Bearer ${key3}` } })).json();
+      assert.equal(state3.provision.failures[0].script, 'sync.mjs', 'the killed run is stored as a provision failure');
+      // The handler's finally cleared `running`: the second POST must be accepted, never 409.
+      rmSync(env3.ALATE_TEST_CHILD_HANG, { force: true });
+      const r3b = await postJson3('/provision', {}, AbortSignal.timeout(120_000));
+      assert.notEqual(r3b.status, 409, 'the provision lock cleared after the timed-out run');
+    } finally { await stopServer(p3); }
+  }
+
   // restore the repo source for later cases; a provision refreshes the update state
   await postJson('/config', { repo: origin }, true);
   r = await postJson('/provision', {}, true);

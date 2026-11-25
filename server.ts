@@ -26,6 +26,12 @@ const repoRoot = import.meta.dirname
 const CONFIG_FILE = flagValue('--config') ?? join(repoRoot, 'server-config.json')
 const CAP = 200000
 const SCRIPTS = ['sync.mjs', 'install-user.mjs', 'install-projects.mjs']
+// A provision child that never exits (the audit's turn-planted FIFO at a bookkeeping read)
+// would hold the provision lock forever, and /provision, /config, /api/import and editor
+// writes would answer 409 until restart. SIGTERM at the deadline, SIGKILL after the grace
+// period; the numbers are a gate decision, not a tuning knob.
+const PROVISION_CHILD_TIMEOUT_MS = 10 * 60 * 1000
+const PROVISION_CHILD_KILL_GRACE_MS = 5000
 const KNOWN_ROUTES = ['/health', '/config', '/provision', '/api/updates', '/api/updates/check', '/api/files', '/api/file', '/api/bundle', '/api/entry']
 const testChildEnvCapture = process.env.ALATE_TEST_CHILD_ENV
 // Test hook: a server that ignores SIGTERM exercises the test suite's teardown escalation;
@@ -183,7 +189,14 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       // so the git probe in install-user.mjs keeps its nogit fallback.
       const importedSha = copiedSource?.kind === 'repo' ? copiedSource.importedSha ?? '' : ''
       const commitArg = script === 'install-user.mjs' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(importedSha) ? ['--commit', importedSha] : []
-      const child = spawn(process.execPath, [join(repoRoot, script), '--data', dir, ...commitArg, ...(script === 'install-projects.mjs' && projectsRoot ? ['--root', projectsRoot] : [])], {
+      // Test seam, mirroring the ALATE_TEST_NO_RESULTS_FILE gate above: while the gate file
+      // exists, the child is a process that never exits, so the deadline below is exercised
+      // without hanging a real provisioning script.
+      const hangGate = process.env.ALATE_TEST_CHILD_HANG
+      const childArgs = hangGate && existsSync(hangGate)
+        ? ['-e', 'setInterval(() => {}, 3_600_000)']
+        : [join(repoRoot, script), '--data', dir, ...commitArg, ...(script === 'install-projects.mjs' && projectsRoot ? ['--root', projectsRoot] : [])]
+      const child = spawn(process.execPath, childArgs, {
         cwd: repoRoot,
         env,
       })
@@ -191,13 +204,38 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       let output = ''
       child.stdout.on('data', (d: Buffer) => { if (output.length < CAP + 1000) output += d })
       child.stderr.on('data', (d: Buffer) => { if (output.length < CAP + 1000) output += d })
+      // Audit (install-user.mjs:alate-bookkeeping-read:blocking-open-of-turn-planted-fifo):
+      // a turn-planted FIFO at a bookkeeping path could hang a provision child forever, and
+      // while any provision child runs, /provision, /config, /api/import and editor writes
+      // answer 409, so the deadlined kill is defense in depth: SIGTERM at the deadline,
+      // SIGKILL after the grace period. The killed child then closes with a null code and
+      // the run fails closed below, like any other killed child.
+      const childTimeoutMs = Number(process.env.ALATE_TEST_CHILD_TIMEOUT_MS) || PROVISION_CHILD_TIMEOUT_MS
+      let timedOut = false
+      let killGrace: NodeJS.Timeout | undefined
+      const deadline = setTimeout(() => {
+        timedOut = true
+        child.kill('SIGTERM')
+        killGrace = setTimeout(() => child.kill('SIGKILL'), PROVISION_CHILD_KILL_GRACE_MS)
+      }, childTimeoutMs)
       const { promise: closed, resolve, reject } = Promise.withResolvers<number | null>()
       child.on('close', code => resolve(code))
       child.on('error', reject)
-      const code = await closed
+      // The timers must not outlive the await: a spawn error rejects here, and an armed
+      // deadline would keep the event loop alive for its full span.
+      let code: number | null
+      try {
+        code = await closed
+      } finally {
+        clearTimeout(deadline)
+        clearTimeout(killGrace)
+      }
       const truncated = output.length > CAP
       const raw = truncated ? output.slice(0, CAP) : output
-      results.push({ script, code, output: redactSecrets(raw, dashToken()), truncated })
+      // The deadline line is server-generated (no child bytes, no secrets), so it is safe
+      // to append after the CAP truncation.
+      const stored = timedOut ? `${raw}\nprovision deadline: ${script} exceeded ${childTimeoutMs} ms; SIGTERM then SIGKILL sent` : raw
+      results.push({ script, code, output: redactSecrets(stored, dashToken()), truncated })
       // Merge per-item results by stable key; the worse status wins, and reports join.
       const parsed = readProvisionResults(resultsFile)
       if (parsed) {
