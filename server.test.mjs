@@ -691,7 +691,7 @@ delete serverEnv.ALATE_LAYER;
 // The server fixture (spawn, the detached process group, the group teardown, and the
 // runner-death stdin tie) lives in lib/server-fixture.mjs: the SIGKILL acceptance probe
 // child boots a server through the same code, so its proof covers the real fixture path.
-const { spawnServer, alive, stopServer, stopAllServers } = makeServerFixture({ serverPath: join(repoRoot, 'server.ts'), env: serverEnv });
+const { spawnServer, alive, signalGroup, stopServer, stopAllServers } = makeServerFixture({ serverPath: join(repoRoot, 'server.ts'), env: serverEnv });
 let child = spawnServer(['--port', '0', '--config', join(tmp, 'server-config.json'), '--interval', '1', '--db', stateFile]);
 
 const waitFor = async (fn, ms) => {
@@ -10075,19 +10075,31 @@ exit 0
   }
 
   // The opt-in edge: a server started without the flag (a production runner) must keep
-  // running when its stdin closes.
+  // running when its stdin closes. A supervisor owns the bare server: it is the parent
+  // tie when this suite dies mid-test, and its own process group lets teardown kill both.
   {
     const bareCfg = join(tmp, 'server-config-bare.json');
     writeFileSync(bareCfg, JSON.stringify({ apiKey: null }));
-    const bare = spawn(process.execPath, [join(repoRoot, 'server.ts'), '--port', '0', '--config', bareCfg, '--db', join(tmp, 'state-bare.db')], { stdio: ['pipe', 'pipe', 'pipe'], env: serverEnv });
+    const sup = spawn(process.execPath, [join(repoRoot, 'lib', 'server-bare-probe.mjs'), bareCfg, join(tmp, 'state-bare.db')], { stdio: ['pipe', 'pipe', 'pipe'], env: serverEnv, detached: process.platform !== 'win32' });
+    let supOut = '';
+    let serverPid;
+    sup.stdout.on('data', chunk => {
+      supOut += chunk;
+      const m = /server-pid (\d+)/.exec(supOut);
+      if (m) serverPid = +m[1];
+    });
+    sup.stderr.on('data', chunk => process.stderr.write(chunk));
     try {
-      await awaitStartup(bare);
-      bare.stdin.end();
-      await new Promise(r => setTimeout(r, 2_000));
-      assert.ok(alive(bare), `a flagless server (${bare.pid}) must not exit when its stdin closes`);
+      await waitFor(() => serverPid !== undefined, 30_000);
+      await waitFor(() => /server-alive (0|1)/.test(supOut), 10_000);
+      assert.equal(/server-alive (0|1)/.exec(supOut)[1], '1', `a flagless server (${serverPid}) must not exit when its stdin closes`);
     } finally {
-      if (alive(bare)) await stopServer(bare);
+      signalGroup(sup, 'SIGTERM');
+      if (alive(sup) && !(await goneWithin(sup.pid, 2_000))) signalGroup(sup, 'SIGKILL');
     }
+    // Cleanup verification on the success path; the finally already signaled both.
+    assert.ok(await goneWithin(serverPid, 5_000), `the bare server (${serverPid}) survived its supervisor's teardown`);
+    assert.ok(await goneWithin(sup.pid, 5_000), `the supervisor (${sup.pid}) survived its teardown`);
   }
 
 } finally {
