@@ -17,34 +17,20 @@ import { getTrustedPathSource, isGitWorkTree, isWritableDir, listStoredFiles, lo
 import type { StateDef } from './web/dashboard.mjs'
 import { checkUpdates, initUpdates, isValidUpdateRecord, loadUpdates } from './lib/updates.mjs'
 import { ensureEnvProxy } from './lib/env-proxy.mjs'
+import { watchParentDeath } from './lib/parent-death.mjs'
 
 // Node honors proxy env vars for fetch only with proxy support enabled: the built-in
 // http.setGlobalProxyFromEnv() (Node 24.14+) applies them in-process, and on 24.12-24.13
 // lib/env-proxy.mjs re-spawns once with NODE_USE_ENV_PROXY=1 (the image sets it).
 await ensureEnvProxy()
 
-// Test-fixture tie: the holder of our stdin pipe (lib/server-fixture.mjs) drops it exactly
-// when the test runner dies -- a Stryker hang timeout SIGKILLs the runner -- so stdin EOF
-// means the runner is gone and this server must not outlive it. Opt-in: a production
-// runner with no kept-open stdin (compose, systemd) would otherwise exit at once. When
-// this server leads its own process group (the fixture spawns it detached), the exit
-// takes the group with it, so a provision child mid-flight cannot outlive the server.
-if (process.argv.includes('--exit-when-stdin-closes')) {
-  const stdin = process.stdin
-  const exitOnStdinEnd = () => {
-    try {
-      process.kill(-process.pid, 0) // a group named by our pid exists only while we lead it
-      process.kill(-process.pid, 'SIGKILL')
-    } catch {
-      process.exit(0)
-    }
-  }
-  stdin.on('end', exitOnStdinEnd)
-  stdin.on('close', exitOnStdinEnd)
-  stdin.on('error', () => {}) // EPIPE and friends must not crash the exit path
-  stdin.resume()
-  if (stdin.readableEnded || stdin.destroyed) exitOnStdinEnd()
-}
+// Test-fixture tie: the fixture holds our stdin pipe and drops it exactly when the test
+// runner dies -- a Stryker hang timeout SIGKILLs the runner -- so stdin EOF means the
+// runner is gone and this server must not outlive it. The watch lives in
+// lib/parent-death.mjs, outside the server's mutate set: a Stryker StringLiteral mutant
+// over the flag here could silence the guard for a whole mutation run and let fixture
+// servers outlive their runner again.
+watchParentDeath()
 
 const repoRoot = import.meta.dirname
 const CONFIG_FILE = flagValue('--config') ?? join(repoRoot, 'server-config.json')

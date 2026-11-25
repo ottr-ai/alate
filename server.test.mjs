@@ -10048,6 +10048,48 @@ exit 0
     }
   }
 
+  // The probe itself must die with its parent: a Stryker hang timeout can kill the suite
+  // while the probe runs. This closes the probe's stdin the way a dead runner's pipes
+  // close, without any kill, and requires the probe and its server to be gone.
+  {
+    const tieCfg = join(tmp, 'server-config-tie.json');
+    writeFileSync(tieCfg, JSON.stringify({ apiKey: null }));
+    const probe = spawn(process.execPath, [join(repoRoot, 'lib', 'server-fixture-probe.mjs'), tieCfg, join(tmp, 'state-tie.db')], { stdio: ['pipe', 'pipe', 'pipe'], env: serverEnv });
+    let probeOut = '';
+    let serverPid;
+    probe.stdout.on('data', chunk => {
+      probeOut += chunk;
+      const m = /server-pid (\d+)/.exec(probeOut);
+      if (m) serverPid = +m[1];
+    });
+    probe.stderr.on('data', chunk => process.stderr.write(chunk));
+    try {
+      await waitFor(() => serverPid !== undefined, 30_000);
+      probe.stdin.end();
+      assert.ok(await goneWithin(probe.pid, 5_000), `the probe (${probe.pid}) outlived its parent`);
+      assert.ok(await goneWithin(serverPid, 5_000), `the probe's server (${serverPid}) outlived the probe`);
+    } finally {
+      probe.kill('SIGKILL');
+      if (serverPid !== undefined) { try { process.kill(serverPid, 'SIGKILL'); } catch { /* already gone */ } }
+    }
+  }
+
+  // The opt-in edge: a server started without the flag (a production runner) must keep
+  // running when its stdin closes.
+  {
+    const bareCfg = join(tmp, 'server-config-bare.json');
+    writeFileSync(bareCfg, JSON.stringify({ apiKey: null }));
+    const bare = spawn(process.execPath, [join(repoRoot, 'server.ts'), '--port', '0', '--config', bareCfg, '--db', join(tmp, 'state-bare.db')], { stdio: ['pipe', 'pipe', 'pipe'], env: serverEnv });
+    try {
+      await awaitStartup(bare);
+      bare.stdin.end();
+      await new Promise(r => setTimeout(r, 2_000));
+      assert.ok(alive(bare), `a flagless server (${bare.pid}) must not exit when its stdin closes`);
+    } finally {
+      if (alive(bare)) await stopServer(bare);
+    }
+  }
+
 } finally {
   const left = await stopAllServers();
   assert.deepEqual(left, [], `teardown left ${left.length} server(s) alive: ${left.map(p => p.pid).join(', ')}`);
