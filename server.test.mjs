@@ -1857,6 +1857,61 @@ try {
     } finally { await stopServer(p3); }
   }
 
+  // Provision deadline, inherited streams: the plugin gate spawns bun with stdio 'inherit'
+  // (install-user.mjs), so a hung grandchild can retain the provision pipes after the
+  // direct child dies. The deadline must terminate the whole process tree, or `close`
+  // never fires and the lock stays held — the exact stall this file exists to prevent.
+  {
+    const home4 = join(tmp, 'srv4-home');
+    const tmp4 = join(tmp, 'srv4-tmp');
+    const cfg4 = join(tmp, 'srv4-config.json');
+    const db4 = join(tmp, 'srv4.db');
+    mkdirSync(home4, { recursive: true });
+    mkdirSync(tmp4, { recursive: true });
+    const env4 = { ...serverEnv, HOME: home4, USERPROFILE: home4, TMPDIR: tmp4, TEMP: tmp4, TMP: tmp4, ALATE_TEST_PROVISION_GATE: join(tmp4, 'provision-gate'), ALATE_TEST_SCRIPT_GATE: join(tmp4, 'script-gate'), ALATE_TEST_NO_RESULTS_FILE: join(tmp4, 'no-results-gate'), ALATE_TEST_CHILD_HANG_TREE: join(tmp4, 'child-hang-tree-gate'), ALATE_TEST_CHILD_TIMEOUT_MS: '500' };
+    rmSync(cfg4, { force: true });
+    const p4 = spawnServer(['--port', '0', '--config', cfg4, '--db', db4], env4);
+    try {
+      const { key: key4, listen: listen4 } = await new Promise((resolve, reject) => {
+        let buf = '';
+        p4.stdout.on('data', chunk => {
+          buf += chunk;
+          const k = /alate API key: (\S+)\n/.exec(buf);
+          const l = /alate server on (http:\/\/127\.0\.0\.1:\d+)\n/.exec(buf);
+          if (k && l) resolve({ key: k[1], listen: l[1] });
+        });
+        p4.once('exit', code => reject(new Error(`tree server exited early (${code})`)));
+        setTimeout(() => reject(new Error(`tree server startup timeout: ${buf}`)), 10_000).unref();
+      });
+      const postJson4 = (path, payload, signal) => fetch(new URL(path, listen4), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key4}` }, body: JSON.stringify(payload), signal });
+      const src4 = join(tmp4, 'tree-src');
+      mkdirSync(join(src4, 'user', 'omp', 'agent'), { recursive: true });
+      mkdirSync(join(src4, 'projects'), { recursive: true });
+      writeFileSync(join(src4, 'tree.md'), '---\ndescription: tree rule\n---\n\nBody\n');
+      writeFileSync(join(src4, 'user', 'omp', 'agent', 'config.yml'), 'model: test\n');
+      writeFileSync(join(src4, 'projects', 'projects.json'), JSON.stringify({ contextFiles: [], projects: {} }));
+      assert.equal((await postJson4('/config', { path: src4 })).status, 200, 'the tree server accepts its path source');
+      // While the gate exists, the sync.mjs child spawns a grandchild that inherits its
+      // stdio pipes and outlives it. Only a process-tree kill lets `close` fire, so the
+      // POST must come back inside the deadline with the same fail-closed shape as above.
+      writeFileSync(env4.ALATE_TEST_CHILD_HANG_TREE, '');
+      const started4 = Date.now();
+      const r4 = await postJson4('/provision', {}, AbortSignal.timeout(30_000));
+      const elapsed4 = Date.now() - started4;
+      assert.ok(elapsed4 < 20_000, `the hung tree returned inside the deadline (${elapsed4} ms)`);
+      assert.equal(r4.status, 200, 'the tree kill answers /provision with a stored result, not a hang');
+      const body4 = await r4.json();
+      assert.equal(body4.ok, false, 'the timed-out tree fails closed');
+      assert.equal(body4.results.length, 1, 'the null-code child stops the pipeline at sync.mjs');
+      assert.equal(body4.results[0].script, 'sync.mjs');
+      assert.equal(body4.results[0].code, null, 'the tree-killed child reports a null code');
+      assert.match(body4.results[0].output, /deadline/, 'the stored output names the provision deadline');
+      rmSync(env4.ALATE_TEST_CHILD_HANG_TREE, { force: true });
+      const r4b = await postJson4('/provision', {}, AbortSignal.timeout(120_000));
+      assert.notEqual(r4b.status, 409, 'the provision lock cleared after the tree kill');
+    } finally { await stopServer(p4); }
+  }
+
   // restore the repo source for later cases; a provision refreshes the update state
   await postJson('/config', { repo: origin }, true);
   r = await postJson('/provision', {}, true);

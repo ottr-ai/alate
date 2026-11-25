@@ -1,6 +1,7 @@
 // alate server: provisioning API + inventory dashboard UI (single server; the standalone dashboard server was folded in).
 // Run directly: node server.ts (Node type stripping, no build step).
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
@@ -32,6 +33,19 @@ const SCRIPTS = ['sync.mjs', 'install-user.mjs', 'install-projects.mjs']
 // period; the numbers are a gate decision, not a tuning knob.
 const PROVISION_CHILD_TIMEOUT_MS = 10 * 60 * 1000
 const PROVISION_CHILD_KILL_GRACE_MS = 5000
+// Signals the child's whole process group: install-user.mjs spawns bun with inherited
+// stdout and stderr (the plugin gate), so a hung grandchild can retain the provision
+// pipes after the direct child dies and `close` never fires — the lock stays held. The
+// direct p.kill() fallback is Windows, where groups are not addressable and a SIGTERM
+// cannot be ignored in the first place; /T walks the parent chain there.
+function signalTree(child: ChildProcess, signal: 'SIGTERM' | 'SIGKILL'): void {
+  if (process.platform === 'win32') {
+    if (signal === 'SIGKILL') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'])
+    else child.kill(signal)
+    return
+  }
+  try { process.kill(-child.pid!, signal) } catch { /* the group is already gone */ }
+}
 const KNOWN_ROUTES = ['/health', '/config', '/provision', '/api/updates', '/api/updates/check', '/api/files', '/api/file', '/api/bundle', '/api/entry']
 const testChildEnvCapture = process.env.ALATE_TEST_CHILD_ENV
 // Test hook: a server that ignores SIGTERM exercises the test suite's teardown escalation;
@@ -193,12 +207,18 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       // exists, the child is a process that never exits, so the deadline below is exercised
       // without hanging a real provisioning script.
       const hangGate = process.env.ALATE_TEST_CHILD_HANG
+      const treeGate = process.env.ALATE_TEST_CHILD_HANG_TREE
       const childArgs = hangGate && existsSync(hangGate)
         ? ['-e', 'setInterval(() => {}, 3_600_000)']
-        : [join(repoRoot, script), '--data', dir, ...commitArg, ...(script === 'install-projects.mjs' && projectsRoot ? ['--root', projectsRoot] : [])]
+        : treeGate && existsSync(treeGate)
+          ? ['-e', "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setInterval(() => {}, 3_600_000)'], { stdio: 'inherit' }); setInterval(() => {}, 3_600_000)"]
+          : [join(repoRoot, script), '--data', dir, ...commitArg, ...(script === 'install-projects.mjs' && projectsRoot ? ['--root', projectsRoot] : [])]
       const child = spawn(process.execPath, childArgs, {
         cwd: repoRoot,
         env,
+        // A group leader on POSIX, so signalTree can reach grandchildren that inherited
+        // the child's stdio (the plugin gate's bun spawn).
+        detached: process.platform !== 'win32',
       })
       if (testChildEnvCapture) writeFileSync(testChildEnvCapture, JSON.stringify(childEnv()))
       let output = ''
@@ -215,8 +235,8 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       let killGrace: NodeJS.Timeout | undefined
       const deadline = setTimeout(() => {
         timedOut = true
-        child.kill('SIGTERM')
-        killGrace = setTimeout(() => child.kill('SIGKILL'), PROVISION_CHILD_KILL_GRACE_MS)
+        signalTree(child, 'SIGTERM')
+        killGrace = setTimeout(() => signalTree(child, 'SIGKILL'), PROVISION_CHILD_KILL_GRACE_MS)
       }, childTimeoutMs)
       const { promise: closed, resolve, reject } = Promise.withResolvers<number | null>()
       child.on('close', code => resolve(code))
