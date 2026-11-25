@@ -3429,8 +3429,12 @@ exit 0
     assert.ok(!existsSync(join(fifoLayers, 'nogit-1')), 'clean-up actually deletes the oldest layer');
     const plantFifoL = spawnSync('mkfifo', [fifoInUse]);
     assert.equal(plantFifoL.status, 0, plantFifoL.stderr);
+    // The three setup installs warmed the verdict cache; the timed FIFO run must still
+    // prove the acceptance's full rescan, so the cache goes away before it.
+    rmSync(join(fifoHome, '.alate', 'skillspector-pass.json'), { force: true });
     r = runLT(fifoHome, ['--skip-plugins', '--layer']);
     assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, new RegExp(`Scanning ${scanTotal(ldata)} of ${scanTotal(ldata)} skill snapshot\\(s\\) \\(0 cached\\)`), r.stdout);
     assert.ok(r.stdout.includes('in-use.json unreadable; keeping every layer'), r.stdout);
     assert.ok(existsSync(join(fifoLayers, 'nogit-2')), 'a refused lease read keeps every layer');
     rmSync(fifoInUse);
