@@ -33,21 +33,35 @@ const SCRIPTS = ['sync.mjs', 'install-user.mjs', 'install-projects.mjs']
 // period; the numbers are a gate decision, not a tuning knob.
 const PROVISION_CHILD_TIMEOUT_MS = 10 * 60 * 1000
 const PROVISION_CHILD_KILL_GRACE_MS = 5000
+// Enumerates the live descendants of a PID through the process table: Windows never
+// reparents, so ParentProcessId keeps pointing at a provision child that already exited
+// normally, and the walk still finds every descendant holding its inherited streams.
+// Core has no Job Objects, so this CIM walk is the only tree control that survives a
+// parent that left before the deadline.
+const win32TreePids = (pid: number): number[] => {
+  const out = spawnSync('powershell', ['-NoProfile', '-Command',
+    `$p=@(${pid}); $all=Get-CimInstance Win32_Process; for($i=0; $i -lt $p.Count; $i++) { $all | Where-Object { $p -contains $_.ParentProcessId } | ForEach-Object { if ($p -notcontains $_.ProcessId) { $p += [int]$_.ProcessId } } }; $p | Where-Object { $_ -ne ${pid} }`],
+    { encoding: 'utf8' })
+  return (out.stdout ?? '').split(/\r?\n/).map(s => Number.parseInt(s.trim(), 10)).filter(n => Number.isSafeInteger(n) && n > 0)
+}
 // Signals the child's whole process tree: install-user.mjs spawns bun with inherited
 // stdout and stderr (the plugin gate), so a hung grandchild can retain the provision
 // pipes after the direct child dies and `close` never fires — the lock stays held.
 // POSIX signals the process group; Windows has no deliverable graceful signal and no
 // group kill, so it force-kills the tree by PID walk at the first deadline signal.
-// Test seam: ALATE_TEST_SIGNAL_PLATFORM selects the branch on a POSIX CI host, where a
-// PATH shim stands in for taskkill.
+// Test seam: ALATE_TEST_SIGNAL_PLATFORM selects the branch on a POSIX CI host, where
+// PATH shims stand in for taskkill and the process-table walk.
 function signalTree(child: ChildProcess, signal: 'SIGTERM' | 'SIGKILL'): void {
   if ((process.env.ALATE_TEST_SIGNAL_PLATFORM ?? process.platform) === 'win32') {
     // child.kill() terminates only the direct child, and a later taskkill would target
     // its dead PID, so the tree dies now, by force, while the parent's PID can still
-    // lead /T to every descendant. The grace stage repeats it in case a descendant was
-    // spawned between the snapshot and the kill.
-    if (child.pid) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'])
-    else child.kill(signal)
+    // lead /T to every descendant. The grace stage repeats both: a descendant spawned
+    // between the snapshot and the kill, or one whose parent already left (exit 0 with
+    // the streams still held), is caught by the process-table walk.
+    if (child.pid) {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'])
+      for (const pid of win32TreePids(child.pid)) spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'])
+    } else child.kill(signal)
     return
   }
   try { process.kill(-child.pid!, signal) } catch { /* the group is already gone */ }
@@ -220,9 +234,10 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
         : treeGate && existsSync(treeGate)
           ? ['-e', "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setInterval(() => {}, 3_600_000)'], { stdio: 'inherit' }); setInterval(() => {}, 3_600_000)"]
           : exit0Gate && existsSync(exit0Gate)
-            // Test seam, mirroring the gates above: the parent exits 0 while a background
-            // descendant retains the inherited streams, so `close` waits for the deadline.
-            ? ['-e', "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setInterval(() => {}, 3_600_000)'], { stdio: 'inherit' }); setTimeout(() => {}, 100)"]
+            // Test seam, mirroring the gates above: the parent exits 0 explicitly, well
+            // before the deadline, while a background descendant retains the inherited
+            // streams; it prints the tree and records it for the Windows-seam fixture.
+            ? ['-e', "const { spawn } = require('node:child_process'); const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 3_600_000)'], { stdio: 'inherit' }); const line = `parent ${process.pid} grandchild ${g.pid} exit 0`; require('node:fs').writeSync(1, line + '\\n'); if (process.env.ALATE_TEST_WIN_TREE_FILE) require('node:fs').writeFileSync(process.env.ALATE_TEST_WIN_TREE_FILE, line + '\\n'); process.exit(0);"]
             : [join(repoRoot, script), '--data', dir, ...commitArg, ...(script === 'install-projects.mjs' && projectsRoot ? ['--root', projectsRoot] : [])]
       const child = spawn(process.execPath, childArgs, {
         cwd: repoRoot,

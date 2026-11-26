@@ -1923,6 +1923,7 @@ try {
       assert.equal(body4c.results.length, 1, 'the null code stops the pipeline at sync.mjs');
       assert.equal(body4c.results[0].script, 'sync.mjs');
       assert.equal(body4c.results[0].code, null, 'the deadline overrides the parent exit code 0');
+      assert.match(body4c.results[0].output, /parent \d+ grandchild \d+ exit 0/, 'the parent exited explicitly, before the deadline');
       assert.match(body4c.results[0].output, /deadline/, 'the stored output names the provision deadline');
       rmSync(env4.ALATE_TEST_CHILD_EXIT0_TREE, { force: true });
       const r4d = await postJson4('/provision', {}, AbortSignal.timeout(120_000));
@@ -1940,15 +1941,17 @@ try {
   {
     const shimDir = join(tmp, 'taskkill-shim');
     mkdirSync(shimDir, { recursive: true });
-    const taskkillLog = '/var/tmp/alat225-chain/taskkill-calls.log';
+    const taskkillLog = join(tmp, 'taskkill-calls.log');
     rmSync(taskkillLog, { force: true });
     writeFileSync(join(shimDir, 'taskkill'), `#!/bin/sh
 # Test shim for Windows taskkill: a real taskkill /T /F can only walk the parent chain
 # while the PID is alive, so a dead PID is logged and refused, never killed. /bin/kill
-# (procps) is used because the dash builtin cannot signal a negative PID after --.
+# (procps) is used because the dash builtin cannot signal a negative PID after --. A
+# descendant is not a group leader, so the direct PID kill rides along the group kill.
 pid="$2"
 if [ "$1" = "/pid" ] && [ "$3" = "/T" ] && [ "$4" = "/F" ] && kill -0 "$pid" 2>/dev/null; then
   printf '%s ok\\n' "$*" >> "${taskkillLog}"
+  /bin/kill -KILL "$pid" 2>/dev/null
   /bin/kill -KILL -- "-$pid" 2>/dev/null
   exit 0
 fi
@@ -1956,13 +1959,27 @@ printf '%s dead-or-malformed\\n' "$*" >> "${taskkillLog}"
 exit 1
 `);
     chmodSync(join(shimDir, 'taskkill'), 0o755);
+    // Stands in for the PowerShell CIM enumeration: a real Windows keeps every child's
+    // ParentProcessId pointing at its parent even after the parent exits, so the root PID
+    // in the query still resolves the live descendants. The seam file holds what the
+    // process table would hold: "parent <pid> grandchild <pid>", written by the provision
+    // child itself.
+    writeFileSync(join(shimDir, 'powershell'), `#!/bin/sh
+root=$(printf '%s\\n' "$*" | sed -n 's/.*@(\\([0-9][0-9]*\\)).*/\\1/p')
+[ -n "$root" ] || exit 1
+set -- $(cat "$ALATE_TEST_WIN_TREE_FILE" 2>/dev/null)
+if [ "$1" = parent ] && [ "$2" = "$root" ] && [ "$3" = grandchild ]; then
+  echo "$4"
+fi
+`);
+    chmodSync(join(shimDir, 'powershell'), 0o755);
     const home5 = join(tmp, 'srv5-home');
     const tmp5 = join(tmp, 'srv5-tmp');
     const cfg5 = join(tmp, 'srv5-config.json');
     const db5 = join(tmp, 'srv5.db');
     mkdirSync(home5, { recursive: true });
     mkdirSync(tmp5, { recursive: true });
-    const env5 = { ...serverEnv, HOME: home5, USERPROFILE: home5, TMPDIR: tmp5, TEMP: tmp5, TMP: tmp5, PATH: `${shimDir}${delimiter}${serverEnv.PATH}`, ALATE_TEST_SIGNAL_PLATFORM: 'win32', ALATE_TEST_TASKKILL_LOG: taskkillLog, ALATE_TEST_PROVISION_GATE: join(tmp5, 'provision-gate'), ALATE_TEST_SCRIPT_GATE: join(tmp5, 'script-gate'), ALATE_TEST_NO_RESULTS_FILE: join(tmp5, 'no-results-gate'), ALATE_TEST_CHILD_HANG_TREE: join(tmp5, 'child-hang-tree-gate'), ALATE_TEST_CHILD_TIMEOUT_MS: '500' };
+    const env5 = { ...serverEnv, HOME: home5, USERPROFILE: home5, TMPDIR: tmp5, TEMP: tmp5, TMP: tmp5, PATH: `${shimDir}${delimiter}${serverEnv.PATH}`, ALATE_TEST_SIGNAL_PLATFORM: 'win32', ALATE_TEST_TASKKILL_LOG: taskkillLog, ALATE_TEST_PROVISION_GATE: join(tmp5, 'provision-gate'), ALATE_TEST_SCRIPT_GATE: join(tmp5, 'script-gate'), ALATE_TEST_NO_RESULTS_FILE: join(tmp5, 'no-results-gate'), ALATE_TEST_CHILD_HANG_TREE: join(tmp5, 'child-hang-tree-gate'), ALATE_TEST_CHILD_EXIT0_TREE: join(tmp5, 'child-exit0-tree-gate'), ALATE_TEST_WIN_TREE_FILE: join(tmp5, 'win-tree.txt'), ALATE_TEST_CHILD_TIMEOUT_MS: '500' };
     rmSync(cfg5, { force: true });
     const p5 = spawnServer(['--port', '0', '--config', cfg5, '--db', db5], env5);
     try {
@@ -2005,6 +2022,29 @@ exit 1
       rmSync(env5.ALATE_TEST_CHILD_HANG_TREE, { force: true });
       const r5b = await postJson5('/provision', {}, AbortSignal.timeout(120_000));
       assert.notEqual(r5b.status, 409, 'the provision lock cleared after the windows-seam kill');
+      // Windows sweep after a normal parent exit: the parent can leave (exit 0) while a
+      // descendant still holds the inherited streams, so both deadline signals meet a dead
+      // parent PID. Windows never reparents — ParentProcessId keeps the dead PID — so the
+      // branch must enumerate the descendants through the process table and kill each one;
+      // only then do the streams close, `close` fires, and the lock clears.
+      writeFileSync(env5.ALATE_TEST_CHILD_EXIT0_TREE, '');
+      const started5c = Date.now();
+      const r5c = await postJson5('/provision', {}, AbortSignal.timeout(30_000));
+      const elapsed5c = Date.now() - started5c;
+      assert.ok(elapsed5c < 20_000, `the windows-seam orphaned-stream run returned inside the deadline (${elapsed5c} ms)`);
+      assert.equal(r5c.status, 200, 'the windows-seam sweep answers /provision with a stored result, not a hang');
+      const body5c = await r5c.json();
+      assert.equal(body5c.ok, false, 'the windows-seam orphaned-stream run fails closed');
+      assert.equal(body5c.results[0].script, 'sync.mjs');
+      assert.equal(body5c.results[0].code, null, 'the windows-seam sweep reports a null code');
+      assert.match(body5c.results[0].output, /deadline/, 'the stored output names the provision deadline');
+      const tree5 = /parent (\d+) grandchild (\d+) exit 0/.exec(body5c.results[0].output);
+      assert.ok(tree5, 'the child recorded its tree before its explicit exit');
+      const calls5c = (existsSync(taskkillLog) ? readFileSync(taskkillLog, 'utf8') : '').split('\n').filter(Boolean);
+      assert.ok(calls5c.includes(`/pid ${tree5[2]} /T /F ok`), `the sweep killed the orphaned descendant (${calls5c.join(' | ')})`);
+      rmSync(env5.ALATE_TEST_CHILD_EXIT0_TREE, { force: true });
+      const r5d = await postJson5('/provision', {}, AbortSignal.timeout(120_000));
+      assert.notEqual(r5d.status, 409, 'the provision lock cleared after the windows-seam sweep');
     } finally { await stopServer(p5); }
   }
 
