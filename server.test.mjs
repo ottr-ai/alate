@@ -1868,7 +1868,7 @@ try {
     const db4 = join(tmp, 'srv4.db');
     mkdirSync(home4, { recursive: true });
     mkdirSync(tmp4, { recursive: true });
-    const env4 = { ...serverEnv, HOME: home4, USERPROFILE: home4, TMPDIR: tmp4, TEMP: tmp4, TMP: tmp4, ALATE_TEST_PROVISION_GATE: join(tmp4, 'provision-gate'), ALATE_TEST_SCRIPT_GATE: join(tmp4, 'script-gate'), ALATE_TEST_NO_RESULTS_FILE: join(tmp4, 'no-results-gate'), ALATE_TEST_CHILD_HANG_TREE: join(tmp4, 'child-hang-tree-gate'), ALATE_TEST_CHILD_TIMEOUT_MS: '500' };
+    const env4 = { ...serverEnv, HOME: home4, USERPROFILE: home4, TMPDIR: tmp4, TEMP: tmp4, TMP: tmp4, ALATE_TEST_PROVISION_GATE: join(tmp4, 'provision-gate'), ALATE_TEST_SCRIPT_GATE: join(tmp4, 'script-gate'), ALATE_TEST_NO_RESULTS_FILE: join(tmp4, 'no-results-gate'), ALATE_TEST_CHILD_HANG_TREE: join(tmp4, 'child-hang-tree-gate'), ALATE_TEST_CHILD_EXIT0_TREE: join(tmp4, 'child-exit0-tree-gate'), ALATE_TEST_CHILD_TIMEOUT_MS: '500' };
     rmSync(cfg4, { force: true });
     const p4 = spawnServer(['--port', '0', '--config', cfg4, '--db', db4], env4);
     try {
@@ -1909,7 +1909,103 @@ try {
       rmSync(env4.ALATE_TEST_CHILD_HANG_TREE, { force: true });
       const r4b = await postJson4('/provision', {}, AbortSignal.timeout(120_000));
       assert.notEqual(r4b.status, 409, 'the provision lock cleared after the tree kill');
+      // Deadline overrides a zero exit: the parent can exit 0 while a background
+      // descendant (a plugin lifecycle script's child) retains the streams. The deadline
+      // kills the descendant, so the run never completed normally and must fail closed,
+      // even though `close` still reports the parent's exit code 0.
+      writeFileSync(env4.ALATE_TEST_CHILD_EXIT0_TREE, '');
+      const started4c = Date.now();
+      const r4c = await postJson4('/provision', {}, AbortSignal.timeout(30_000));
+      const elapsed4c = Date.now() - started4c;
+      assert.ok(elapsed4c < 20_000, `the orphaned-stream run returned inside the deadline (${elapsed4c} ms)`);
+      const body4c = await r4c.json();
+      assert.equal(body4c.ok, false, 'a run the deadline killed fails even when the parent exited 0');
+      assert.equal(body4c.results.length, 1, 'the null code stops the pipeline at sync.mjs');
+      assert.equal(body4c.results[0].script, 'sync.mjs');
+      assert.equal(body4c.results[0].code, null, 'the deadline overrides the parent exit code 0');
+      assert.match(body4c.results[0].output, /deadline/, 'the stored output names the provision deadline');
+      rmSync(env4.ALATE_TEST_CHILD_EXIT0_TREE, { force: true });
+      const r4d = await postJson4('/provision', {}, AbortSignal.timeout(120_000));
+      assert.notEqual(r4d.status, 409, 'the provision lock cleared after the exit-0 kill');
     } finally { await stopServer(p4); }
+  }
+
+  // Injected Windows deadline: the win32 signalTree branch must terminate the tree at the
+  // first deadline signal. A Windows child.kill('SIGTERM') terminates only the direct
+  // child, and a taskkill staged later would target its dead PID, so a grandchild with
+  // inherited streams would outlive the kill. The platform seam plus a PATH shim stand in
+  // for Windows and taskkill on this POSIX host: the shim only succeeds (and kills the
+  // tree, as /T /F would) while the target PID is alive, so the recorded first invocation
+  // proves the tree kill fired before the parent could exit.
+  {
+    const shimDir = join(tmp, 'taskkill-shim');
+    mkdirSync(shimDir, { recursive: true });
+    const taskkillLog = '/var/tmp/alat225-chain/taskkill-calls.log';
+    rmSync(taskkillLog, { force: true });
+    writeFileSync(join(shimDir, 'taskkill'), `#!/bin/sh
+# Test shim for Windows taskkill: a real taskkill /T /F can only walk the parent chain
+# while the PID is alive, so a dead PID is logged and refused, never killed. /bin/kill
+# (procps) is used because the dash builtin cannot signal a negative PID after --.
+pid="$2"
+if [ "$1" = "/pid" ] && [ "$3" = "/T" ] && [ "$4" = "/F" ] && kill -0 "$pid" 2>/dev/null; then
+  printf '%s ok\\n' "$*" >> "${taskkillLog}"
+  /bin/kill -KILL -- "-$pid" 2>/dev/null
+  exit 0
+fi
+printf '%s dead-or-malformed\\n' "$*" >> "${taskkillLog}"
+exit 1
+`);
+    chmodSync(join(shimDir, 'taskkill'), 0o755);
+    const home5 = join(tmp, 'srv5-home');
+    const tmp5 = join(tmp, 'srv5-tmp');
+    const cfg5 = join(tmp, 'srv5-config.json');
+    const db5 = join(tmp, 'srv5.db');
+    mkdirSync(home5, { recursive: true });
+    mkdirSync(tmp5, { recursive: true });
+    const env5 = { ...serverEnv, HOME: home5, USERPROFILE: home5, TMPDIR: tmp5, TEMP: tmp5, TMP: tmp5, PATH: `${shimDir}${delimiter}${serverEnv.PATH}`, ALATE_TEST_SIGNAL_PLATFORM: 'win32', ALATE_TEST_TASKKILL_LOG: taskkillLog, ALATE_TEST_PROVISION_GATE: join(tmp5, 'provision-gate'), ALATE_TEST_SCRIPT_GATE: join(tmp5, 'script-gate'), ALATE_TEST_NO_RESULTS_FILE: join(tmp5, 'no-results-gate'), ALATE_TEST_CHILD_HANG_TREE: join(tmp5, 'child-hang-tree-gate'), ALATE_TEST_CHILD_TIMEOUT_MS: '500' };
+    rmSync(cfg5, { force: true });
+    const p5 = spawnServer(['--port', '0', '--config', cfg5, '--db', db5], env5);
+    try {
+      const { key: key5, listen: listen5 } = await new Promise((resolve, reject) => {
+        let buf = '';
+        p5.stdout.on('data', chunk => {
+          buf += chunk;
+          const k = /alate API key: (\S+)\n/.exec(buf);
+          const l = /alate server on (http:\/\/127\.0\.0\.1:\d+)\n/.exec(buf);
+          if (k && l) resolve({ key: k[1], listen: l[1] });
+        });
+        p5.once('exit', code => reject(new Error(`windows-seam server exited early (${code})`)));
+        setTimeout(() => reject(new Error(`windows-seam server startup timeout: ${buf}`)), 10_000).unref();
+      });
+      const postJson5 = (path, payload, signal) => fetch(new URL(path, listen5), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key5}` }, body: JSON.stringify(payload), signal });
+      const src5 = join(tmp5, 'win-tree-src');
+      mkdirSync(join(src5, 'user', 'omp', 'agent'), { recursive: true });
+      mkdirSync(join(src5, 'projects'), { recursive: true });
+      writeFileSync(join(src5, 'wintree.md'), '---\ndescription: win tree rule\n---\n\nBody\n');
+      writeFileSync(join(src5, 'user', 'omp', 'agent', 'config.yml'), 'model: test\n');
+      writeFileSync(join(src5, 'projects', 'projects.json'), JSON.stringify({ contextFiles: [], projects: {} }));
+      assert.equal((await postJson5('/config', { path: src5 })).status, 200, 'the windows-seam server accepts its path source');
+      // On the win32 branch the first deadline signal must run taskkill /T /F against the
+      // live parent, so the whole tree dies and `close` fires; the shim refuses a dead
+      // PID, so an ineffective late taskkill cannot let the POST return.
+      writeFileSync(env5.ALATE_TEST_CHILD_HANG_TREE, '');
+      const started5 = Date.now();
+      const r5 = await postJson5('/provision', {}, AbortSignal.timeout(30_000));
+      const elapsed5 = Date.now() - started5;
+      assert.ok(elapsed5 < 20_000, `the windows-seam tree returned inside the deadline (${elapsed5} ms)`);
+      assert.equal(r5.status, 200, 'the windows-seam tree kill answers /provision with a stored result, not a hang');
+      const body5 = await r5.json();
+      assert.equal(body5.ok, false, 'the windows-seam timed-out run fails closed');
+      assert.equal(body5.results[0].script, 'sync.mjs');
+      assert.equal(body5.results[0].code, null, 'the windows-seam killed child reports a null code');
+      assert.match(body5.results[0].output, /deadline/, 'the stored output names the provision deadline');
+      const calls = (existsSync(taskkillLog) ? readFileSync(taskkillLog, 'utf8') : '').split('\n').filter(Boolean);
+      assert.ok(calls.length >= 1, `taskkill ran at the deadline (${calls.length} calls)`);
+      assert.match(calls[0], /^\/pid \d+ \/T \/F ok$/, `the first taskkill hit the live tree (${calls[0]})`);
+      rmSync(env5.ALATE_TEST_CHILD_HANG_TREE, { force: true });
+      const r5b = await postJson5('/provision', {}, AbortSignal.timeout(120_000));
+      assert.notEqual(r5b.status, 409, 'the provision lock cleared after the windows-seam kill');
+    } finally { await stopServer(p5); }
   }
 
   // restore the repo source for later cases; a provision refreshes the update state

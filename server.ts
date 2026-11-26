@@ -33,14 +33,20 @@ const SCRIPTS = ['sync.mjs', 'install-user.mjs', 'install-projects.mjs']
 // period; the numbers are a gate decision, not a tuning knob.
 const PROVISION_CHILD_TIMEOUT_MS = 10 * 60 * 1000
 const PROVISION_CHILD_KILL_GRACE_MS = 5000
-// Signals the child's whole process group: install-user.mjs spawns bun with inherited
+// Signals the child's whole process tree: install-user.mjs spawns bun with inherited
 // stdout and stderr (the plugin gate), so a hung grandchild can retain the provision
-// pipes after the direct child dies and `close` never fires — the lock stays held. The
-// direct p.kill() fallback is Windows, where groups are not addressable and a SIGTERM
-// cannot be ignored in the first place; /T walks the parent chain there.
+// pipes after the direct child dies and `close` never fires — the lock stays held.
+// POSIX signals the process group; Windows has no deliverable graceful signal and no
+// group kill, so it force-kills the tree by PID walk at the first deadline signal.
+// Test seam: ALATE_TEST_SIGNAL_PLATFORM selects the branch on a POSIX CI host, where a
+// PATH shim stands in for taskkill.
 function signalTree(child: ChildProcess, signal: 'SIGTERM' | 'SIGKILL'): void {
-  if (process.platform === 'win32') {
-    if (signal === 'SIGKILL') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'])
+  if ((process.env.ALATE_TEST_SIGNAL_PLATFORM ?? process.platform) === 'win32') {
+    // child.kill() terminates only the direct child, and a later taskkill would target
+    // its dead PID, so the tree dies now, by force, while the parent's PID can still
+    // lead /T to every descendant. The grace stage repeats it in case a descendant was
+    // spawned between the snapshot and the kill.
+    if (child.pid) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'])
     else child.kill(signal)
     return
   }
@@ -208,11 +214,16 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       // without hanging a real provisioning script.
       const hangGate = process.env.ALATE_TEST_CHILD_HANG
       const treeGate = process.env.ALATE_TEST_CHILD_HANG_TREE
+      const exit0Gate = process.env.ALATE_TEST_CHILD_EXIT0_TREE
       const childArgs = hangGate && existsSync(hangGate)
         ? ['-e', 'setInterval(() => {}, 3_600_000)']
         : treeGate && existsSync(treeGate)
           ? ['-e', "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setInterval(() => {}, 3_600_000)'], { stdio: 'inherit' }); setInterval(() => {}, 3_600_000)"]
-          : [join(repoRoot, script), '--data', dir, ...commitArg, ...(script === 'install-projects.mjs' && projectsRoot ? ['--root', projectsRoot] : [])]
+          : exit0Gate && existsSync(exit0Gate)
+            // Test seam, mirroring the gates above: the parent exits 0 while a background
+            // descendant retains the inherited streams, so `close` waits for the deadline.
+            ? ['-e', "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setInterval(() => {}, 3_600_000)'], { stdio: 'inherit' }); setTimeout(() => {}, 100)"]
+            : [join(repoRoot, script), '--data', dir, ...commitArg, ...(script === 'install-projects.mjs' && projectsRoot ? ['--root', projectsRoot] : [])]
       const child = spawn(process.execPath, childArgs, {
         cwd: repoRoot,
         env,
@@ -243,13 +254,18 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       child.on('error', reject)
       // The timers must not outlive the await: a spawn error rejects here, and an armed
       // deadline would keep the event loop alive for its full span.
-      let code: number | null
+      let captured: number | null
       try {
-        code = await closed
+        captured = await closed
       } finally {
         clearTimeout(deadline)
         clearTimeout(killGrace)
       }
+      // The deadline kill must fail the run even when the parent already exited 0 and only
+      // a background descendant kept the streams open: the tree the script started was
+      // torn down, so the run never completed normally. The null code rides the same
+      // fail-closed branch as any other killed child.
+      const code = timedOut ? null : captured
       const truncated = output.length > CAP
       const raw = truncated ? output.slice(0, CAP) : output
       // The deadline line is server-generated (no child bytes, no secrets), so it is safe
