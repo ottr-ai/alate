@@ -10033,18 +10033,19 @@ exit 0
     }
   }
 
-  // The graceful form of the same tie: the runner closes the server's stdin itself, and
-  // the server must exit without any signal.
+  // The in-server stdin guard, pinned directly (secondary layer): a raw server started
+  // with the flag and held stdin exits when its stdin closes, without any signal. The
+  // primary enforcement is the watchdog; this pins the flag's contract end to end.
   {
     const eofCfg = join(tmp, 'server-config-eof.json');
     writeFileSync(eofCfg, JSON.stringify({ apiKey: null }));
-    const eof = spawnServer(['--port', '0', '--config', eofCfg, '--db', join(tmp, 'state-eof.db')]);
+    const eof = spawn(process.execPath, [join(repoRoot, 'server.ts'), '--port', '0', '--exit-when-stdin-closes', '--config', eofCfg, '--db', join(tmp, 'state-eof.db')], { stdio: ['pipe', 'pipe', 'pipe'], env: serverEnv });
     try {
       await awaitStartup(eof);
       eof.stdin.end();
-      assert.ok(await goneWithin(eof.pid, 5_000), `the server (${eof.pid}) stayed up after its stdin closed`);
+      assert.ok(await goneWithin(eof.pid, 5_000), `the guarded server (${eof.pid}) stayed up after its stdin closed`);
     } finally {
-      if (alive(eof)) await stopServer(eof);
+      if (alive(eof)) { try { eof.kill('SIGKILL'); } catch { /* already gone */ } }
     }
   }
 
@@ -10070,6 +10071,32 @@ exit 0
       assert.ok(await goneWithin(serverPid, 5_000), `the probe's server (${serverPid}) outlived the probe`);
     } finally {
       probe.kill('SIGKILL');
+      if (serverPid !== undefined) { try { process.kill(serverPid, 'SIGKILL'); } catch { /* already gone */ } }
+    }
+  }
+
+  // The watchdog is the primary lifetime supervisor, outside the mutated server process:
+  // closing its stdin the way a dead runner's pipes close must tree-kill without any
+  // cooperation from the server. The server here is a grandchild of this suite,
+  // reachable only through the watchdog, so both assertions prove the tree kill.
+  {
+    const wCfg = join(tmp, 'server-config-watchdog.json');
+    writeFileSync(wCfg, JSON.stringify({ apiKey: null }));
+    const wd = spawnServer(['--port', '0', '--config', wCfg, '--db', join(tmp, 'state-watchdog.db')]);
+    let wdOut = '';
+    let serverPid;
+    wd.stdout.on('data', chunk => {
+      wdOut += chunk;
+      const m = /server-pid (\d+)/.exec(wdOut);
+      if (m) serverPid = +m[1];
+    });
+    try {
+      await awaitStartup(wd);
+      wd.stdin.end();
+      assert.ok(await goneWithin(wd.pid, 5_000), `the watchdog (${wd.pid}) outlived its parent`);
+      assert.ok(await goneWithin(serverPid, 5_000), `the watchdog's server (${serverPid}) outlived the watchdog`);
+    } finally {
+      if (alive(wd)) signalGroup(wd, 'SIGKILL');
       if (serverPid !== undefined) { try { process.kill(serverPid, 'SIGKILL'); } catch { /* already gone */ } }
     }
   }
@@ -10100,6 +10127,30 @@ exit 0
     // Cleanup verification on the success path; the finally already signaled both.
     assert.ok(await goneWithin(serverPid, 5_000), `the bare server (${serverPid}) survived its supervisor's teardown`);
     assert.ok(await goneWithin(sup.pid, 5_000), `the supervisor (${sup.pid}) survived its teardown`);
+  }
+
+  // Windows cannot deliver a cooperative signal: node's signal argument there is a
+  // force-terminate that runs no handler (child_process.d.ts), so the fixture's win32
+  // branch must route every teardown stage to the handler-free tree kill. The platform
+  // branch and the spawnSync seam are injectable, so this proof runs on a POSIX host;
+  // the real child is torn down by the real fixture afterwards.
+  {
+    const taskkills = [];
+    const injected = makeServerFixture({ serverPath: join(repoRoot, 'server.ts'), env: serverEnv, platform: 'win32', spawnSyncImpl: (file, args) => { taskkills.push([file, args]); return { status: 0 }; } });
+    const cfgW = join(tmp, 'server-config-win32routing.json');
+    writeFileSync(cfgW, JSON.stringify({ apiKey: null }));
+    const win = spawnServer(['--port', '0', '--config', cfgW, '--db', join(tmp, 'state-win32routing.db')]);
+    const kills = [];
+    const origKill = win.kill.bind(win);
+    win.kill = (...a) => { kills.push(a); return origKill(...a); };
+    try {
+      await awaitStartup(win);
+      injected.signalGroup(win, 'SIGTERM');
+      assert.deepEqual(taskkills, [['taskkill', ['/pid', String(win.pid), '/T', '/F']]], 'the win32 branch must route to the handler-free tree kill');
+      assert.deepEqual(kills, [], 'the win32 branch must not rely on node signals');
+    } finally {
+      await stopServer(win);
+    }
   }
 
 } finally {
