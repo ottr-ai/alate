@@ -7,7 +7,7 @@ RUN apk add --no-cache git
 # the pair); Python 3.12+ is the script's requirement. A wrong ref fails the build loudly.
 # Transitive pip deps float within the pin's ranges; yara-python compiles from source on
 # musl, so the compiler toolchain is install-only and leaves with the same layer.
-ARG SKILLSPECTOR_REF=v2.13.0
+ARG SKILLSPECTOR_REF=v2.13.6
 RUN apk add --no-cache python3 py3-pip \
     && apk add --no-cache --virtual .skillspector-build gcc musl-dev python3-dev \
     && pip install --no-cache-dir --break-system-packages \

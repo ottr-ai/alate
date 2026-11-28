@@ -46,7 +46,7 @@ mkdirSync(stubDir, { recursive: true });
 writeFileSync(join(stubDir, 'skillspector'), [
   '#!/bin/sh',
   `[ "$1" = scan ] && printf '%s\\n' "$*" >> '${callsLog}'`,
-  `if [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.0'; exit 0; fi`,
+  `if [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi`,
   `printf '%s\\n' '${scanReport}'`,
   'exit 0',
   '',

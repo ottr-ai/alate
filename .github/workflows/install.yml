@@ -13,7 +13,7 @@ env:
   # Must match SKILLSPECTOR_REF in install-user.mjs (install-user.test.mjs checks the pair;
   # the Dockerfile carries the same pin): install-user.mjs refuses to install skill
   # snapshots without the pinned scanner (fail-closed), and Python 3.12+ is its requirement.
-  SKILLSPECTOR_REF: v2.13.0
+  SKILLSPECTOR_REF: v2.13.6
 
 jobs:
   install:
