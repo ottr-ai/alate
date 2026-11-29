@@ -153,6 +153,17 @@ try {
   assert.ok(r.stderr.includes('"API_KEY" is a duplicate object member name'), r.stderr);
   assert.ok(!r.stderr.includes('dummy-literal-value-7f3k'), 'never prints the hidden literal');
   assert.equal(snap('omp/agent/mcp.json'), beforeMcp, 'a refused run syncs nothing');
+  // Malformed JSON never reaches the duplicate scan: the scanner treats any string
+  // followed by ':' as a member name, so an unparsable payload could put a value string
+  // in the diagnostic. JSON.parse validates the raw text first, without reserializing,
+  // and the syntax refusal names no value either.
+  put('.omp/agent/mcp.json', '{"API_KEY":"dummy-literal-value-7f3k":0,"API_KEY":"dummy-literal-value-7f3k":0}\n');
+  r = run();
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /is not valid JSON/);
+  assert.ok(!r.stderr.includes('dummy-literal-value-7f3k'), 'never prints the value');
+  assert.ok(!r.stderr.includes('is a duplicate object member name'), 'no diagnostic from malformed text');
+  assert.equal(snap('omp/agent/mcp.json'), beforeMcp, 'a refused run syncs nothing');
   // The same name in two different objects is ordinary JSON: two servers, each with its own
   // env reference, still capture. The two runs restore the snapshot this point started from.
   put('.omp/agent/mcp.json', JSON.stringify({ mcpServers: { a: { env: { API_KEY: '${A_API_KEY}' } }, b: { env: { API_KEY: '${B_API_KEY}' } } } }, null, 2) + '\n');

@@ -106,8 +106,9 @@ const continuationProblem = (lines, i, keyIndex) => {
 // before the credential walk saw the text. This scanner reads the bytes the machine
 // holds, so every occurrence counts. Keys decode escapes first, so escaped spellings
 // cannot split one name in two; each object gets its own key map, so the same name in two
-// objects never collides. Problems name the key and both lines, never the value. Invalid
-// JSON refuses through JSON.parse in jsonProblems regardless of what this scan sees.
+// objects never collides. Problems name the key and both lines, never the value.
+// Callers run JSON.parse on the text first: the scanner treats any string followed by
+// ':' as a member name, so on malformed text a value string could land in a diagnostic.
 /** @param {string} text @param {(message: string) => void} say @returns {void} */
 const duplicateMemberProblems = (text, say) => {
   /** @type {Record<string, string>} */
@@ -377,10 +378,17 @@ for (const item of ITEMS) {
       const configItem = configOrigins.get(origin); // origin of the bytes, not the path
       // Duplicate member names judge the raw bytes BEFORE toStoredForm: its parse and
       // reserialize step (a moved host path) drops every occurrence but the last, which
-      // would hide the duplicate from a scan of the stored text. The problem lands in
-      // `problems`, so the whole capture still refuses before any write.
-      if (configItem !== undefined && configItem.endsWith('.json'))
-        duplicateMemberProblems(bytes.toString('utf8'), msg => problems.push(`~/${rel}: ${msg}`));
+      // would hide the duplicate from a scan of the stored text. JSON.parse validates
+      // the raw text first, without reserializing: on malformed JSON the scanner could
+      // mistake a value string for a member name and print it. Malformed JSON refuses
+      // in jsonProblems either way, and the problem lands in `problems`, so the whole
+      // capture refuses before any write.
+      if (configItem !== undefined && configItem.endsWith('.json')) {
+        const rawText = bytes.toString('utf8');
+        let parsable = true;
+        try { JSON.parse(rawText); } catch { parsable = false; }
+        if (parsable) duplicateMemberProblems(rawText, msg => problems.push(`~/${rel}: ${msg}`));
+      }
       // Absolute paths of either platform form store under the snapshot home before any
       // gate, so a sync from Windows and from Linux write equal bytes and the gates judge
       // the stored text.
