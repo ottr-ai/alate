@@ -392,6 +392,14 @@ export function provisionFailureView(prov) {
   ];
 }
 
+// Skills the last provision run removed against the previous layer
+// (specs/baseline-version-lockstep.md). Zero, a missing count, or no state shows nothing.
+export function provisionLossView(prov) {
+  if (!prov || !(prov.lostSkills > 0)) return [];
+  const n = prov.lostSkills;
+  return [h('p', { class: 'meta alert', text: n + (n === 1 ? ' skill' : ' skills') + ' lost against the previous layer' })];
+}
+
 // ---------- bundle editing (overview) ----------
 
 // The six list kinds of a bundle or a project's effective list, with their row
@@ -508,6 +516,7 @@ function overviewView() {
   sheet.append(h('header', { class: 'sheet-head' },
     h('h1', { text: src.kind === 'repo' ? spec : src.name.split(/[\\/]/).filter(Boolean).pop() || spec }),
     h('p', { class: 'meta', text: (src.kind === 'repo' ? 'GitHub repo' : 'Local path ' + src.name) + (src.commitLabel || src.importedSha ? ' · commit ' + (src.commitLabel || src.importedSha.slice(0, 7)) : '') + ' · imported ' + relTime(src.importedAt) + provMeta }),
+    ...provisionLossView(prov),
     ...provisionFailureView(prov),
     h('p', { class: 'totals' },
       plural(rules.length, 'rule'), ', ', plural(user.skills.length, 'skill'), ', ', plural(user.plugins.length, 'plugin'), ', ',

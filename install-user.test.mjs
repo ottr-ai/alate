@@ -4928,6 +4928,187 @@ exit 0
     readFileSync(fileURLToPath(new URL('.github/workflows/install.yml', import.meta.url)), 'utf8').includes(`SKILLSPECTOR_REF: ${ref}`),
     `.github/workflows/install.yml must install the pinned build install-user.mjs requires (${ref})`,
   );
+  // Pin bump gate (specs/baseline-version-lockstep.md, section 4): a v2 baseline
+  // fingerprint binds the scanner_version that wrote it, so every shipped and example
+  // baseline must name the pin. A pin bump without regenerated baselines fails here.
+  const pinVersion = ref.slice(1);
+  const repoBaselines = [];
+  const findBaselines = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const child = join(dir, entry.name);
+      if (entry.isDirectory()) findBaselines(child);
+      else if (entry.name === '.skillspector-baseline.yaml') repoBaselines.push(child);
+    }
+  };
+  findBaselines(fileURLToPath(new URL('./shipped', import.meta.url)));
+  findBaselines(fileURLToPath(new URL('./examples/data', import.meta.url)));
+  assert.ok(repoBaselines.length > 0, 'the repo ships baselines to check');
+  for (const path of repoBaselines) {
+    const named = /^scanner_version:[ \t]*['"]?([^'"\s#]+)/m.exec(readFileSync(path, 'utf8'))?.[1];
+    assert.equal(named, pinVersion, `${path} must name scanner_version ${pinVersion} (the pin ${ref}); regenerate it with the pinned scanner`);
+  }
+
+  // Baseline version lockstep (specs/baseline-version-lockstep.md, acceptance a-d). The
+  // stubs report the pin read above, so the checks follow a pin bump. A version derived
+  // from the pin stands for a baseline another scanner wrote.
+  if (scanned) {
+    const staleVersion = pinVersion.replace(/\d+$/, n => String(Number(n) + 1));
+    assert.notEqual(staleVersion, pinVersion);
+    const pinStub = `SkillSpector ${ref}`;
+    const tmpReal = realpathSync(tmp);
+    const lkData = join(tmpReal, 'data-lockstep');
+    mkdirSync(join(lkData, 'user/omp/agent'), { recursive: true });
+    writeFileSync(join(lkData, 'user/omp/agent/config.yml'), 'modelRoles:\n  default: zai/glm\n');
+    const lkEnv = results => ({ ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), ALATE_PROVISION_RESULTS: results });
+    const lkResults = join(tmp, 'results-lockstep.json');
+    const lkRun = (h, extra) => {
+      rmSync(lkResults, { force: true });
+      const res = run(['--data', lkData, '--skip-plugins', ...extra], h, lkEnv(lkResults));
+      return { res, results: JSON.parse(readFileSync(lkResults, 'utf8')) };
+    };
+    const retroDir = join(shippedSkillsRoot, 'retro');
+    const retroMd = join(retroDir, 'SKILL.md');
+    const retroBaseline = join(retroDir, '.skillspector-baseline.yaml');
+    const retroMdOriginal = readFileSync(retroMd, 'utf8');
+    const retroBaselineOriginal = readFileSync(retroBaseline, 'utf8');
+    const staleBaseline = retroBaselineOriginal.replace(/^scanner_version:.*$/m, `scanner_version: ${staleVersion}`);
+    assert.notEqual(staleBaseline, retroBaselineOriginal, 'the vendored retro baseline names a scanner_version to change');
+    const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const mismatchLine = new RegExp(`^SkillSpector scan of \\S*${esc(join('.agents', 'skills', 'retro'))} stayed inconclusive: its shipped baseline names scanner_version ${esc(staleVersion)}, the scanner is ${esc(pinVersion)}, so no baseline fingerprint applies\\.$`);
+    const retroItem = results => results.items.find(i => i.item === 'user/agents/skills/retro');
+    try {
+      // (a) Layer mode: the vendored retro skill changes its bytes and carries a baseline
+      // another scanner wrote; the scan finds something. The previous copy rides into the
+      // new layer instead of a rejection that drops the skill.
+      const laHome = join(tmpReal, 'home-lockstep-layer');
+      const liveLayer = () => realpathSync(join(laHome, '.alate', 'current'));
+      writeStub(0, pinStub);
+      let { res: lr, results: lres } = lkRun(laHome, ['--layer']);
+      assert.equal(lr.status, 0, lr.stderr);
+      assert.equal(lres.lostSkills, 0, 'a clean run loses nothing');
+      const firstLayer = liveLayer();
+      assert.equal(readFileSync(join(firstLayer, '.agents/skills/retro/SKILL.md'), 'utf8'), retroMdOriginal);
+      writeFileSync(retroMd, `${retroMdOriginal}\n<!-- v2 -->\n`);
+      writeFileSync(retroBaseline, staleBaseline);
+      writeStub(0, pinStub, ['retro']);
+      ({ res: lr, results: lres } = lkRun(laHome, ['--layer']));
+      assert.equal(lr.status, 1, 'the inconclusive item fails the run');
+      assert.notEqual(liveLayer(), firstLayer, 'the run switched to a new layer');
+      assert.equal(readFileSync(join(liveLayer(), '.agents/skills/retro/SKILL.md'), 'utf8'), retroMdOriginal, 'the new layer holds the live bytes of the skill');
+      assert.equal(readFileSync(join(liveLayer(), '.agents/skills/retro/.skillspector-baseline.yaml'), 'utf8'), retroBaselineOriginal, 'the live baseline rides along');
+      const laRecord = JSON.parse(readFileSync(join(liveLayer(), '.alate/installed.json'), 'utf8'));
+      assert.ok(laRecord['agents/skills/retro/SKILL.md'], 'the new record keeps the skill');
+      let item = retroItem(lres);
+      assert.equal(item?.status, 'inconclusive', JSON.stringify(item));
+      assert.equal(item.rule, 'baseline version mismatch');
+      assert.equal(item.at, null);
+      assert.match(item.report.split('\n')[0], mismatchLine);
+      assert.ok(item.report.split('\n').length > 1, 'the scan report follows the first line');
+      assert.equal(lres.lostSkills, 0, 'a kept skill is not lost');
+      assert.match(lr.stdout, /SkillSpector scan of \S+ stayed inconclusive: its shipped baseline names scanner_version /, 'stdout names the inconclusive skill folder');
+      assert.ok(lr.stdout.includes(`user/agents/skills/retro — inconclusive: its shipped baseline names scanner_version ${staleVersion}, the scanner is ${pinVersion}, so no baseline fingerprint applies`), lr.stdout);
+      assert.ok(!lr.stdout.includes('lost against'), 'no lost-skill line');
+
+      // (c) Layer mode, real rejection: a finding under a baseline that names the scanner's
+      // version still leaves the skill out, and it counts as lost.
+      writeFileSync(retroMd, `${retroMdOriginal}\n<!-- v3 -->\n`);
+      writeFileSync(retroBaseline, retroBaselineOriginal);
+      ({ res: lr, results: lres } = lkRun(laHome, ['--layer']));
+      assert.equal(lr.status, 1, 'the rejection fails the run');
+      assert.ok(!existsSync(join(liveLayer(), '.agents/skills/retro')), 'the rejected skill is absent from the new layer');
+      item = retroItem(lres);
+      assert.equal(item?.status, 'rejected', JSON.stringify(item));
+      assert.equal(item.rule, 'SC2');
+      assert.equal(lres.lostSkills, 1, 'the dropped skill counts as lost');
+      assert.ok(lr.stdout.includes('1 skill(s) lost against the previous layer: user/agents/skills/retro'), lr.stdout);
+
+      // (b) In-place mode: the same mismatch keeps the installed copy and its record.
+      const lbHome = join(tmpReal, 'home-lockstep-inplace');
+      writeFileSync(retroMd, retroMdOriginal);
+      writeStub(0, pinStub);
+      let { res: br, results: bres } = lkRun(lbHome, []);
+      assert.equal(br.status, 0, br.stderr);
+      const lbRecordBefore = JSON.parse(readFileSync(join(lbHome, '.alate/installed.json'), 'utf8'));
+      writeFileSync(retroMd, `${retroMdOriginal}\n<!-- v2 -->\n`);
+      writeFileSync(retroBaseline, staleBaseline);
+      writeStub(0, pinStub, ['retro']);
+      ({ res: br, results: bres } = lkRun(lbHome, []));
+      assert.equal(br.status, 1, 'the inconclusive item fails the run');
+      assert.equal(readFileSync(join(lbHome, '.agents/skills/retro/SKILL.md'), 'utf8'), retroMdOriginal, 'the installed copy stays');
+      assert.equal(readFileSync(join(lbHome, '.agents/skills/retro/.skillspector-baseline.yaml'), 'utf8'), retroBaselineOriginal, 'the installed baseline stays');
+      const lbRecord = JSON.parse(readFileSync(join(lbHome, '.alate/installed.json'), 'utf8'));
+      assert.equal(lbRecord['agents/skills/retro/SKILL.md'], lbRecordBefore['agents/skills/retro/SKILL.md'], 'the record keeps the installed version');
+      assert.ok(br.stdout.includes('scan inconclusive user/agents/skills/retro, kept the previously installed version'), br.stdout);
+      item = retroItem(bres);
+      assert.equal(item?.status, 'inconclusive', JSON.stringify(item));
+      assert.equal(item.rule, 'baseline version mismatch');
+      assert.match(item.report.split('\n')[0], mismatchLine);
+      assert.equal(bres.lostSkills, 0, 'a kept skill is not lost');
+
+      // The other report shapes under the same stale baseline: unreviewed baseline
+      // acceptances are as unprovable as findings, while incomplete dependency coverage
+      // and a scan error still reject, because the baseline does not cause them.
+      const retroReport = (report, exit) => {
+        mkdirSync(reportsDir, { recursive: true });
+        writeFileSync(join(reportsDir, 'retro.json'), report);
+        writeFileSync(join(reportsDir, 'retro.exit'), `${exit}\n`);
+      };
+      writeStub(0, pinStub);
+      retroReport(scanReport([], [{ ...SC2_ISSUE, location: { file: 'SKILL.md', start_line: 1 }, match_fingerprint: 'sc2-accepted' }]), 0);
+      ({ res: br, results: bres } = lkRun(lbHome, []));
+      item = retroItem(bres);
+      assert.equal(item?.status, 'inconclusive', `an unreviewed acceptance under a stale baseline is inconclusive: ${JSON.stringify(item)}`);
+      assert.equal(item.rule, 'baseline version mismatch');
+      const lookupEntry = { outcome: 'partial', phase: 'static', reason_code: 'output_limit', message: 'Inspection reached its configured output limit.', path: 'requirements.txt', start_line: null, end_line: null, fatal: false };
+      retroReport(scanReport([SC2_ISSUE], [], { analysis_completeness: { is_complete: false, ledger_exceptions: [lookupEntry] } }), 1);
+      ({ res: br, results: bres } = lkRun(lbHome, []));
+      item = retroItem(bres);
+      assert.equal(item?.status, 'rejected', `incomplete dependency coverage still rejects: ${JSON.stringify(item)}`);
+      rmSync(join(reportsDir, 'retro.json'), { force: true });
+      rmSync(join(reportsDir, 'retro.exit'), { force: true });
+      writeStub(0, pinStub, [], ['retro']);
+      ({ res: br, results: bres } = lkRun(lbHome, []));
+      item = retroItem(bres);
+      assert.equal(item?.status, 'rejected', `a scan error still rejects: ${JSON.stringify(item)}`);
+      assert.equal(item.rule, 'scan error');
+    } finally {
+      rmSync(join(reportsDir, 'retro.json'), { force: true });
+      rmSync(join(reportsDir, 'retro.exit'), { force: true });
+      writeFileSync(retroMd, retroMdOriginal);
+      writeFileSync(retroBaseline, retroBaselineOriginal);
+      writeStub(0);
+    }
+
+    // (d) A data repo baseline that names another version than the pin refuses the run
+    // before the scanner probe, any scan, and any write, in both modes. The probe stub
+    // logs every call, the --version probe too.
+    const ldDir = join(lkData, 'user/omp/agent/skills/stale-base');
+    mkdirSync(ldDir, { recursive: true });
+    writeFileSync(join(ldDir, 'SKILL.md'), skillText('stale-base'));
+    writeFileSync(join(ldDir, '.skillspector-baseline.yaml'), `version: 2\nscanner_version: "${staleVersion}" # written by another scanner\nfindings: []\n`);
+    const probeDir = join(tmp, 'lockstep-probe');
+    const probeLog = join(probeDir, 'calls.log');
+    mkdirSync(probeDir, { recursive: true });
+    writeFileSync(join(probeDir, 'skillspector'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${probeLog}'\nif [ "$1" = "--version" ]; then echo '${pinStub}'; exit 0; fi\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
+    chmodSync(join(probeDir, 'skillspector'), 0o755);
+    for (const mode of [[], ['--layer']]) {
+      const ldHome = join(tmpReal, `home-lockstep-refuse${mode.length ? '-layer' : ''}`);
+      mkdirSync(ldHome, { recursive: true });
+      writeFileSync(join(ldHome, 'keep.txt'), 'machine\n');
+      rmSync(lkResults, { force: true });
+      const dr = run(['--data', lkData, '--skip-plugins', ...mode], ldHome, { ...process.env, PATH: `${probeDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), ALATE_PROVISION_RESULTS: lkResults });
+      assert.equal(dr.status, 1, `a stale data repo baseline refuses the run (${mode.join(' ') || 'in place'}): ${dr.stdout}`);
+      assert.ok(dr.stderr.includes(ref) && dr.stderr.includes(staleVersion), dr.stderr);
+      assert.match(dr.stderr, /lockstep/);
+      assert.ok(dr.stderr.includes('user/omp/agent/skills/stale-base/.skillspector-baseline.yaml'), 'the refusal names the baseline path');
+      const dres = JSON.parse(readFileSync(lkResults, 'utf8'));
+      assert.equal(dres.fatal, true);
+      assert.equal(dres.lostSkills, 0, 'a refused run loses nothing');
+      assert.ok(!existsSync(probeLog), 'the scanner never runs, not even the --version probe');
+      assert.deepEqual(readdirSync(ldHome), ['keep.txt'], 'the home stays unchanged: no install, no record, no layer');
+    }
+    rmSync(ldDir, { recursive: true, force: true });
+  }
 
   console.log('install-user.mjs ok');
 } finally {

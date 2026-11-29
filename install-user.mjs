@@ -559,6 +559,24 @@ const recordPass = passes => {
 // cache never stages at all. The CRLF source guard below the plan stays as defense in depth
 // for stale checkouts.
 const SHIPPED_BASELINE = '.skillspector-baseline.yaml';
+// The scanner_version a shipped baseline names (specs/baseline-version-lockstep.md): the
+// first top-level `scanner_version:` line, quotes and a trailing comment stripped. A v2
+// fingerprint binds that version, so a baseline written by another scanner suppresses
+// nothing. No file, no line, or an empty value: null, nothing to compare. An unreadable
+// file is null too: the hash and scan gates report it for the skill.
+/** @param {string} dir @returns {string | null} */
+const baselineScannerVersion = dir => {
+  let text;
+  try {
+    text = readFileSync(join(dir, SHIPPED_BASELINE), 'utf8');
+  } catch {
+    return null;
+  }
+  const m = /^scanner_version:(.*)$/m.exec(text);
+  if (!m) return null;
+  const value = m[1].replace(/\s+#.*$/, '').trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+  return value === '' ? null : value;
+};
 /** @param {string} dir @param {string} root @param {number} index @returns {string} */
 const stageScanCopy = (dir, root, index) => {
   // The staged tree nests under the staged root at the source's own path (the Windows drive
@@ -814,7 +832,7 @@ const scanOne = (scanner, dir, total, display, skill, entries, extraEnv = {}) =>
  * @param {string[]} skillDirs
  * @param {(dir: string) => string} keyOf the skill item key of a dir, as the provision results spell it
  * @param {Map<string, ReviewEntry[]>} reviews review entries by skill item key
- * @returns {Promise<{ rejected: Map<string, ScanRejection>, inconclusive: Map<string, string> }>}
+ * @returns {Promise<{ rejected: Map<string, ScanRejection>, inconclusive: Map<string, { report: string, rule: string | null }> }>}
  */
 const runScan = async (skillDirs, keyOf, reviews) => {
   // Trust first, probe second (specs/skillspector-scanner-trust.md): no candidate runs
@@ -885,16 +903,21 @@ const runScan = async (skillDirs, keyOf, reviews) => {
     const refused = refusals.length ? ` No trusted candidate served the scan:\n${refusals.map(r => `- ${r}`).join('\n')}.` : '';
     throw new Error(`skillspector not found; refusing to install ${skillDirs.length} skill snapshot(s).${refused} Remediation: set SKILLSPECTOR_BIN to an absolute scanner outside the home install-user writes into (${trustHome}), point SKILLSPECTOR_VENV at a root-owned venv outside that home, or install the pinned build (Python 3.12+) on PATH. To rebuild the venv (it must be root-owned and live outside the home): rm -rf "${venvRoot}" && python3 -m venv "${venvRoot}" && "${join(venvRoot, 'bin', 'pip')}" install "skillspector @ git+https://github.com/NVIDIA/SkillSpector@${SKILLSPECTOR_REF}", or install the pinned build, then retry: pip install "skillspector @ git+https://github.com/NVIDIA/SkillSpector@${SKILLSPECTOR_REF}"`);
   }
+  // The probed version, which the loop above held to the pin, without its product prefix:
+  // the spelling a shipped baseline's scanner_version uses.
+  const scannerVersion = /** @type {string} */ (reported).replace(/^SkillSpector v/, '');
   const passes = readPasses();
   // An unreadable skill dir cannot be hashed, so it cannot be keyed or cached: reject it
   // without scanning (rule `unreadable skill files`) instead of letting one bad dir stop
   // every other skill.
   /** @type {Map<string, ScanRejection>} */
   const rejected = new Map();
-  // Skills whose third scan still hit the runtime limit: the verdict is unprovable under
-  // this load, so the skill is never cached and never rejected (ALAT-203). The value is
+  // Skills whose verdict is unprovable, so the skill is never cached and never rejected:
+  // the third scan still hit the runtime limit (ALAT-203, rule null), or a rejecting
+  // verdict met a baseline another scanner version wrote (rule `baseline version
+  // mismatch`, specs/baseline-version-lockstep.md). The value carries the item's rule and
   // the report text the results file carries for the item.
-  /** @type {Map<string, string>} */
+  /** @type {Map<string, { report: string, rule: string | null }>} */
   const inconclusive = new Map();
   /** @type {Map<string, string>} */
   const keys = new Map();
@@ -948,10 +971,21 @@ const runScan = async (skillDirs, keyOf, reviews) => {
      * @returns {void}
      */
     const applyVerdict = (dir, res) => {
+      // Only a verdict that would reject for findings or unreviewed acceptances reads the
+      // baseline: a scan error and incomplete dependency coverage reject whatever it says.
+      const baseline = 'scanError' in res || res.lookupLimited === true || (!res.issues.length && !res.unreviewed.length) ? null : baselineScannerVersion(dir);
       if ('scanError' in res) {
         rejected.set(dir, { rule: 'scan error', report: `${res.scanError}${res.report ? `\n${res.report}` : ''}` });
         // Stdout too: the deploy log's tail must name the rejected skill folder.
         console.log(`${res.scanError} The skill is left out of this install.`);
+      } else if (baseline !== null && baseline !== scannerVersion) {
+        // A rejecting verdict under a baseline another scanner version wrote is unprovable
+        // (specs/baseline-version-lockstep.md): no fingerprint applies, so the gate cannot
+        // tell an accepted finding from a new one: never cached, never rejected.
+        const why = `its shipped baseline names scanner_version ${baseline}, the scanner is ${scannerVersion}, so no baseline fingerprint applies`;
+        inconclusive.set(dir, { report: `SkillSpector scan of ${dir} stayed inconclusive: ${why}.\n${res.report}`, rule: 'baseline version mismatch' });
+        // Stdout too: the deploy log's tail must name the inconclusive skill folder.
+        console.log(`SkillSpector scan of ${dir} stayed inconclusive: ${why}. The skill keeps its previous install status.`);
       } else if (res.issues.length) {
         rejected.set(dir, { rule: oneLine(res.issues[0].id), at: findingAt(res.issues[0]), report: res.report });
         // Stdout too: the deploy log's tail must name the rejected skill folder.
@@ -1045,7 +1079,7 @@ const runScan = async (skillDirs, keyOf, reviews) => {
               // unprovable under this load, so the skill is inconclusive — never cached,
               // never rejected — and keeps its previous install status.
               const why = 'the scan hit the scanner\'s runtime limit again even at the raised budgets (OSV 120 s, static 1200 s per artifact, workflow 2400 s), so its verdict stays unprovable under this load';
-              inconclusive.set(dir, `SkillSpector scan of ${dir} stayed inconclusive: ${why}.\n${pass3.report}`);
+              inconclusive.set(dir, { report: `SkillSpector scan of ${dir} stayed inconclusive: ${why}.\n${pass3.report}`, rule: null });
               // Stdout too: the deploy log's tail must name the inconclusive skill folder.
               console.log(`SkillSpector scan of ${dir} stayed inconclusive: ${why}. The skill keeps its previous install status.`);
             } else {
@@ -1161,6 +1195,8 @@ const items = [];
 let fatal = false;
 let error = null;
 let nestedFailed = false;
+// Skills this run lost against the previous record; the results file always carries it.
+let lostSkills = 0;
 // A failed item's report is diagnostics with a bound, like every stored report.
 /** @param {string} report @returns {string} */
 const capReport = report => report.length > 4000 ? `${report.slice(0, 4000)}…` : report;
@@ -2136,6 +2172,32 @@ try {
       ].join('\n'));
     }
   }
+  // Lockstep refusal (specs/baseline-version-lockstep.md), before the scanner probe, any
+  // scan, and any write, in both modes: a v2 baseline fingerprint binds the scanner_version
+  // that wrote it, so a data repo baseline that names another version than the pin
+  // suppresses nothing, and the scan would reject every skill whose accepted findings it
+  // holds (the 2026-11-28 pin bump dropped 54 skills from every layer for 11 hours). The
+  // vendored shipped skills stay out: their baselines live in this repo, and a test pins
+  // them to the pin.
+  const pinVersion = SKILLSPECTOR_REF.slice(1);
+  /** @type {[string, string][]} */
+  const staleBaselines = [];
+  for (const dir of skillDirs) {
+    if (rejectedSkills.has(dir)) continue;
+    const version = baselineScannerVersion(dir);
+    if (version !== null && version !== pinVersion) staleBaselines.push([`${skillKey(userRoot, dir)}/${SHIPPED_BASELINE}`, version]);
+  }
+  if (staleBaselines.length) {
+    staleBaselines.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const named = staleBaselines.slice(0, 5);
+    throw new Error([
+      `refusing: the SkillSpector pin ${SKILLSPECTOR_REF} does not match the scanner_version of ${staleBaselines.length} shipped baseline${staleBaselines.length === 1 ? '' : 's'} of ${data.dir}: ${[...new Set(staleBaselines.map(([, v]) => v))].sort().join(', ')}.`,
+      'A baseline fingerprint binds the scanner version that wrote it, so the scan would treat every accepted finding as new and reject the skill.',
+      ...named.map(([path, v]) => `  ${path} (scanner_version ${v})`),
+      ...(staleBaselines.length > named.length ? [`  … and ${staleBaselines.length - named.length} more`] : []),
+      'Keep the lockstep rule: SKILLSPECTOR_REF in alate (install-user.mjs, Dockerfile, .github/workflows/install.yml), the data repo gate REF (.githooks/skillspector-scan.sh), and every shipped baseline (data repo and shipped/ottr/) change together, regenerated with the new scanner.',
+    ].join('\n'));
+  }
   if (!layerMode && (skillDirs.length || shippedScanDirs.length)) {
     /** @param {string} dir @returns {string} */
     const itemKey = dir => shippedDirKey.get(dir) ?? skillKey(userRoot, dir);
@@ -2157,10 +2219,11 @@ try {
     // An inconclusive scan keeps the skill's previous install status (ALAT-203): the
     // retention below treats it exactly like a scan rejection — its rels strip from
     // plan/current/conflicts and its record-matching installed copy stays whole — but the
-    // item reports `inconclusive` with rule and position null, never a rejection. A skill
+    // item reports `inconclusive` with position null, never a rejection (rule null after
+    // the runtime limit, `baseline version mismatch` after a stale baseline). A skill
     // nothing installed yet has no copy to keep, so the retention paths leave it out.
-    for (const [dir, report] of scan.inconclusive) {
-      failItem(itemKey(dir), 'inconclusive', null, null, report);
+    for (const [dir, { report, rule }] of scan.inconclusive) {
+      failItem(itemKey(dir), 'inconclusive', rule, null, report);
       rejectedSkills.add(dir);
       scanRejected.add(dir);
       inconclusiveKeys.add(itemKey(dir));
@@ -2470,11 +2533,11 @@ try {
         // skill's prefix are restored from the copied bytes — the rels the copied tree
         // lacks drop out. No live counterpart (the skill is new): the dir drops from the
         // fresh layer exactly like a rejected skill. A shelf snapshot dir is report-only.
-        for (const [dir, report] of scan.inconclusive) {
+        for (const [dir, { report, rule }] of scan.inconclusive) {
           const item = itemKey(dir);
           if (!failed.has(item)) {
             failed.add(item);
-            failItem(item, 'inconclusive', null, null, report);
+            failItem(item, 'inconclusive', rule, null, report);
           }
           if (!layerOwned.has(dir)) continue;
           assertLayer();
@@ -2700,8 +2763,8 @@ try {
     if (failed.length) {
       console.log('Failed items:');
       for (const f of failed) {
-        // An inconclusive item carries no rule; the why text rides as the first line of its
-        // report, after the boilerplate prefix, and the full report stays in the results file.
+        // An inconclusive item's why text rides as the first line of its report, after the
+        // boilerplate prefix, and the full report stays in the results file.
         if (f.status === 'inconclusive') {
           console.log(`  ${f.item} — inconclusive: ${(f.report ?? '').split('\n')[0].replace(/^SkillSpector scan of .*? stayed inconclusive: /, '').replace(/\.$/, '')}`);
           continue;
@@ -2712,6 +2775,17 @@ try {
         if (f.status === 'no-origin' && f.report) console.log(`    ${f.report}`);
       }
     }
+    // Lost skills (specs/baseline-version-lockstep.md): a failed skill item whose folder
+    // held at least one file in the previous record (the live layer's in layer mode, the
+    // home's in place) and holds none in the new one. A skill the snapshot dropped has no
+    // failed item, so a deliberate drop never counts. Set only on a finished run: a refused
+    // run switches nothing and reports 0.
+    const lostKeys = [...new Set(failed.map(f => f.item))].filter(key => {
+      const prefix = `${key.slice('user/'.length)}/`;
+      return key.startsWith('user/') && Object.keys(last).some(rel => rel.startsWith(prefix)) && !Object.keys(current).some(rel => rel.startsWith(prefix));
+    });
+    lostSkills = lostKeys.length;
+    if (lostSkills > 0) console.log(`${lostSkills} skill(s) lost against the previous ${layerMode ? 'layer' : 'install'}: ${lostKeys.join(', ')}`);
     if (failed.length || nestedFailed) process.exitCode = 1;
   } catch (err) {
     // A layer that never went live must not survive its own failed install; a path this run
@@ -2733,6 +2807,6 @@ try {
 } finally {
   // The server's per-item results, whatever the run's outcome; a refusal carries
   // fatal: true and the items the gates judged before it.
-  if (process.env[PROVISION_ENV]) writeProvisionResults(/** @type {string} */ (process.env[PROVISION_ENV]), { fatal, error, items });
+  if (process.env[PROVISION_ENV]) writeProvisionResults(/** @type {string} */ (process.env[PROVISION_ENV]), { fatal, error, items, lostSkills });
   cleanupData(data);
 }

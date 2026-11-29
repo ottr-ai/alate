@@ -54,13 +54,16 @@ Every item gets exactly one result:
   In-place mode: the item gets the scan-rejected retention treatment (ALAT-178) with the
   note `scan inconclusive <item key>, kept the previously installed version`. A skill
   that never installed is left out. Layer mode: the fresh layer carries the live layer's
-  previous bytes for the skill, or drops a skill with no previous install.
+  previous bytes for the skill, or drops a skill with no previous install. A scan that
+  would reject a skill for findings while its baseline names another scanner version
+  gets the same treatment (`specs/baseline-version-lockstep.md`).
 
 `rejected` carries the first finding as `rule` and `at`, plus the full report text
 (scan reports capped at 4000 characters). A scan gate error carries
 `rule: "scan error"` and no position; its report starts with the failure line and
 carries the scanner output. `inconclusive` carries `rule: null` and `at: null`; its
-report starts with the reason line and carries the last scan report.
+report starts with the reason line and carries the last scan report. A baseline
+version mismatch is the one exception: it carries `rule: "baseline version mismatch"`.
 
 ## Exit codes and output
 

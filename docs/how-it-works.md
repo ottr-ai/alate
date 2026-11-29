@@ -125,6 +125,22 @@ stateDiagram-v2
 - **pendingReimport** — `importedSha` differs from `provisionedSha` (`pending` in the `/health` payload); an edit through `PUT /api/file` or a re-import lands here.
 - **behind** — `dashCheck`/`updateCheck` saw a newer `remoteSha` (`available` flag in `/api/updates`); with `autoUpdate` enabled, `dashCheck` re-imports on its own, which makes the snapshot `pendingReimport`.
 
+## SkillSpector pin bump
+
+A v2 baseline fingerprint binds the `scanner_version` that wrote it. When the scanner version changes, no fingerprint applies, and every accepted finding comes back as a new finding (2026-11-28: 54 skills left the layers for about 11 hours). Thus the pin moves in lockstep (`specs/baseline-version-lockstep.md`):
+
+1. Change `SKILLSPECTOR_REF` in `install-user.mjs`, `Dockerfile`, and `.github/workflows/install.yml` to the new tag.
+2. Change the gate REF in the data repo (`.githooks/skillspector-scan.sh`) to the same tag.
+3. Regenerate every shipped baseline with the new scanner: the data repo skills and `shipped/ottr/` in this repo. Each `.skillspector-baseline.yaml` must name the new `scanner_version`.
+4. Merge the data repo change and the alate change together.
+
+Two checks hold the rule:
+
+- `install-user.test.mjs` fails when a baseline under `shipped/` or `examples/data/` names another version than the pin.
+- `install-user.mjs` refuses the whole run before any scan when a data repo baseline names another version than the pin. The live layer stays.
+
+If a scanned skill still meets a baseline of another version, the scan result is `inconclusive` with rule `baseline version mismatch`. The skill keeps its previous copy. The provision record counts the skills that a run lost against the previous layer (`lostSkills`), and the dashboard shows that number.
+
 ## Limits
 
 Read at the level of structure and control flow: the script bodies, `server.ts`, `lib/data.mjs`, `lib/updates.mjs`, `web/dashboard.mjs`, `web/sw.js`, `web/diff.mjs`, and the section layout of `web/app.js`. Not read: the test files (`*.test.mjs`), the full text of `web/style.css`, the icon assets, `tsconfig.json`, and the full body text of the CI workflow files beyond their headers.

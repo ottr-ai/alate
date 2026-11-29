@@ -5,6 +5,8 @@ RUN apk add --no-cache git
 # and refuses to run without the scanner (fail-closed), so the image that provisions must
 # carry it. This ref must match SKILLSPECTOR_REF in install-user.mjs (the test suite checks
 # the pair); Python 3.12+ is the script's requirement. A wrong ref fails the build loudly.
+# Lockstep rule: a pin bump also changes the data repo gate REF and regenerates every
+# shipped baseline (docs/how-it-works.md, "SkillSpector pin bump").
 # Transitive pip deps float within the pin's ranges; yara-python compiles from source on
 # musl, so the compiler toolchain is install-only and leaves with the same layer.
 ARG SKILLSPECTOR_REF=v2.13.0

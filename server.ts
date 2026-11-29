@@ -110,7 +110,7 @@ interface ProvisionItem { item: string; status: 'installed' | 'unchanged' | 'add
 // the results to the imported snapshot, so a stale set is never shown for a newer snapshot.
 // failures holds the scripts of a whole-run failure (non-zero exit or null code) with their
 // captured output, so a refusal or a crashed child is visible when items alone show nothing.
-interface ProvisionState { at: string; sha: string | null; ok: boolean; items: ProvisionItem[]; failures: ProvisionResult[] }
+interface ProvisionState { at: string; sha: string | null; ok: boolean; items: ProvisionItem[]; failures: ProvisionResult[]; lostSkills: number }
 
 function loadConfig(): Config {
   try {
@@ -205,11 +205,12 @@ const REPORT_CAP = 4000
 
 // Read one child's results file (specs/provision-item-by-item.md). A missing or unparseable
 // file means no data; the caller fails closed on it.
-function readProvisionResults(file: string): { fatal: boolean; items: { item: string; status: ProvisionItem['status']; rule?: unknown; at?: unknown; report?: unknown }[] } | null {
+function readProvisionResults(file: string): { fatal: boolean; lostSkills: number; items: { item: string; status: ProvisionItem['status']; rule?: unknown; at?: unknown; report?: unknown }[] } | null {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'))
     if (!parsed || typeof parsed.fatal !== 'boolean' || !Array.isArray(parsed.items)) return null
-    return parsed
+    // lostSkills (specs/baseline-version-lockstep.md): anything but a non-negative safe integer counts 0.
+    return { ...parsed, lostSkills: Number.isSafeInteger(parsed.lostSkills) && parsed.lostSkills >= 0 ? parsed.lostSkills : 0 }
   } catch {
     return null
   }
@@ -249,6 +250,7 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
     const projectsRoot = config.projectsRoot ?? (copiedSource?.kind === 'path' && copiedSource.name ? dirname(copiedSource.name) : null)
     const results: ProvisionResult[] = []
     const merged = new Map<string, ProvisionItem>()
+    let lostSkills = 0
     for (const script of SCRIPTS) {
       const resultsFile = join(tmp, `${script}.results.json`)
       const env = childEnv()
@@ -336,6 +338,7 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       // Merge per-item results by stable key; the worse status wins, and reports join.
       const parsed = readProvisionResults(resultsFile)
       if (parsed) {
+        lostSkills += parsed.lostSkills
         for (const entry of parsed.items) {
           if (!entry || typeof entry.item !== 'string' || !(entry.status in STATUS_RANK)) continue
           const status = entry.status
@@ -365,6 +368,7 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       ok: results.every(r => r.code === 0),
       items: [...merged.values()].sort((a, b) => (a.item < b.item ? -1 : a.item > b.item ? 1 : 0)),
       failures: results.filter(r => r.code !== 0),
+      lostSkills,
     } satisfies ProvisionState
     persistDash()
     return { results, copiedSha: copiedSource?.importedSha || null }

@@ -1562,6 +1562,40 @@ try {
     assert.equal(bad.rule, 'hidden character U+200B', 'the rejection rule is the shaped problem rule');
     assert.match(bad.at, /\d+:\d+$/, 'the rejection position is a line:column pair');
     assert.equal(bad.report, expectedReport, 'a 4000-char report is stored verbatim, with no ellipsis');
+    // specs/baseline-version-lockstep.md: the store always carries the summed lostSkills
+    // count; this run loses no previously installed skill, so the sum is 0.
+    assert.equal(body.provision.lostSkills, 0, 'the stored provision state carries lostSkills 0');
+  }
+
+  // Lost-skill sum (specs/baseline-version-lockstep.md): an own-covered skill installs
+  // clean, then a hidden character in its SKILL.md makes the content gate reject it. The
+  // in-place run deletes the previously installed copy, so install-user.mjs reports one
+  // lost skill and the store carries lostSkills 1 through /api/state.
+  {
+    const lossDir = join(tmp, 'skill-loss');
+    const keepDir = join(lossDir, 'user', 'omp', 'agent', 'skills', 'keep');
+    mkdirSync(keepDir, { recursive: true });
+    writeFileSync(join(lossDir, 'upstreams.json'), JSON.stringify({ own: ['user/omp/agent/skills/keep'] }));
+    writeFileSync(join(keepDir, 'SKILL.md'), '---\nname: keep\ndescription: keep skill\n---\n');
+    r = await postJson('/config', { path: lossDir }, true);
+    assert.equal(r.status, 200);
+    r = await postJson('/provision', {}, true);
+    assert.equal(r.status, 200);
+    body = await (await get('/api/state')).json();
+    const clean = body.provision.items.find(i => i.item === 'user/omp/agent/skills/keep');
+    assert.ok(clean && ['installed', 'unchanged'].includes(clean.status), `the covered skill installs clean (got ${JSON.stringify(clean)})`);
+    assert.equal(body.provision.lostSkills, 0, 'a clean run loses no skill');
+    writeFileSync(join(keepDir, 'SKILL.md'), '---\nname: keep\ndescription: keep skill\n---\nx\u200b\n');
+    // The provision runs on the stored snapshot: re-import the path so it holds the edit.
+    r = await postJson('/config', { path: lossDir }, true);
+    assert.equal(r.status, 200);
+    r = await postJson('/provision', {}, true);
+    assert.equal(r.status, 200);
+    body = await (await get('/api/state')).json();
+    const lost = body.provision.items.find(i => i.item === 'user/omp/agent/skills/keep');
+    assert.equal(lost?.status, 'rejected', 'the hidden character rejects the skill');
+    assert.equal(lost.rule, 'hidden character U+200B');
+    assert.equal(body.provision.lostSkills, 1, 'the deleted previously installed skill counts as one lost skill');
   }
 
   // Joined-report cap past REPORT_CAP: both scripts report the same uncovered MCP server
@@ -8172,6 +8206,20 @@ exit 0
       assert.equal(legacy.length, 1);
       assert.equal(legacy[0].className, 'meta alert');
       assert.equal(legacy[0].textContent, 'Provision failed');
+
+      // f. Lost skills (specs/baseline-version-lockstep.md): 0, a missing count, or no state
+      // show nothing; one and three show the danger line with the right noun.
+      assert.deepEqual(app.provisionLossView(null), []);
+      assert.deepEqual(app.provisionLossView({ ok: true }), []);
+      assert.deepEqual(app.provisionLossView({ ok: true, lostSkills: 0 }), []);
+      const lostOne = app.provisionLossView({ ok: true, lostSkills: 1 });
+      assert.equal(lostOne.length, 1);
+      assert.equal(lostOne[0].tag, 'p');
+      assert.equal(lostOne[0].className, 'meta alert');
+      assert.equal(lostOne[0].textContent, '1 skill lost against the previous layer');
+      const lostThree = app.provisionLossView({ ok: false, lostSkills: 3 });
+      assert.equal(lostThree.length, 1);
+      assert.equal(lostThree[0].textContent, '3 skills lost against the previous layer');
     } finally {
       for (const [k, v] of saved) { if (v === undefined) delete globalThis[k]; else setGlobal(k, v); }
     }
