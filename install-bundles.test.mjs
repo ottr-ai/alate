@@ -67,15 +67,11 @@ const put = (dir, rel, text) => {
 };
 const skillMd = name => `---\nname: ${name}\ndescription: Test skill.\n---\nBody\n`;
 const SKILLS = ['core-skill', 'gamedev-skill', 'shelf-skill'];
-const PROJECTS_JSON = JSON.stringify({
-  contextFiles: [],
-  projects: { alpha: { bundles: ['gamedev-2d'] }, beta: [] },
-});
 
 /**
  * Builds a fresh fixture pair and returns the run helper. opts.flip holds
  * scenario mutations keyed by a short name.
- * @param {{ bundles?: boolean, unknownSkill?: boolean, unknownBundle?: boolean, unknownPlugin?: boolean, dropBundleSkill?: string, badOs?: boolean, missingOs?: boolean, piRoot?: boolean }} [opts]
+ * @param {{ bundles?: boolean, unknownSkill?: boolean, unknownBundle?: boolean, unknownPlugin?: boolean, dropBundleSkill?: string, badOs?: boolean, missingOs?: boolean, piRoot?: boolean, escapeApt?: boolean, escapeSkills?: boolean, escapeUnref?: boolean, insideLink?: boolean }} [opts]
  */
 const fixture = (opts = {}) => {
   const n = readdirSync(tmp).length;
@@ -121,6 +117,21 @@ const fixture = (opts = {}) => {
         { name: 'bundle-win-only', os: ['win32'], url: 'https://example/bw.exe', sha256: 'd'.repeat(64), unpack: 'none' },
       ]));
     }
+    // A bundles/<name> directory symlink is a bundle-folder candidate: the escape
+    // variants link to a folder beside the data repo holding one outside list
+    // file, insideLink links to a real folder inside the data repo (below
+    // bundles/ but inside the repo, the legitimate case).
+    if (opts.escapeApt || opts.escapeSkills || opts.escapeUnref) {
+      const outside = join(tmp, `outside-${n}`);
+      mkdirSync(join(outside, 'evil'), { recursive: true });
+      if (opts.escapeSkills) put(outside, 'evil/skills.txt', 'gamedev-skill\n');
+      else put(outside, 'evil/apt.txt', 'SECRET_TOKEN=hunter2-folder-level\n');
+      symlinkSync(join(outside, 'evil'), join(dataDir, 'bundles', 'evil'), 'dir');
+    }
+    if (opts.insideLink) {
+      put(dataDir, 'elsewhere/real-bundle/apt.txt', 'linked-pkg\n');
+      symlinkSync(join(dataDir, 'elsewhere', 'real-bundle'), join(dataDir, 'bundles', 'link'), 'dir');
+    }
   }
   put(dataDir, 'workers/alpha/skills.txt', 'gamedev-skill\n');
   put(dataDir, 'workers/alpha/apt.txt', 'pkg-three\n');
@@ -147,9 +158,14 @@ const fixture = (opts = {}) => {
     },
     { name: 'win-only', os: ['win32'], url: 'https://example/fleet.exe', sha256: 'b'.repeat(64), unpack: 'none' },
   ]));
+  // The escapeApt and escapeSkills bundles are referenced (their bytes would ride
+  // the merge paths); escapeUnref stays unreferenced, the folder is planted only.
+  const alphaBundles = ['gamedev-2d'];
+  if (opts.escapeApt || opts.escapeSkills) alphaBundles.push('evil');
+  if (opts.insideLink) alphaBundles.push('link');
   put(dataDir, 'projects/projects.json', opts.unknownBundle
     ? JSON.stringify({ contextFiles: [], projects: { alpha: { bundles: ['ghost-bundle'] }, beta: [] } })
-    : PROJECTS_JSON);
+    : JSON.stringify({ contextFiles: [], projects: { alpha: { bundles: alphaBundles }, beta: [] } }));
   const run = extra => spawnSync(process.execPath, [join(scriptDir, 'install-user.mjs'), '--home', homeDir, '--data', dataDir, '--skip-plugins', ...extra], {
     encoding: 'utf8',
     env: sandbox(),
@@ -292,6 +308,34 @@ try {
     };
     for (const file of ['skills.txt', 'plugins.txt', 'apt.txt', 'tools.json', 'env.txt', 'requirements.txt']) linkCase(`workers/alpha/${file}`, `workers/alpha/${file}`);
     linkCase('projects/projects.json', 'projects/projects.json');
+
+    // A bundles/<name> directory symlink that resolves outside the data repo
+    // refuses the whole run in the plan phase, before any read of the folder:
+    // the containment message names the breach, and the outside bytes reach no
+    // output and no installed file. escapeApt and escapeSkills ride the two
+    // merge paths (worker file, name list), escapeUnref is planted without a
+    // projects.json reference. The skills fixture name would merge and the apt
+    // line would install verbatim if any read went through, so the leak
+    // needles below judge the real merge surfaces.
+    for (const [opts, needle] of /** @type {[[Record<string, boolean>, string]]} */ ([
+      [{ escapeApt: true }, 'SECRET_TOKEN=hunter2'],
+      [{ escapeSkills: true }, 'gamedev-skill'],
+      [{ escapeUnref: true }, 'SECRET_TOKEN=hunter2'],
+    ])) {
+      ({ homeDir, run } = fixture(opts));
+      r = run([]);
+      assert.equal(r.status, 1, `an escaping bundle folder refuses the run (${JSON.stringify(opts)}): ${r.stderr}`);
+      assert.match(r.stderr, /is outside/, `the refusal names the containment breach (${JSON.stringify(opts)})`);
+      assert.ok(!r.stdout.includes(needle) && !r.stderr.includes(needle), `no outside bytes reach the output (${needle})`);
+      assert.ok(!existsSync(join(homeDir, '.omp')), 'the refusal writes nothing into the home');
+    }
+
+    // A bundle folder symlinked to a location inside the data repo is a bundle
+    // folder like a real directory: referenced, its lists merge in order.
+    ({ dataDir, homeDir, run } = fixture({ insideLink: true }));
+    r = run([]);
+    assert.equal(r.status, 0, `an inside bundle-folder symlink installs: ${r.stderr}`);
+    assert.equal(got(homeDir, '.ottr/workers/alpha/apt.txt'), 'pkg-one\npkg-two\nlinked-pkg\npkg-three\n', 'the linked bundle merges between the named bundle and the project list');
 
     // Migration: no bundles/ dir installs as today, with the legacy manifest form.
     ({ dataDir, homeDir, run } = fixture({ bundles: false }));

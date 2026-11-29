@@ -163,6 +163,7 @@ Every refusal stops the run in the plan phase, before the first write.
 - An unknown name in a `workers/<p>/skills.txt` or `plugins.txt` stops the run. The message names the project and the item.
 - A `bundles` entry that names no folder under `bundles/` stops the run. The message names the project and the bundle.
 - A file in a bundle folder that is not one of the six list files stops the run. The message names the bundle and the file.
+- A `bundles/<name>` folder that is a directory symlink resolving outside the data repo stops the run before any read of the folder, so no outside content reaches an install or a message. A symlink that resolves inside the data repo is a bundle folder like a real directory.
 
 ### Turn consumption
 

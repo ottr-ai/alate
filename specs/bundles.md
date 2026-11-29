@@ -241,7 +241,21 @@ the first write, the scan gate, and any layer creation:
   file, with the validator's first rule;
 - a `workers/<p>/` list file or `projects/projects.json` that is a link out of
   the data repo: the read refuses with the source containment rule instead of
-  following the link, so no byte of the link target reaches a message.
+  following the link, so no byte of the link target reaches a message;
+- a `bundles/<name>` entry that is a directory symlink resolving outside the
+  data repo. The run refuses before any read of the folder (`Source ... is
+  outside ...`); no outside byte reaches a list, a message, or an install;
+- a `bundles/<name>` entry that is a symlink to a file, or a dangling link. It
+  refuses as the misplaced or missing folder it resolves to.
+
+A `bundles/<name>` directory symlink that resolves inside the data repo is a
+bundle folder like a real directory. The plan phase reads every bundle folder
+through that containment check, referenced or not. The install's worker-list
+validation walk still skips symlinked `bundles/` entries (`isDirectory()` on
+an lstat dirent). That skip is unreachable for escaping folders: the plan
+refused the run first. For inside folders the skip is harmless: the plan
+already read and containment-checked their bytes, and every merged list
+re-validates before any write.
 
 ## Gates and deletions
 
