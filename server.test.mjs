@@ -10331,6 +10331,16 @@ exit 0
         assert.equal(readFileSync(cfgA, 'utf8'), whole, `${step}: the old config file stays whole`);
         assert.deepEqual(leftovers(), [], `${step}: no temp file remains`);
       }
+      // An owner-bit umask (0400) must not leave a config file that a non-root restart
+      // cannot read: the save sets mode 0600 on the temp file itself.
+      if (process.platform !== 'win32') {
+        writeFileSync(fault, 'umask');
+        r = await fetch(new URL('/api/settings', base), { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'alate-test-umask' }) });
+        assert.equal(r.status, 200, 'umask 0400: the save answers 200');
+        assert.equal(statSync(cfgA).mode & 0o777, 0o600, 'umask 0400: the saved config file has mode 0600');
+        assert.equal(JSON.parse(readFileSync(cfgA, 'utf8')).token, 'alate-test-umask', 'umask 0400: the save replaced the config file');
+        assert.deepEqual(leftovers(), [], 'umask 0400: no temp file remains');
+      }
     } finally {
       await stopServer(srvA);
     }

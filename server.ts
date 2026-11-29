@@ -131,12 +131,16 @@ function loadConfig(): Config {
 // A temp file in the config's own folder, then a rename over the config file: a sibling
 // read (and a crash mid-save) sees the whole old file or the whole new one, never a cut
 // one. The periodic dashboard check saves on every tick, so an in-place write raced readers.
-// O_EXCL ('wx') creates the temp file fresh with mode 0600 and never writes through a
-// planted name; a failed save removes only the temp file it created.
+// O_EXCL ('wx') creates the temp file fresh and never writes through a planted name. The
+// chmod sets 0600 whatever the umask: an owner-bit umask (0400) would otherwise leave a
+// file that a non-root restart cannot read, and loadConfig would drop the saved key. As
+// before, a file system that refuses chmod keeps the created mode. A failed save removes
+// only the temp file it created.
 function saveConfig(cfg: Config): void {
   const tmp = `${CONFIG_FILE}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
   try {
     writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+    try { chmodSync(tmp, 0o600) } catch {}
     renameSync(tmp, CONFIG_FILE)
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') rmSync(tmp, { force: true })
