@@ -32,12 +32,15 @@ import { fileURLToPath } from 'node:url';
 
 // Tests reach these files by spawning them as child processes, or through a spawned
 // file's own imports, so a static import scan cannot see the edge. Values are filtered
-// to the chain being run.
-const SPAWN_EDGES = {
+// to the chain being run. mutant-run.test.mjs's reach probe enforces that every chain
+// test named here sits in the runner chain of the config that mutates the key.
+export const SPAWN_EDGES = {
   'sync.mjs': ['sync.test.mjs', 'clone.test.mjs'],
-  'install-user.mjs': ['install-user.test.mjs', 'sync-user.test.mjs'],
-  'sync-user.mjs': ['sync-user.test.mjs'],
-  'sync-projects.mjs': ['sync-projects.test.mjs'],
+  'install-user.mjs': ['install-user.test.mjs', 'sync-user.test.mjs', 'canonical-form.test.mjs', 'install-bundles.test.mjs'],
+  'sync-user.mjs': ['sync-user.test.mjs', 'canonical-form.test.mjs'],
+  'sync-projects.mjs': ['sync-projects.test.mjs', 'install-projects.test.mjs'],
+  'install-projects.mjs': ['install-projects.test.mjs', 'architecture.test.mjs'],
+  'lib/server-worker.mjs': ['server.test.mjs'],
   'server.ts': ['server.test.mjs'],
   'web/dashboard.mjs': ['server.test.mjs'],
 };

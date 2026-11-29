@@ -2,10 +2,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // Mutation gate for the provisioning CLIs: `npm run test:mutation` runs this config after
-// stryker.config.mjs. It mutates lib/data.mjs and the four CLI scripts with the CLI
+// stryker.config.mjs. It mutates lib/data.mjs, the five CLI scripts, and the
+// lib/bundles.mjs, lib/worker-lists.mjs and lib/env-proxy.mjs libs with the CLI
 // self-checks as the runner, so the security gates that live outside the server
 // (ruleProblems, redactSecrets, safeRel, checkDestination, forTarget, the CONFIG origin
-// gate, the hidden-character scan) are mutated like the server half.
+// gate, the hidden-character scan) are mutated like the server half, together with the
+// bundles, worker-list and env-proxy logic the range after the 2026-11-07 measurement
+// added. The runner chain is pinned by the reach probe in scripts/mutant-run.test.mjs:
+// every chain test that reaches a mutated file must sit in this command.
 // ponytail: the command is scripts/mutant-run.mjs, which runs only the test files that
 // reach the mutated file first and the rest after, so every mutant still faces the whole
 // chain. coverageAnalysis stays "off": the CLI suites exercise the scripts through
@@ -16,7 +20,7 @@ export default {
   testRunner: "command",
   commandRunner: {
     command:
-      "node scripts/mutant-run.mjs sync.test.mjs install-user.test.mjs sync-user.test.mjs sync-projects.test.mjs clone.test.mjs skills/create-data-repo/scan-secrets.test.mjs",
+      "node scripts/mutant-run.mjs zero-deps.test.mjs license-gate.test.mjs sync.test.mjs install-user.test.mjs sync-user.test.mjs sync-projects.test.mjs install-projects.test.mjs lib/bundles.test.mjs lib/canonical.test.mjs install-bundles.test.mjs canonical-form.test.mjs architecture.test.mjs clone.test.mjs skills/create-data-repo/scan-secrets.test.mjs lib/env-proxy.test.mjs",
   },
   coverageAnalysis: "off",
   // TypeScript 7 (the native port, since f8cc3ec) no longer exports
@@ -29,6 +33,9 @@ export default {
   // two runs may execute concurrently.
   incremental: true,
   incrementalFile: "stryker-incremental-cli.json",
+  // Stored results predate any suite or mutate-set growth: a mutant judged a survivor
+  // before new tests landed is served stale. Delete this file after growing the runner
+  // chain or the mutate set (as the 2026-11-29 growth did) before the next run.
   tempDirName: join(tmpdir(), "alate-stryker-cli"),
   concurrency: 8,
   // Budget per run = timeoutMS + timeoutFactor x dry-run net time. The CLI suites spawn
@@ -38,17 +45,23 @@ export default {
   // a timeout verdict for a merely slow mutant is a false kill.
   timeoutMS: 20000,
   timeoutFactor: 4,
-  // The dry run itself gets this ceiling (default 5 minutes): the CLI chain's net
-  // time reaches 4 minutes under load, so the default kills the initial run.
-  dryRunTimeoutMinutes: 10,
-  mutate: ["lib/data.mjs", "sync.mjs", "install-user.mjs", "sync-user.mjs", "sync-projects.mjs"],
+  // The dry run itself gets this ceiling (default 5 minutes): the CLI chain grew to the
+  // 15 behavior tests the reach probe pins (measured 2m13s on a loaded box,
+  // 2026-11-29), and a several-fold load stretch puts that past the default and past
+  // the old ceiling, so the calibration run must not inherit a tighter one.
+  dryRunTimeoutMinutes: 15,
+  mutate: ["lib/data.mjs", "sync.mjs", "install-user.mjs", "sync-user.mjs", "sync-projects.mjs",
+    "install-projects.mjs", "lib/bundles.mjs", "lib/worker-lists.mjs", "lib/env-proxy.mjs"],
   reporters: ["clear-text", "progress"],
   // The break threshold holds the score of a green gate: 76. The 2026-11-07 full-set
   // quiet measurement scored 74.35 — the earlier 76.86 came from runs whose workers
   // shared one TMPDIR and did not cover this full mutate set — and the survivor-kill
   // tests added the same day restore the score over this break: 198 of the 228
   // measured survivors in the targeted clusters verify killed per mutant against the
-  // chain, projecting the score to about 81. The 30 still-alive targets are
+  // chain, projecting the score to about 81. The 2026-11-29 growth added install-projects,
+  // lib/bundles, lib/worker-lists and lib/env-proxy to the mutate set and nine chain
+  // tests to the runner ahead of ALAT-260's kill tests, so the gate scores below this
+  // break until those land; the growth must not be reverted to get a run green. The 30 still-alive targets are
   // equivalent: utf8→'' readFileSync (Buffer/string JSON.parse equivalence), [] glob
   // fallbacks no rule name can match, typeof-pin guards shadowed by their truthiness
   // check, the write-once docStarted state, end-of-line disjunct arms that carry no

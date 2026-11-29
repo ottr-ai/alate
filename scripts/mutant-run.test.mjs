@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { keepTemp } from '../lib/data.mjs';
-import { findMutatedFile, reachMap, stageSplit } from './mutant-run.mjs';
+import { SPAWN_EDGES, findMutatedFile, reachMap, stageSplit } from './mutant-run.mjs';
 
 const tmp = mkdtempSync(join(tmpdir(), 'alate-mutant-run-'));
 
@@ -77,6 +77,50 @@ try {
   assert.equal(r.status, 1);
   assert.ok(!existsSync(readFileSync(join(tmp, 'probe-fail.out'), 'utf8')), 'a failing chain still removes its private dir');
   assert.ok(!existsSync(join(tmp, 'probe-never.out')), 'a failing first file stops the chain');
+
+  // Reach probe: every chain test file that reaches a mutate-set file must sit in the
+  // runner chain of the config that mutates it. Reach = the static import closure
+  // (reachMap) plus SPAWN_EDGES. A reacher owned by the sibling config's runner is
+  // exempt: the two configs mutate disjoint halves, so a sibling-half chain file never
+  // faces this config's mutants anyway. The probe exists to catch reachers that no
+  // runner owns — the shape that let install-projects.test.mjs and friends reach
+  // lib/data.mjs and spawn install-user.mjs while no runner ever ran them.
+  // PROBE_CHAIN is the verified chain's behavior tests. Excluded on purpose:
+  // scripts/mutant-run.test.mjs (this file — its probes spawn the runner itself, so
+  // running it under an active mutant is circular), crlf.test.mjs and
+  // home-guard.test.mjs (no repo imports, spawn no mutate-set script).
+  const probeChain = [
+    'sync.test.mjs', 'install-user.test.mjs', 'sync-user.test.mjs', 'sync-projects.test.mjs',
+    'install-projects.test.mjs', 'lib/bundles.test.mjs', 'lib/canonical.test.mjs',
+    'install-bundles.test.mjs', 'canonical-form.test.mjs', 'architecture.test.mjs',
+    'clone.test.mjs', 'skills/create-data-repo/scan-secrets.test.mjs',
+    'zero-deps.test.mjs', 'license-gate.test.mjs', 'lib/env-proxy.test.mjs', 'server.test.mjs',
+  ];
+  const configs = [
+    ['stryker.config.mjs', (await import('../stryker.config.mjs')).default],
+    ['stryker.cli.config.mjs', (await import('../stryker.cli.config.mjs')).default],
+  ].map(([name, cfg]) => ({
+    name,
+    mutate: cfg.mutate,
+    chain: cfg.commandRunner.command.replace(/^node scripts\/mutant-run\.mjs\s*/, '').split(' '),
+  }));
+  const probeRoot = fileURLToPath(new URL('..', import.meta.url)).replace(/\/+$/, '');
+  const staticReach = reachMap(probeChain, probeRoot);
+  const problems = [];
+  for (const { name, mutate, chain } of configs) {
+    const siblings = configs.filter(c => c.name !== name).map(c => c.chain);
+    for (const file of mutate) {
+      const reachers = new Set(
+        [...(staticReach.get(file) ?? []), ...(SPAWN_EDGES[file] ?? [])].filter(f => probeChain.includes(f)),
+      );
+      for (const t of reachers) {
+        if (!chain.includes(t) && !siblings.some(s => s.includes(t))) {
+          problems.push(`${name} mutates ${file}, reached by ${t}, which no runner chain owns`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(problems, [], `runner chains miss chain tests that reach mutated files:\n${problems.join('\n')}`);
 
   console.log('mutant-run.test.mjs passed');
 } finally {

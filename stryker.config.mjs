@@ -41,8 +41,10 @@ export default {
   // there, not run node against this repo. The sandbox resolves fastify
   // through <tempDirName>/node_modules; a worktree run needs that symlink
   // pointing at a checkout with installed dependencies.
+  // lib/server-worker.mjs runs the dashboard import/edit/bundle actions in a worker
+  // thread (server.ts:15); the same server suite exercises it through the dashboard API.
   tempDirName: join(tmpdir(), "alate-stryker"),
-  mutate: ["server.ts", "web/dashboard.mjs", "lib/updates.mjs"],
+  mutate: ["server.ts", "web/dashboard.mjs", "lib/updates.mjs", "lib/server-worker.mjs"],
   reporters: ["clear-text", "progress"],
   // The break threshold holds the score of a green gate: 90. The user ruled on
   // 2026-11-09 that a break threshold never goes above 90, and that a threshold
