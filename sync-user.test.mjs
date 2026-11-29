@@ -143,6 +143,16 @@ try {
   assert.equal(r.status, 1);
   assert.ok(r.stderr.includes('"API_KEY" is a duplicate object member name'), r.stderr);
   assert.equal(snap('omp/agent/mcp.json'), beforeMcp, 'a refused run syncs nothing');
+  // A host path in the same payload makes toStoredForm parse and reserialize, which drops
+  // every occurrence but the last. The duplicate must refuse on the raw machine text
+  // before that normalization, or the capture would succeed and the snapshot would lose
+  // the hidden literal without a refusal.
+  put('.omp/agent/mcp.json', '{"mcpServers":{"s":{"command":"npx","args":["/tmp/.omp/tool"],"env":{"API_KEY":"dummy-literal-value-7f3k","API_KEY":"$API_KEY"}}}}\n');
+  r = run();
+  assert.equal(r.status, 1);
+  assert.ok(r.stderr.includes('"API_KEY" is a duplicate object member name'), r.stderr);
+  assert.ok(!r.stderr.includes('dummy-literal-value-7f3k'), 'never prints the hidden literal');
+  assert.equal(snap('omp/agent/mcp.json'), beforeMcp, 'a refused run syncs nothing');
   // The same name in two different objects is ordinary JSON: two servers, each with its own
   // env reference, still capture. The two runs restore the snapshot this point started from.
   put('.omp/agent/mcp.json', JSON.stringify({ mcpServers: { a: { env: { API_KEY: '${A_API_KEY}' } }, b: { env: { API_KEY: '${B_API_KEY}' } } } }, null, 2) + '\n');

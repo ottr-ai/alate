@@ -100,13 +100,14 @@ const continuationProblem = (lines, i, keyIndex) => {
   }
   return null;
 };
-// Duplicate object member names refuse before the credential walk: JSON.parse keeps only
-// the last value of a repeated key, so an earlier occurrence could hide a literal from the
-// walk below. This scanner reads the raw text instead of the parsed doc, so every
-// occurrence counts. Keys decode escapes first, so escaped spellings cannot split one name
-// in two; each object gets its own key map, so the same name in two objects never
-// collides. Problems name the key and both lines, never the value. Runs only on text that
-// JSON.parse accepted, so malformed input never reaches the scanner.
+// Duplicate object member names refuse on the raw machine text before any normalization:
+// JSON.parse keeps only the last value of a repeated key, and toStoredForm parses and
+// reserializes when a host path moves, which would drop every occurrence but the last
+// before the credential walk saw the text. This scanner reads the bytes the machine
+// holds, so every occurrence counts. Keys decode escapes first, so escaped spellings
+// cannot split one name in two; each object gets its own key map, so the same name in two
+// objects never collides. Problems name the key and both lines, never the value. Invalid
+// JSON refuses through JSON.parse in jsonProblems regardless of what this scan sees.
 /** @param {string} text @param {(message: string) => void} say @returns {void} */
 const duplicateMemberProblems = (text, say) => {
   /** @type {Record<string, string>} */
@@ -153,7 +154,6 @@ const duplicateMemberProblems = (text, say) => {
 const jsonProblems = (text, say) => {
   let doc;
   try { doc = JSON.parse(text); } catch { say('is not valid JSON'); return; }
-  duplicateMemberProblems(text, say);
   /** @param {any} node */
   const visit = node => {
     if (Array.isArray(node)) return node.forEach(visit);
@@ -375,6 +375,12 @@ for (const item of ITEMS) {
     }
     for (let [rel, bytes, origin] of found) {
       const configItem = configOrigins.get(origin); // origin of the bytes, not the path
+      // Duplicate member names judge the raw bytes BEFORE toStoredForm: its parse and
+      // reserialize step (a moved host path) drops every occurrence but the last, which
+      // would hide the duplicate from a scan of the stored text. The problem lands in
+      // `problems`, so the whole capture still refuses before any write.
+      if (configItem !== undefined && configItem.endsWith('.json'))
+        duplicateMemberProblems(bytes.toString('utf8'), msg => problems.push(`~/${rel}: ${msg}`));
       // Absolute paths of either platform form store under the snapshot home before any
       // gate, so a sync from Windows and from Linux write equal bytes and the gates judge
       // the stored text.
