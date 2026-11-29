@@ -40,6 +40,7 @@ export const SPAWN_EDGES = {
   'sync-user.mjs': ['sync-user.test.mjs', 'canonical-form.test.mjs'],
   'sync-projects.mjs': ['sync-projects.test.mjs', 'install-projects.test.mjs'],
   'install-projects.mjs': ['install-projects.test.mjs', 'architecture.test.mjs'],
+  'lib/env-proxy.mjs': ['server.test.mjs'],
   'lib/server-worker.mjs': ['server.test.mjs'],
   'server.ts': ['server.test.mjs'],
   'web/dashboard.mjs': ['server.test.mjs'],

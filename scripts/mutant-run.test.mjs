@@ -80,11 +80,9 @@ try {
 
   // Reach probe: every chain test file that reaches a mutate-set file must sit in the
   // runner chain of the config that mutates it. Reach = the static import closure
-  // (reachMap) plus SPAWN_EDGES. A reacher owned by the sibling config's runner is
-  // exempt: the two configs mutate disjoint halves, so a sibling-half chain file never
-  // faces this config's mutants anyway. The probe exists to catch reachers that no
-  // runner owns — the shape that let install-projects.test.mjs and friends reach
-  // lib/data.mjs and spawn install-user.mjs while no runner ever ran them.
+  // (reachMap) plus SPAWN_EDGES. A reacher running in another config's runner does not
+  // count: that runner never executes this config's mutants, so a CLI-mutated lib that
+  // server.test.mjs reaches needs server.test.mjs in this command.
   // PROBE_CHAIN is the verified chain's behavior tests. Excluded on purpose:
   // scripts/mutant-run.test.mjs (this file — its probes spawn the runner itself, so
   // running it under an active mutant is circular), crlf.test.mjs and
@@ -108,14 +106,13 @@ try {
   const staticReach = reachMap(probeChain, probeRoot);
   const problems = [];
   for (const { name, mutate, chain } of configs) {
-    const siblings = configs.filter(c => c.name !== name).map(c => c.chain);
     for (const file of mutate) {
       const reachers = new Set(
         [...(staticReach.get(file) ?? []), ...(SPAWN_EDGES[file] ?? [])].filter(f => probeChain.includes(f)),
       );
       for (const t of reachers) {
-        if (!chain.includes(t) && !siblings.some(s => s.includes(t))) {
-          problems.push(`${name} mutates ${file}, reached by ${t}, which no runner chain owns`);
+        if (!chain.includes(t)) {
+          problems.push(`${name} mutates ${file}, reached by ${t}, which its runner chain does not run`);
         }
       }
     }

@@ -4,11 +4,14 @@ import { join } from "node:path";
 // Mutation gate for the provisioning CLIs: `npm run test:mutation` runs this config after
 // stryker.config.mjs. It mutates lib/data.mjs, the five CLI scripts, and the
 // lib/bundles.mjs, lib/worker-lists.mjs and lib/env-proxy.mjs libs with the CLI
-// self-checks as the runner, so the security gates that live outside the server
-// (ruleProblems, redactSecrets, safeRel, checkDestination, forTarget, the CONFIG origin
-// gate, the hidden-character scan) are mutated like the server half, together with the
-// bundles, worker-list and env-proxy logic the range after the 2026-11-07 measurement
-// added. The runner chain is pinned by the reach probe in scripts/mutant-run.test.mjs:
+// self-checks and server.test.mjs as the runner, so the security gates that live outside
+// the server (ruleProblems, redactSecrets, safeRel, checkDestination, forTarget, the
+// CONFIG origin gate, the hidden-character scan) are mutated like the server half,
+// together with the bundles, worker-list and env-proxy logic the range after the
+// 2026-11-07 measurement added. server.test.mjs runs here because it statically reaches
+// lib/data.mjs and lib/bundles.mjs and reaches lib/worker-lists.mjs through the
+// dashboard import closure and lib/env-proxy.mjs through the spawned server; those
+// mutants must face it, and the reach probe in scripts/mutant-run.test.mjs pins that:
 // every chain test that reaches a mutated file must sit in this command.
 // ponytail: the command is scripts/mutant-run.mjs, which runs only the test files that
 // reach the mutated file first and the rest after, so every mutant still faces the whole
@@ -20,7 +23,7 @@ export default {
   testRunner: "command",
   commandRunner: {
     command:
-      "node scripts/mutant-run.mjs zero-deps.test.mjs license-gate.test.mjs sync.test.mjs install-user.test.mjs sync-user.test.mjs sync-projects.test.mjs install-projects.test.mjs lib/bundles.test.mjs lib/canonical.test.mjs install-bundles.test.mjs canonical-form.test.mjs architecture.test.mjs clone.test.mjs skills/create-data-repo/scan-secrets.test.mjs lib/env-proxy.test.mjs",
+      "node scripts/mutant-run.mjs zero-deps.test.mjs license-gate.test.mjs sync.test.mjs install-user.test.mjs sync-user.test.mjs sync-projects.test.mjs install-projects.test.mjs lib/bundles.test.mjs lib/canonical.test.mjs install-bundles.test.mjs canonical-form.test.mjs architecture.test.mjs clone.test.mjs skills/create-data-repo/scan-secrets.test.mjs lib/env-proxy.test.mjs server.test.mjs",
   },
   coverageAnalysis: "off",
   // TypeScript 7 (the native port, since f8cc3ec) no longer exports
@@ -46,7 +49,7 @@ export default {
   timeoutMS: 20000,
   timeoutFactor: 4,
   // The dry run itself gets this ceiling (default 5 minutes): the CLI chain grew to the
-  // 15 behavior tests the reach probe pins (measured 2m13s on a loaded box,
+  // 16 behavior tests the reach probe pins (measured 6m04s on a loaded box,
   // 2026-11-29), and a several-fold load stretch puts that past the default and past
   // the old ceiling, so the calibration run must not inherit a tighter one.
   dryRunTimeoutMinutes: 15,

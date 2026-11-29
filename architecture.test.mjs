@@ -50,7 +50,16 @@ const runCli = (c, script, args) =>
 {
   const stub = join(ROOT, 'scanner-stub');
   mkdirSync(stub, { recursive: true });
-  const pin = text(join(TOOL, 'install-user.mjs')).match(/^const SKILLSPECTOR_REF = '([^']+)';$/m)?.[1];
+  // Stryker instrumentation wraps the pin literal in a mutant switch
+  // (stryMutAct_<hash>("<id>") ? "Stryker was here!" : <original>), so the declaration
+  // statement is parsed up to its first semicolon (the ternary carries none). The
+  // original keeps its own quotes, so single-quoted literals are preferred; the
+  // double-quoted fallback skips the sentinel answer and the numeric mutant id. The
+  // stub must answer with the real pin, never with either.
+  const statement = text(join(TOOL, 'install-user.mjs')).match(/const SKILLSPECTOR_REF = ([^;]+);/)?.[1] ?? '';
+  const literals = re => [...statement.matchAll(re)].map(m => m[1])
+    .filter(v => v !== 'Stryker was here!' && !/^\d+$/.test(v));
+  const pin = literals(/'([^']+)'/g)[0] ?? literals(/"([^"]+)"/g)[0];
   assert.ok(pin, `install-user.mjs must pin SKILLSPECTOR_REF`);
   writeFileSync(join(stub, 'skillspector'), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "SkillSpector ${pin}"; exit 0; fi\necho '{"issues":[],"suppressed":[],"suppressed_count":0}'\nexit 0\n`);
   chmodSync(join(stub, 'skillspector'), 0o755);
