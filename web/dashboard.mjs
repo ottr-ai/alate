@@ -280,7 +280,9 @@ function scanInventory(dir, liveRoot = null) {
     }
     const knownSkills = new Set(skills.map(s => s.name));
     for (const entry of readdirSync(join(dir, 'bundles'), { withFileTypes: true })) {
-      if (entry.isDirectory()) bundleDirNames.add(entry.name);
+      // A directory symlink is a bundle-folder candidate like a real directory,
+      // or the project's effective lists would omit a bundle the install merges.
+      if (entry.isDirectory() || entry.isSymbolicLink()) bundleDirNames.add(entry.name);
       let files;
       try {
         files = readBundleFolder(dir, entry.name);

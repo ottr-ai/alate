@@ -1795,11 +1795,17 @@ try {
     // file type installs nothing: the unshipped-file deletion below removes a stale copy.
     const bundlesRoot = join(data.dir, 'bundles');
     assertSourceInside(data.dir, bundlesRoot);
-    for (const bundle of readdirSync(bundlesRoot, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name)) {
+    for (const entry of readdirSync(bundlesRoot, { withFileTypes: true }).filter(e => e.isDirectory() || e.isSymbolicLink())) {
+      const bundle = entry.name;
+      // A symlinked bundle folder was containment-checked and read in the plan
+      // phase; its files may resolve anywhere inside the data repo, so their
+      // per-file guard root is the repo. A real directory keeps the bundles/
+      // root, so a file symlink planted inside it still refuses (ALAT-264).
+      const guardRoot = entry.isSymbolicLink() ? data.dir : bundlesRoot;
       for (const file of WORKER_FILES) {
         const srcPath = join(bundlesRoot, bundle, file);
         if (!existsSync(srcPath)) continue;
-        assertSourceInside(bundlesRoot, srcPath);
+        assertSourceInside(guardRoot, srcPath);
         const src = readFileSync(srcPath);
         if (file === 'tools.json') {
           const resolved = resolveToolsSource(src, `bundles/${bundle}/${file}`);

@@ -251,11 +251,11 @@ the first write, the scan gate, and any layer creation:
 A `bundles/<name>` directory symlink that resolves inside the data repo is a
 bundle folder like a real directory. The plan phase reads every bundle folder
 through that containment check, referenced or not. The install's worker-list
-validation walk still skips symlinked `bundles/` entries (`isDirectory()` on
-an lstat dirent). That skip is unreachable for escaping folders: the plan
-refused the run first. For inside folders the skip is harmless: the plan
-already read and containment-checked their bytes, and every merged list
-re-validates before any write.
+validation walk validates a symlinked `bundles/` entry like a real folder. The
+per-file containment root of a linked folder's files is the data repo. A real
+directory keeps the `bundles/` root, so a file symlink planted inside it still
+refuses. Every raw source validates before any write, so a break that the
+merge would hide refuses with its source.
 
 ## Gates and deletions
 

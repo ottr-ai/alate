@@ -7322,6 +7322,32 @@ exit 0
     assert.deepEqual(bnd.counts, { rules: 0, skills: 5, plugins: 3, extensions: 0, projects: 2, bundles: 2, userFiles: 6 });
     assert.deepEqual(bnd.warnings, []);
 
+    // -- a bundle folder symlinked to a spot inside the data repo is a bundle
+    // like a real folder: the inventory lists it, and a project that references
+    // it gets its items in the effective lists with no unknown-bundle warning.
+    dig('bl10/user/omp/agent/skills/shared/SKILL.md', fm('shared skill'));
+    dig('bl10/elsewhere/real-bundle/skills.txt', 'shared\n');
+    dig('bl10/elsewhere/real-bundle/apt.txt', 'linked-pkg\n');
+    ddir('bl10/bundles');
+    symlinkSync(join(w10, 'bl10', 'elsewhere', 'real-bundle'), join(w10, 'bl10', 'bundles', 'link'), 'dir');
+    ddir('bl10/projects');
+    writeFileSync(join(w10, 'bl10/projects/projects.json'), JSON.stringify({
+      contextFiles: [],
+      projects: { alpha: { extras: [], bundles: ['link'] } },
+    }));
+    const bl = scan10('bl10');
+    assert.deepEqual(bl.bundles, [
+      { name: 'link', files: ['apt.txt', 'skills.txt'], skills: ['shared'], plugins: [], items: { apt: ['linked-pkg'], tools: [], env: [], requirements: [] } },
+    ]);
+    assert.deepEqual(bl.user.skills, [
+      { name: 'shared', origin: 'skills', path: 'user/omp/agent/skills/shared/SKILL.md', description: 'shared skill', bundles: ['link'], shelf: false },
+    ]);
+    assert.deepEqual(bl.projects.named.map(p => p.bundles), [['link']]);
+    assert.deepEqual(bl.projects.named[0].effective.skills, [{ item: 'shared', source: 'link' }]);
+    assert.deepEqual(bl.projects.named[0].effective.apt, [{ item: 'linked-pkg', source: 'link' }]);
+    assert.deepEqual(bl.warnings, [], 'the linked bundle is no unknown bundle');
+    assert.equal(bl.counts.bundles, 1);
+
     // -- bundles warnings: unknown names, a misplaced file, a non-folder bundle, a
     // broken worker list, a malformed bundles key; the scan never refuses.
     dig('bw10/user/omp/agent/skills/real/SKILL.md', fm('real skill'));

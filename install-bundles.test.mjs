@@ -71,7 +71,7 @@ const SKILLS = ['core-skill', 'gamedev-skill', 'shelf-skill'];
 /**
  * Builds a fresh fixture pair and returns the run helper. opts.flip holds
  * scenario mutations keyed by a short name.
- * @param {{ bundles?: boolean, unknownSkill?: boolean, unknownBundle?: boolean, unknownPlugin?: boolean, dropBundleSkill?: string, badOs?: boolean, missingOs?: boolean, piRoot?: boolean, escapeApt?: boolean, escapeSkills?: boolean, escapeUnref?: boolean, insideLink?: boolean }} [opts]
+ * @param {{ bundles?: boolean, unknownSkill?: boolean, unknownBundle?: boolean, unknownPlugin?: boolean, dropBundleSkill?: string, badOs?: boolean, missingOs?: boolean, piRoot?: boolean, escapeApt?: boolean, escapeSkills?: boolean, escapeUnref?: boolean, insideLink?: boolean, linkedBadEnv?: boolean, linkedBadReqs?: boolean, linkedBadTools?: boolean }} [opts]
  */
 const fixture = (opts = {}) => {
   const n = readdirSync(tmp).length;
@@ -132,6 +132,18 @@ const fixture = (opts = {}) => {
       put(dataDir, 'elsewhere/real-bundle/apt.txt', 'linked-pkg\n');
       symlinkSync(join(dataDir, 'elsewhere', 'real-bundle'), join(dataDir, 'bundles', 'link'), 'dir');
     }
+    if (opts.linkedBadEnv || opts.linkedBadReqs || opts.linkedBadTools) {
+      // A referenced linked folder with one malformed raw source: each break
+      // vanishes from the merged output (a later own env line, the merge dedup,
+      // the tools name dedup), so only per-source validation can refuse it.
+      if (opts.linkedBadEnv) {
+        put(dataDir, 'elsewhere/real-bundle/env.txt', 'TOKEN invalid\n');
+        put(dataDir, 'workers/alpha/env.txt', 'TOKEN\n');
+      }
+      if (opts.linkedBadReqs) put(dataDir, 'elsewhere/real-bundle/requirements.txt', `rich==1.0.0 --hash=sha256:${'a'.repeat(64)}\nrich==2.0.0\n`);
+      if (opts.linkedBadTools) put(dataDir, 'elsewhere/real-bundle/tools.json', JSON.stringify([{ name: 'bundle-tool' }]));
+      symlinkSync(join(dataDir, 'elsewhere', 'real-bundle'), join(dataDir, 'bundles', 'link'), 'dir');
+    }
   }
   put(dataDir, 'workers/alpha/skills.txt', 'gamedev-skill\n');
   put(dataDir, 'workers/alpha/apt.txt', 'pkg-three\n');
@@ -162,7 +174,7 @@ const fixture = (opts = {}) => {
   // the merge paths); escapeUnref stays unreferenced, the folder is planted only.
   const alphaBundles = ['gamedev-2d'];
   if (opts.escapeApt || opts.escapeSkills) alphaBundles.push('evil');
-  if (opts.insideLink) alphaBundles.push('link');
+  if (opts.insideLink || opts.linkedBadEnv || opts.linkedBadReqs || opts.linkedBadTools) alphaBundles.push('link');
   put(dataDir, 'projects/projects.json', opts.unknownBundle
     ? JSON.stringify({ contextFiles: [], projects: { alpha: { bundles: ['ghost-bundle'] }, beta: [] } })
     : JSON.stringify({ contextFiles: [], projects: { alpha: { bundles: alphaBundles }, beta: [] } }));
@@ -336,6 +348,24 @@ try {
     r = run([]);
     assert.equal(r.status, 0, `an inside bundle-folder symlink installs: ${r.stderr}`);
     assert.equal(got(homeDir, '.ottr/workers/alpha/apt.txt'), 'pkg-one\npkg-two\nlinked-pkg\npkg-three\n', 'the linked bundle merges between the named bundle and the project list');
+
+    // A linked bundle folder's raw sources validate like a real folder's: each
+    // case plants one malformed source whose break the merged output would
+    // hide (a later own env line, the merge dedup, the tools name dedup), so
+    // only per-source validation refuses it. The refusal names the linked
+    // source and never quotes the broken line.
+    for (const [opts, needle] of /** @type {[[Record<string, boolean>, RegExp]]} */ ([
+      [{ linkedBadEnv: true }, /bundles\/link\/env\.txt.*line 1/],
+      [{ linkedBadReqs: true }, /bundles\/link\/requirements\.txt.*line 2/],
+      [{ linkedBadTools: true }, /bundles\/link\/tools\.json.*missing key "url"/],
+    ])) {
+      ({ homeDir, run } = fixture(opts));
+      r = run([]);
+      assert.equal(r.status, 1, `a malformed source in a linked bundle folder refuses the run (${JSON.stringify(opts)}): ${r.stderr}`);
+      assert.match(r.stderr, needle, `the refusal names the linked source (${needle})`);
+      assert.ok(!`${r.stdout}${r.stderr}`.includes('TOKEN invalid') && !`${r.stdout}${r.stderr}`.includes('rich==2.0.0'), 'the refusal quotes no source line');
+      assert.ok(!existsSync(join(homeDir, '.omp')), 'the refusal writes nothing into the home');
+    }
 
     // Migration: no bundles/ dir installs as today, with the legacy manifest form.
     ({ dataDir, homeDir, run } = fixture({ bundles: false }));
