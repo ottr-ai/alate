@@ -116,20 +116,20 @@ try {
 
   // --- cloneCommand: token never reaches argv; auth rides in per-process env config.
   const dir = join(tmp, 'dst');
-  let cmd = cloneCommand('https://github.com/owner/repo', 'feature@draft', TOKEN, dir);
+  let cmd = cloneCommand('https://github.com/owner/repo', 'feature@draft', TOKEN, dir, {});
   assert.deepEqual(cmd.args, ['clone', '--quiet', '--depth', '1', '--config', 'core.autocrlf=false', '--config', 'core.eol=lf', '--branch', 'feature@draft', 'https://github.com/owner/repo', dir]);
   assert.equal(cmd.env.GIT_CONFIG_KEY_0, 'http.https://github.com/.extraheader');
   assert.equal(cmd.env.GIT_CONFIG_VALUE_0, `AUTHORIZATION: basic ${basic}`);
   assert.equal(cmd.env.GIT_TERMINAL_PROMPT, '0');
   assert.equal(cmd.env.GIT_CONFIG_COUNT, '1', 'exactly one injected config entry');
   for (const shape of [TOKEN, encoded, basic]) assert.ok(!cmd.args.join(' ').includes(shape), 'token shape in argv');
-  cmd = cloneCommand('https://github.com/owner/repo', '', undefined, dir);
+  cmd = cloneCommand('https://github.com/owner/repo', '', undefined, dir, {});
   assert.ok(!('GIT_CONFIG_COUNT' in cmd.env), 'no auth config without a token');
-  cmd = cloneCommand(odd, '', TOKEN, dir);
+  cmd = cloneCommand(odd, '', TOKEN, dir, {});
   assert.ok(!('GIT_CONFIG_COUNT' in cmd.env), 'local path needs no auth config');
-  cmd = cloneCommand('file://x/repo', '', TOKEN, dir);
+  cmd = cloneCommand('file://x/repo', '', TOKEN, dir, {});
   assert.ok(!('GIT_CONFIG_COUNT' in cmd.env), 'file:// needs no auth config');
-  cmd = cloneCommand('http://github.com/own/repo', '', TOKEN, dir);
+  cmd = cloneCommand('http://github.com/own/repo', '', TOKEN, dir, {});
   assert.ok(!('GIT_CONFIG_COUNT' in cmd.env), 'http:// needs no auth config');
 
   // --- Token isolation across hosts: the token rides only to the configured host
@@ -137,7 +137,7 @@ try {
   const savedHost = process.env[GITHUB_HOST_ENV];
   try {
     delete process.env[GITHUB_HOST_ENV]; // default env: github.com is the configured host
-    cmd = cloneCommand('https://acme.ghe.com/own/repo', '', TOKEN, dir);
+    cmd = cloneCommand('https://acme.ghe.com/own/repo', '', TOKEN, dir, {});
     assert.deepEqual(cmd.args.at(-2), 'https://acme.ghe.com/own/repo', 'clone URL in argv for ghe.com tenant');
     assert.ok(!('GIT_CONFIG_COUNT' in cmd.env), 'foreign host gets no auth config by default');
     assert.ok(!JSON.stringify(cmd.env).includes('AUTHORIZATION: basic'), 'no basic credential for a foreign host');
@@ -145,12 +145,12 @@ try {
     assert.ok(!cmd.args.join(' ').includes('github.com'), 'ghe clone argv never names github.com');
 
     process.env[GITHUB_HOST_ENV] = 'acme.ghe.com';
-    cmd = cloneCommand('https://acme.ghe.com/own/repo', '', TOKEN, dir);
+    cmd = cloneCommand('https://acme.ghe.com/own/repo', '', TOKEN, dir, {});
     assert.equal(cmd.env.GIT_CONFIG_KEY_0, 'http.https://acme.ghe.com/.extraheader');
     assert.equal(cmd.env.GIT_CONFIG_VALUE_0, `AUTHORIZATION: basic ${basic}`);
     assert.equal(cmd.env.GIT_CONFIG_COUNT, '1', 'exactly one injected config entry for the configured host');
     for (const [k, v] of Object.entries(cmd.env)) assert.ok(k.startsWith('GIT_CONFIG') ? !String(v).includes('github.com') : true, `ghe clone env ${k} never names github.com`);
-    cmd = cloneCommand('https://github.com/own/repo', '', TOKEN, dir);
+    cmd = cloneCommand('https://github.com/own/repo', '', TOKEN, dir, {});
     assert.deepEqual(cmd.args.at(-2), 'https://github.com/own/repo', 'clone URL in argv for github.com');
     assert.ok(!('GIT_CONFIG_COUNT' in cmd.env), 'github.com is now the foreign host: no auth config');
   } finally {
@@ -163,7 +163,7 @@ try {
   assert.deepEqual(spec, { name: 'o/n', ref: '', host: 'attacker.example' });
   const specUrl = dataRepoUrl(spec);
   assert.equal(specUrl, 'https://attacker.example/o/n');
-  cmd = cloneCommand(specUrl, spec.ref, TOKEN, dir);
+  cmd = cloneCommand(specUrl, spec.ref, TOKEN, dir, {});
   assert.ok(!('GIT_CONFIG_COUNT' in cmd.env), 'foreign-host spec gets no auth config');
   assert.ok(!('GIT_CONFIG_KEY_0' in cmd.env) && !('GIT_CONFIG_VALUE_0' in cmd.env), 'no extraheader keys for a foreign host');
   for (const shape of [basic, TOKEN, encoded]) assert.ok(!JSON.stringify(cmd.env).includes(shape), 'credential shape absent from env for a foreign host');
@@ -171,16 +171,90 @@ try {
   const savedHost2 = process.env[GITHUB_HOST_ENV];
   try {
     process.env[GITHUB_HOST_ENV] = 'attacker.example';
-    cmd = cloneCommand(dataRepoUrl(spec), spec.ref, TOKEN, dir);
+    cmd = cloneCommand(dataRepoUrl(spec), spec.ref, TOKEN, dir, {});
     assert.equal(cmd.env.GIT_CONFIG_KEY_0, 'http.https://attacker.example/.extraheader');
     assert.equal(cmd.env.GIT_CONFIG_COUNT, '1');
 
     process.env[GITHUB_HOST_ENV] = 'not a host';
-    cmd = cloneCommand('https://github.com/o/n', '', TOKEN, dir);
+    cmd = cloneCommand('https://github.com/o/n', '', TOKEN, dir, {});
     assert.ok(!('GIT_CONFIG_COUNT' in cmd.env), 'invalid ALATE_GITHUB_HOST fails closed: no auth config');
   } finally {
     if (savedHost2 === undefined) delete process.env[GITHUB_HOST_ENV];
     else process.env[GITHUB_HOST_ENV] = savedHost2;
+  }
+
+  // --- Runtime config reset: auth and every early return discard inherited entries.
+  // Host policy stays ambient; only the child environment comes from the injected base.
+  const emptyConfig = join(tmp, 'empty.gitconfig');
+  writeFileSync(emptyConfig, '');
+  const runtimeBase = {
+    PATH: process.env.PATH,
+    ALATE_TEST_MARKER: 'preserved',
+    GIT_CONFIG_GLOBAL: emptyConfig,
+    GIT_CONFIG_SYSTEM: emptyConfig,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '1',
+    GIT_CONFIG_COUNT: '2',
+    GIT_CONFIG_KEY_0: 'gc.auto',
+    GIT_CONFIG_VALUE_0: '0',
+    GIT_CONFIG_KEY_1: 'maintenance.auto',
+    GIT_CONFIG_VALUE_1: 'false',
+    GIT_CONFIG_KEY_17: 'http.https://foreign.example/.extraheader',
+    GIT_CONFIG_VALUE_17: 'stale-header',
+    GIT_CONFIG_KEY_003: 'credential.helper',
+    GIT_CONFIG_VALUE_29: 'stale-value',
+  };
+  const savedRuntimeHost = process.env[GITHUB_HOST_ENV];
+  try {
+    const cases = [
+      ['eligible HTTPS', 'https://github.com/o/n', TOKEN, 'github.com', true],
+      ['no token', 'https://github.com/o/n', undefined, 'github.com', false],
+      ['local path', odd, TOKEN, 'github.com', false],
+      ['file URL', 'file://x/repo', TOKEN, 'github.com', false],
+      ['HTTP URL', 'http://github.com/o/n', TOKEN, 'github.com', false],
+      ['foreign HTTPS', 'https://foreign.example/o/n', TOKEN, 'github.com', false],
+      ['invalid host', 'https://github.com/o/n', TOKEN, 'not a host', false],
+    ];
+    for (const [label, url, token, host, auth] of cases) {
+      process.env[GITHUB_HOST_ENV] = host;
+      const before = { ...runtimeBase };
+      const env = gitAuthEnv(url, token, runtimeBase);
+      assert.deepEqual(runtimeBase, before, `${label}: input stays unchanged`);
+      assert.equal(env.GIT_TERMINAL_PROMPT, '0', `${label}: prompts stay disabled`);
+      for (const key of ['PATH', 'ALATE_TEST_MARKER', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM']) {
+        assert.equal(env[key], before[key], `${label}: preserve ${key}`);
+      }
+      assert.deepEqual(Object.keys(env).filter(key => /^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+)$/.test(key)).sort(),
+        auth ? ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0'] : [], `${label}: no inherited runtime entries`);
+      const query = key => spawnSync('git', ['config', '--get', key], { cwd: tmp, encoding: 'utf8', env });
+      for (const key of ['gc.auto', 'maintenance.auto', 'credential.helper', 'http.https://foreign.example/.extraheader']) {
+        const result = query(key);
+        assert.equal(result.status, 1, `${label}: ${key} stays absent: ${result.stderr}`);
+        assert.equal(result.stdout, '', `${label}: no inherited value for ${key}`);
+      }
+      const header = query('http.https://github.com/.extraheader');
+      assert.equal(header.status, auth ? 0 : 1, `${label}: Git accepts the runtime config: ${header.stderr}`);
+      assert.equal(header.stdout, auth ? `AUTHORIZATION: basic ${basic}\n` : '', `${label}: Git sees only eligible auth`);
+      if (auth) assert.equal(env.GIT_CONFIG_COUNT, '1', `${label}: exactly one auth entry`);
+      else for (const shape of [TOKEN, encoded, basic]) assert.ok(!JSON.stringify(env).includes(shape), `${label}: no credential shape`);
+    }
+    process.env[GITHUB_HOST_ENV] = 'github.com';
+    for (const count of [undefined, '0', '', 'bogus', '-1', '1.5', '999999999999999999999']) {
+      const base = { ...runtimeBase };
+      if (count === undefined) delete base.GIT_CONFIG_COUNT;
+      else base.GIT_CONFIG_COUNT = count;
+      for (const token of [undefined, TOKEN]) {
+        const before = { ...base };
+        const env = gitAuthEnv('https://github.com/o/n', token, base);
+        assert.deepEqual(base, before, `count ${count}: input stays unchanged`);
+        assert.deepEqual(Object.fromEntries(Object.entries(env).filter(([key]) => /^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+)$/.test(key))),
+          token ? { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}` } : {},
+          `count ${count}: stale entries disappear even without a valid count`);
+      }
+    }
+  } finally {
+    if (savedRuntimeHost === undefined) delete process.env[GITHUB_HOST_ENV];
+    else process.env[GITHUB_HOST_ENV] = savedRuntimeHost;
   }
 
   // --- dataHost / dataRepoUrl: ambient host decides plain specs; explicit host wins.
@@ -404,19 +478,41 @@ try {
     writeFileSync(join(tmp, 'at@path'), 'x');
     assert.deepEqual(parseDataSpec(join(tmp, 'at@path')), { name: join(tmp, 'at@path'), ref: '', host: '' }, 'a local path containing @ wins whole');
 
-    // gitAuthEnv: the env carries auth only when the clone URL's host equals the configured
-    // host, whatever host shape arrives; look-alike hosts never pass.
+    // gitAuthEnv: host policy and runtime reset hold for arbitrary inherited entries.
     forAll(rand => {
-      const hosts = ['github.com', 'acme.ghe.com', 'github.com.evil', 'www.github.com', 'evil.example'];
-      return `${hosts[Math.floor(rand() * hosts.length)]} ${hosts[Math.floor(rand() * hosts.length)]}`;
-    }, pair => {
-      const [configuredHost, urlHost] = pair.split(' ');
+      const hosts = ['github.com', 'acme.ghe.com', 'github.com.evil', 'www.github.com', 'evil.example', 'not a host'];
+      const counts = [undefined, '0', '2', '', '-1', 'bad'];
+      return {
+        configuredHost: hosts[Math.floor(rand() * hosts.length)],
+        urlHost: hosts[Math.floor(rand() * (hosts.length - 1))],
+        token: rand() < 0.5 ? TOKEN : undefined,
+        count: counts[Math.floor(rand() * counts.length)],
+        index: String(1 + Math.floor(rand() * 1000)),
+      };
+    }, ({ configuredHost, urlHost, token, count, index }) => {
       const saved = process.env[GITHUB_HOST_ENV];
       process.env[GITHUB_HOST_ENV] = configuredHost;
       try {
-        const env = gitAuthEnv(`https://${urlHost}/o/n`, TOKEN);
-        if (urlHost !== configuredHost) assert.ok(!('GIT_CONFIG_COUNT' in env), `no auth for ${urlHost} under ${configuredHost}`);
-        else assert.equal(env.GIT_CONFIG_KEY_0, `http.https://${configuredHost}/.extraheader`);
+        const base = { ...runtimeBase, [`GIT_CONFIG_KEY_${index}`]: 'gc.auto', [`GIT_CONFIG_VALUE_${index}`]: '123' };
+        if (count === undefined) delete base.GIT_CONFIG_COUNT;
+        else base.GIT_CONFIG_COUNT = count;
+        const before = { ...base };
+        const env = gitAuthEnv(`https://${urlHost}/o/n`, token, base);
+        const auth = Boolean(token) && urlHost === configuredHost;
+        assert.deepEqual(base, before, 'runtime reset never mutates the input');
+        assert.deepEqual(env, {
+          PATH: base.PATH,
+          ALATE_TEST_MARKER: base.ALATE_TEST_MARKER,
+          GIT_CONFIG_GLOBAL: base.GIT_CONFIG_GLOBAL,
+          GIT_CONFIG_SYSTEM: base.GIT_CONFIG_SYSTEM,
+          GIT_CONFIG_NOSYSTEM: base.GIT_CONFIG_NOSYSTEM,
+          GIT_TERMINAL_PROMPT: '0',
+          ...(auth ? {
+            GIT_CONFIG_COUNT: '1',
+            GIT_CONFIG_KEY_0: `http.https://${configuredHost}/.extraheader`,
+            GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+          } : {}),
+        }, `only eligible auth survives runtime reset for ${urlHost} under ${configuredHost}`);
       } finally {
         if (saved === undefined) delete process.env[GITHUB_HOST_ENV];
         else process.env[GITHUB_HOST_ENV] = saved;
