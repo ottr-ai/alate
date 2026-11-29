@@ -4071,6 +4071,11 @@ exit 0
     mkdirSync(join(turnSeed, 'user', 'omp', 'agent', 'skills', skill), { recursive: true });
     writeFileSync(join(turnSeed, 'user', 'omp', 'agent', 'skills', skill, 'SKILL.md'), fm(`${skill} skill`));
   }
+  // A fourth skill root (.pi, a CAPTURE_ROOTS segment): turn-on must list it like any
+  // other skill, so the install keeps it once bundles mode pins every project to the
+  // lists (ALAT-263).
+  mkdirSync(join(turnSeed, 'user', 'pi', 'agent', 'skills', 'pi-skill'), { recursive: true });
+  writeFileSync(join(turnSeed, 'user', 'pi', 'agent', 'skills', 'pi-skill', 'SKILL.md'), fm('pi-skill skill'));
   mkdirSync(join(turnSeed, 'workers', 'alpha'), { recursive: true });
   writeFileSync(join(turnSeed, 'workers', 'alpha', 'apt.txt'), 'alpha-pkg\n');
   const turnOwnPin = 'ruff==0.5.0 --hash=sha256:' + 'd'.repeat(64);
@@ -4126,7 +4131,7 @@ exit 0
   assert.equal(turnSeedSubject(), 'alate: turn on bundles with core', 'the commit pushed to the origin');
   assert.equal(turnCommitCount(), turnCommitsBefore + 1, 'the turn-on is exactly one commit');
   assert.deepEqual(turnStatFiles(body.commit), ['bundles/core/plugins.txt', 'bundles/core/skills.txt'], 'the one commit carries only the two name lists');
-  assert.equal(turnDisk('bundles/core/skills.txt'), '# skills of bundle core\n# one name per line; # comments and blank lines are ignored\nalpha\nzeta\n', 'every skill that installs today, sorted');
+  assert.equal(turnDisk('bundles/core/skills.txt'), '# skills of bundle core\n# one name per line; # comments and blank lines are ignored\nalpha\npi-skill\nzeta\n', 'every skill that installs today, from every skill root, sorted');
   assert.equal(turnDisk('bundles/core/plugins.txt'), '# plugins of bundle core\n# one name per line; # comments and blank lines are ignored\n@scope/web-b\npony-a\n', 'every plugin that installs today, sorted');
   for (const file of ['apt.txt', 'tools.json', 'env.txt', 'requirements.txt']) {
     assert.ok(!existsSync(join(turnDir, 'bundles', 'core', file)), `no ${file} lands in core: core merges first and would flip the project-first fleet precedence, and fleet apt has no consumer`);
@@ -4136,7 +4141,8 @@ exit 0
   const turnInv = body.state.inventory;
   assert.deepEqual(turnInv.warnings, [], 'the turned-on repo scans without warnings');
   assert.deepEqual(turnInv.bundles.map(b => b.name), ['core']);
-  assert.deepEqual(turnInv.user.skills.map(s => [s.name, s.bundles, s.shelf]), [['alpha', ['core'], false], ['zeta', ['core'], false]], 'every skill is global through core, none on the shelf');
+  assert.deepEqual(turnInv.user.skills.map(s => [s.name, s.bundles, s.shelf]), [['alpha', ['core'], false], ['zeta', ['core'], false], ['pi-skill', ['core'], false]], 'every skill is global through core, none on the shelf');
+  assert.deepEqual(turnInv.user.skills.find(s => s.name === 'pi-skill'), { name: 'pi-skill', origin: 'pi/agent/skills', path: 'user/pi/agent/skills/pi-skill/SKILL.md', description: 'pi-skill skill', bundles: ['core'], shelf: false }, 'the fourth-root skill is inventoried like any other');
   assert.deepEqual(turnInv.user.plugins.map(p => [p.name, p.bundles, p.shelf]), [['pony-a', ['core'], false], ['@scope/web-b', ['core'], false]], 'every plugin rides core');
   // The computed effective list of every project equals the list before the
   // action: all skills and plugins (global through core), and the worker items
@@ -4146,7 +4152,7 @@ exit 0
   const ownTools = project => mergeNamedSources([[`workers/${project}`, JSON.parse(readFileSync(join(turnSeed, 'workers', project, 'tools.json'), 'utf8')).map(e => e.name)]]);
   const alphaEff = turnInv.projects.named.find(p => p.name === 'alpha').effective;
   const betaEff = turnInv.projects.named.find(p => p.name === 'beta').effective;
-  assert.deepEqual(alphaEff.skills, [{ item: 'alpha', source: 'core' }, { item: 'zeta', source: 'core' }]);
+  assert.deepEqual(alphaEff.skills, [{ item: 'alpha', source: 'core' }, { item: 'pi-skill', source: 'core' }, { item: 'zeta', source: 'core' }]);
   assert.deepEqual(alphaEff.plugins, [{ item: '@scope/web-b', source: 'core' }, { item: 'pony-a', source: 'core' }], 'the effective list keeps the core file order');
   assert.deepEqual(alphaEff.apt, ownLines('alpha', 'apt.txt'), 'alpha apt stays its own list, no fleet package joins');
   assert.deepEqual(alphaEff.env, [], 'alpha has no own env list and gains none');
@@ -4154,7 +4160,7 @@ exit 0
   assert.deepEqual(alphaEff.requirements[0].item, turnOwnPin);
   assert.notEqual(alphaEff.requirements[0].item, turnFleetPin, 'the fleet pin never replaces the project pin');
   assert.deepEqual(alphaEff.tools, ownTools('alpha'), 'the project tool entry with a fleet name keeps its own body');
-  assert.deepEqual(betaEff.skills, [{ item: 'alpha', source: 'core' }, { item: 'zeta', source: 'core' }]);
+  assert.deepEqual(betaEff.skills, [{ item: 'alpha', source: 'core' }, { item: 'pi-skill', source: 'core' }, { item: 'zeta', source: 'core' }]);
   assert.deepEqual(betaEff.plugins, [{ item: '@scope/web-b', source: 'core' }, { item: 'pony-a', source: 'core' }]);
   assert.deepEqual(betaEff.apt, []);
   assert.deepEqual(betaEff.env, ownLines('beta', 'env.txt'), 'beta env stays its own list');
@@ -4166,7 +4172,7 @@ exit 0
   assert.equal(r.status, 409, 'a second turn-on click does nothing');
   assert.equal((await r.json()).error, 'bundles: the data repo already holds bundles content');
   assert.equal(turnCommitCount(), turnCommitsAfter, 'the second click makes no commit');
-  assert.equal(turnDisk('bundles/core/skills.txt'), '# skills of bundle core\n# one name per line; # comments and blank lines are ignored\nalpha\nzeta\n');
+  assert.equal(turnDisk('bundles/core/skills.txt'), '# skills of bundle core\n# one name per line; # comments and blank lines are ignored\nalpha\npi-skill\nzeta\n');
 
   // Index create and delete through POST /api/entry (specs/index-create-delete.md): each
   // save is one commit that carries the entry and its references, on the path source.
@@ -6959,9 +6965,9 @@ exit 0
           { path: 'omp/plugins/package.json', bytes: 56 },
         ],
         skills: [
-          { name: 'demo', origin: 'skills', path: 'user/omp/agent/skills/demo/SKILL.md', description: 'demo skill', bundles: [], shelf: false },
-          { name: 'msk', origin: 'managed-skills', path: 'user/omp/agent/managed-skills/msk/SKILL.md', description: 'msk skill', bundles: [], shelf: false },
           { name: 'ask', origin: 'agents-skills', path: 'user/agents/skills/ask/SKILL.md', description: '', bundles: [], shelf: false },
+          { name: 'msk', origin: 'managed-skills', path: 'user/omp/agent/managed-skills/msk/SKILL.md', description: 'msk skill', bundles: [], shelf: false },
+          { name: 'demo', origin: 'skills', path: 'user/omp/agent/skills/demo/SKILL.md', description: 'demo skill', bundles: [], shelf: false },
         ],
         extensions: ['ext-a', 'ext-b', 'zfile.txt'],
         plugins: [
@@ -7221,11 +7227,11 @@ exit 0
       { name: 'gamedev-2d', files: ['apt.txt', 'plugins.txt', 'skills.txt'], skills: ['bundled', 'shelfy'], plugins: ['plug-two'], items: { apt: ['curl'], tools: [], env: [], requirements: [] } },
     ]);
     assert.deepEqual(bnd.user.skills, [
+      { name: 'mshelf', origin: 'managed-skills', path: 'user/omp/agent/managed-skills/mshelf/SKILL.md', description: 'on the shelf', bundles: [], shelf: true },
       { name: 'bundled', origin: 'skills', path: 'user/omp/agent/skills/bundled/SKILL.md', description: 'bundled skill', bundles: ['gamedev-2d'], shelf: false },
       { name: 'shared', origin: 'skills', path: 'user/omp/agent/skills/shared/SKILL.md', description: 'shared skill', bundles: ['core'], shelf: false },
       { name: 'shelfy', origin: 'skills', path: 'user/omp/agent/skills/shelfy/SKILL.md', description: 'bundled too', bundles: ['gamedev-2d'], shelf: false },
       { name: 'workeronly', origin: 'skills', path: 'user/omp/agent/skills/workeronly/SKILL.md', description: 'worker only', bundles: [], shelf: false },
-      { name: 'mshelf', origin: 'managed-skills', path: 'user/omp/agent/managed-skills/mshelf/SKILL.md', description: 'on the shelf', bundles: [], shelf: true },
     ]);
     assert.deepEqual(bnd.user.plugins, [
       { name: '@scope/plug', version: '^1.0.0', origin: 'package.json', bundles: ['core'], shelf: false },
@@ -7323,7 +7329,7 @@ exit 0
     const bc = (await dash.importSource(dash.loadState(dbB), join(w10, 'bnd10'), undefined, null, dbB)).changes;
     assert.deepEqual(bc, {
       rules: { added: [], removed: [], updated: [] },
-      skills: { added: ['bundled', 'shelfy', 'workeronly', 'mshelf'], removed: [], updated: ['shared'] },
+      skills: { added: ['mshelf', 'bundled', 'shelfy', 'workeronly'], removed: [], updated: ['shared'] },
       plugins: { added: ['@scope/plug', 'plug-two', 'loneplug'], removed: [], updated: [] },
       extensions: { added: [], removed: [], updated: [] },
       user: { added: ['omp/plugins/package.json'], removed: [], updated: [] },

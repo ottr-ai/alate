@@ -45,7 +45,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { assertDirIdentity, assertSourceInside, CAPTURE_ROOTS, checkDestination, cleanupData, CRLF_SUFFIXES, describeProblem, describeScanReport, dirIdentity, fingerprint, forTarget, indexExecPaths, makeDirInside, nextLayerCounter, originGate, parseArgs, PROVISION_ENV, readMachineFile, remapHomePaths, renderForTarget, resolveDataDir, ruleProblems, sameContent, SKILL_ROOT_NAMES, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, withoutHostPaths, withoutMemoryBackend, writeFileInside, writeProvisionResults, yamlProblems } from './lib/data.mjs';
+import { assertDirIdentity, assertSourceInside, CAPTURE_ROOTS, checkDestination, cleanupData, collectSkillDirs, CRLF_SUFFIXES, describeProblem, describeScanReport, dirIdentity, fingerprint, forTarget, indexExecPaths, makeDirInside, nextLayerCounter, originGate, parseArgs, PROVISION_ENV, readMachineFile, remapHomePaths, renderForTarget, resolveDataDir, ruleProblems, sameContent, SKIP_DIRS, SKILL_ROOT_NAMES, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, withoutHostPaths, withoutMemoryBackend, writeFileInside, writeProvisionResults, yamlProblems } from './lib/data.mjs';
 import { isBundlesMode, parseManifestProjects, renderToolsJson, resolveBundlePlan } from './lib/bundles.mjs';
 import { SHIPPED_SKILLS_DIR, SHIPPED_TREE, shippedSkills } from './lib/shipped.mjs';
 
@@ -112,7 +112,6 @@ const toolRoot = dirname(fileURLToPath(import.meta.url));
 const allowPluginScripts = existsSync(join(data.dir, 'plugins-allow-scripts'));
 const BUN_ENV_KEYS = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'XDG_CACHE_HOME',
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy'];
-const SKIP_DIRS = new Set(['.git', 'node_modules', '__pycache__']);
 // Snapshot items the provisioner itself executes or feeds to its own bun install: the whole
 // plugins tree (manifest, lockfile, patches, file: dep sources, lifecycle script bodies) is
 // read or run by the install, so a turn-edited copy in the live layer is untrusted content
@@ -416,32 +415,6 @@ const UNPACK = new Set(['zip', 'tar.gz', 'none']);
 // A bin path is an archive-relative path: safe segments only, so "..", absolute paths and
 // anything shell-like never reach the container.
 const BIN_SEGMENT = /^[A-Za-z0-9._-]+$/;
-
-// Every directory named skills/ or managed-skills/ anywhere under a root holds executable
-// agent content; each skill inside it goes to the scanner. A directory whose name only
-// aliases a skill root (case variant `Skills/`, 8.3 short name `MANAGE~1/`,
-// ignorable-code-point variant `skil\u200Cls/`, trailing-dot `skills./`) is collected into
-// `aliases`, never descended into: the caller rejects it whole before any write.
-/** @param {string} dir @param {string[]} [aliases] @returns {string[]} */
-const collectSkillDirs = (dir, aliases = []) => {
-  /** @type {string[]} */
-  const found = [];
-  /** @param {string} path */
-  const visit = path => {
-    for (const entry of readdirSync(path, { withFileTypes: true })) {
-      if (!entry.isDirectory() || SKIP_DIRS.has(entry.name)) continue;
-      const child = join(path, entry.name);
-      if (SKILL_ROOT_NAMES.has(entry.name)) {
-        for (const skill of readdirSync(child, { withFileTypes: true })) {
-          if (skill.isDirectory() && !SKIP_DIRS.has(skill.name)) found.push(join(child, skill.name));
-        }
-      } else if (skillRootAlias(entry.name)) aliases.push(child);
-      else visit(child);
-    }
-  };
-  visit(dir);
-  return found;
-};
 
 // Fail-closed gate: every skill snapshot is scanned before anything lands on disk (or, in
 // layer mode, before the layer goes live). The scanner writes a JSON report to stdout, which

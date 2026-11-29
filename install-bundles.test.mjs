@@ -75,7 +75,7 @@ const PROJECTS_JSON = JSON.stringify({
 /**
  * Builds a fresh fixture pair and returns the run helper. opts.flip holds
  * scenario mutations keyed by a short name.
- * @param {{ bundles?: boolean, unknownSkill?: boolean, unknownBundle?: boolean, unknownPlugin?: boolean, dropBundleSkill?: string, badOs?: boolean, missingOs?: boolean }} [opts]
+ * @param {{ bundles?: boolean, unknownSkill?: boolean, unknownBundle?: boolean, unknownPlugin?: boolean, dropBundleSkill?: string, badOs?: boolean, missingOs?: boolean, piRoot?: boolean }} [opts]
  */
 const fixture = (opts = {}) => {
   const n = readdirSync(tmp).length;
@@ -84,11 +84,13 @@ const fixture = (opts = {}) => {
   mkdirSync(homeDir);
   put(dataDir, 'user/omp/agent/config.yml', 'modelRoles:\n  default: zai/glm\n');
   for (const name of SKILLS) put(dataDir, `user/omp/agent/skills/${name}/SKILL.md`, skillMd(name));
+  // A fourth skill root (a CAPTURE_ROOTS segment): core names it like any other skill.
+  if (opts.piRoot) put(dataDir, `user/pi/agent/skills/pi-skill/SKILL.md`, skillMd('pi-skill'));
   put(dataDir, 'user/omp/plugins/package.json', JSON.stringify({ dependencies: { 'pony-a': '1.0.0', '@scope/web-b': '2.0.0' } }, null, 2) + '\n');
   if (opts.bundles !== false) {
     const gamedevSkills = opts.unknownSkill ? 'gamedev-skill\nno-such-skill\n' : opts.dropBundleSkill === 'gamedev-2d' ? '' : 'gamedev-skill\n';
     const gamedevPlugins = opts.unknownPlugin ? '@scope/no-such-plugin\n' : '@scope/web-b\n';
-    put(dataDir, 'bundles/core/skills.txt', 'core-skill\n');
+    put(dataDir, 'bundles/core/skills.txt', opts.piRoot ? 'core-skill\npi-skill\n' : 'core-skill\n');
     // Core names no plugin: beta (no bundles) must then get an empty, present
     // plugin list, never the home-wide fallback.
     put(dataDir, 'bundles/core/apt.txt', '# shared first\npkg-one\n');
@@ -161,7 +163,7 @@ try {
     console.log('install-bundles.test.mjs: skipped (needs a POSIX stub scanner)');
   } else {
     // Bundles mode: the fixture above. Everything below fails before the change.
-    let { dataDir, homeDir, run } = fixture();
+    let { dataDir, homeDir, run } = fixture({ piRoot: true });
     let r = run([]);
     assert.equal(r.status, 0, `bundles-mode install: ${r.stderr}`);
     // Project alpha (bundles gamedev-2d) gets the bundle skill; beta does not.
@@ -170,6 +172,8 @@ try {
     // The bundle skill leaves the home roots; core stays global; the shelf skill loads nowhere.
     assert.ok(!existsSync(join(homeDir, '.omp/agent/skills/gamedev-skill')), 'a bundle skill never installs into the shared home roots');
     assert.ok(existsSync(join(homeDir, '.omp/agent/skills/core-skill')), 'a core skill installs into the shared home roots');
+    assert.equal(got(homeDir, '.pi/agent/skills/pi-skill/SKILL.md'), skillMd('pi-skill'), 'a fourth-root core skill installs at its own root');
+    assert.ok(!existsSync(join(homeDir, '.omp/agent/skills/pi-skill')), 'a fourth-root core skill keeps its own root, it never lands in the omp roots');
     assert.ok(!existsSync(join(homeDir, '.omp/agent/skills/shelf-skill')), 'a shelf skill installs into no home root');
     assert.ok(!existsSync(join(homeDir, '.ottr/project-skills/alpha/shelf-skill')), 'a shelf skill installs into no project folder');
     // Worker lists merge core, bundle, own; _all installs its own lists rendered to the

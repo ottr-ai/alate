@@ -3,10 +3,10 @@
 import { createHash } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
-import { assertSourceInside, checkDestination, cloneCommand, dataHost, descriptionText, gitAuthEnv, githubHost, originGlob, parseDataSpec, parseGithubHost, redactSecrets, serverGitEnv, SNAP_AGENTS_DIR } from '../lib/data.mjs';
+import { assertSourceInside, checkDestination, cloneCommand, collectSkillDirs, dataHost, descriptionText, gitAuthEnv, githubHost, originGlob, parseDataSpec, parseGithubHost, redactSecrets, serverGitEnv, skillRootAlias, SNAP_AGENTS_DIR } from '../lib/data.mjs';
 import { isBundlesMode, mergeLineSources, mergeNamedSources, mergeToolsSources, parseNameList, readBundleFolder } from '../lib/bundles.mjs';
 import { composeWorkerAdd, parseWorkerItems, validateWorkerBytes, workerItemKey } from '../lib/worker-lists.mjs';
 
@@ -77,17 +77,6 @@ function listFiles(dir) {
   return out;
 }
 
-/** @param {string} dir @returns {number} */
-function countFiles(dir) {
-  if (!existsSync(dir)) return 0;
-  let n = 0;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.isDirectory()) n += countFiles(join(dir, entry.name));
-    else if (entry.isFile()) n++;
-  }
-  return n;
-}
-
 const USER_CONFIGS = ['omp/agent/config.yml', 'omp/agent/mcp.json', 'omp/agent/optimizer.json', 'omp/marketplaces.json'];
 // Counted under user/ but not listed elsewhere; every counted file needs a row (F2).
 const USER_OTHERS = [
@@ -96,11 +85,6 @@ const USER_OTHERS = [
   'omp/plugins/omp-plugins.lock.json',
   'omp/plugins/installed_plugins.json',
   `${SNAP_AGENTS_DIR}/.skill-lock.json`,
-];
-const SKILL_DIRS = [
-  ['user/omp/agent/skills', 'skills'],
-  ['user/omp/agent/managed-skills', 'managed-skills'],
-  [`user/${SNAP_AGENTS_DIR}/skills`, 'agents-skills'],
 ];
 
 // Read-only inventory of a data repo. Missing pieces are empty, never fatal; findings land in warnings.
@@ -127,17 +111,57 @@ function scanInventory(dir, liveRoot = null) {
     configFiles.push({ path: rel, bytes: statSync(file).size });
   }
 
+  // The install's skill universe (lib/data.mjs collectSkillDirs): every directory named
+  // skills/ or managed-skills/ anywhere under user/, not just the canonical roots. The
+  // inventory drives the bundle board's known names, so a skill in a fourth root keeps
+  // installing after "Turn on bundles" pins every project to those names. The same walk
+  // counts user/ files (U3), so a scan costs one traversal. The canonical roots keep
+  // their origin labels; a folder that only aliases a skill root is rejected whole by
+  // the install, so it is warned here and left out.
   /** @type {SkillInfo[]} */
   const skills = [];
-  for (const [rel, origin] of SKILL_DIRS) {
-    const base = join(dir, ...rel.split('/'));
-    if (!existsSync(base)) continue;
-    for (const entry of readdirSync(base, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      assertSourceInside(dir, join(base, entry.name));
-      const skillMd = join(base, entry.name, 'SKILL.md');
-      skills.push({ name: entry.name, origin, path: `${rel}/${entry.name}/SKILL.md`, description: existsSync(skillMd) ? mdDescription(skillMd) : '', bundles: [], shelf: false });
+  let userFiles = 0;
+  const userRoot = join(dir, 'user');
+  let walkUser = existsSync(userRoot);
+  if (walkUser) {
+    try {
+      assertSourceInside(dir, userRoot);
+    } catch {
+      // U3: a linked user/ warns and is skipped, count and skills both.
+      warnings.push('user/: link escapes the data repo; count skipped');
+      walkUser = false;
     }
+  }
+  if (walkUser) {
+    /** @type {string[]} */
+    const rootAliases = [];
+    /** @type {string[]} */
+    const rootDirs = [];
+    const stats = { files: 0 };
+    const skillDirs = collectSkillDirs(userRoot, rootAliases, rootDirs, stats);
+    userFiles = stats.files;
+    // A skill root that realpaths outside the data repo (a planted link) refuses the scan,
+    // like the old per-entry guard did through its children reads: the walk skips links,
+    // so the recorded roots carry the guard.
+    for (const root of rootDirs) assertSourceInside(dir, root);
+    for (const skillDir of skillDirs) {
+      assertSourceInside(dir, skillDir);
+      const rel = `user/${relative(userRoot, skillDir).split(sep).join('/')}`;
+      const segs = rel.split('/');
+      const root = segs[segs.length - 2];
+      const parent = segs.slice(1, -2).join('/');
+      const origin = parent === 'omp/agent' ? root
+        : parent === SNAP_AGENTS_DIR && root === 'skills' ? 'agents-skills'
+        : parent === '' ? root : `${parent}/${root}`;
+      const skillMd = join(skillDir, 'SKILL.md');
+      skills.push({ name: segs[segs.length - 1], origin, path: `${rel}/SKILL.md`, description: existsSync(skillMd) ? mdDescription(skillMd) : '', bundles: [], shelf: false });
+    }
+    for (const alias of rootAliases) {
+      const info = skillRootAlias(basename(alias));
+      const rel = `user/${relative(userRoot, alias).split(sep).join('/')}`;
+      warnings.push(`${rel}: ${info?.reason ?? 'skill root alias'} of skill root "${info?.root ?? basename(alias)}"; the install rejects the folder`);
+    }
+    skills.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   }
 
   const others = [];
@@ -477,16 +501,8 @@ function scanInventory(dir, liveRoot = null) {
     warnings.push('projects/projects.json: missing or unparseable; showing what exists');
   }
 
-  // U3: an absent user/ is normal (rules-only repo), not an escape
-  let userFiles = 0;
-  if (existsSync(join(dir, 'user'))) {
-    try {
-      assertSourceInside(dir, join(dir, 'user'));
-      userFiles = countFiles(join(dir, 'user'));
-    } catch {
-      warnings.push('user/: link escapes the data repo; count skipped');
-    }
-  }
+  // U3: userFiles came off the fused user/ walk above; an absent user/ is normal
+  // (rules-only repo) and a linked one already warned there.
   return {
     rules,
     user: { configFiles, others, skills, extensions, plugins },
