@@ -747,6 +747,17 @@ const blockLoops = async (dir, count) => {
   writeFileSync(join(dir, 'block'), '');
   await waitFor(() => markers(dir, 'block.').length >= count, 15_000);
 };
+// Starts a probe that SIGKILLs itself at a startup boundary (`dieEnv`), waits for its death
+// and then long enough for every server it started to reach its preload, which writes the
+// server-<pid> markers. Resolves with the probe's exit signal and the markers.
+const runDyingProbe = async (modes, dieEnv) => {
+  const dir = mkdtempSync(join(tmp, 'dying-'));
+  const probe = spawn(process.execPath, [join(repoRoot, 'lib', 'server-fixture-probe.mjs'), dir, ...modes], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...serverEnv, ALATE_TEST_PID_DIR: dir, ...dieEnv } });
+  probe.stderr.on('data', chunk => process.stderr.write(chunk));
+  const signal = await new Promise(resolve => probe.once('exit', (code, sig) => resolve(sig)));
+  await new Promise(r => setTimeout(r, 3_000));
+  return { signal, pids: markers(dir, 'server-') };
+};
 
 // node:sqlite has no busy timeout: a write against a database that a checker tick holds
 // locked throws at once. Fixture writes into a live server's database wait the tick out.
@@ -10038,6 +10049,39 @@ exit 0
     assert.deepEqual(outcome.left, [], 'the SIGTERM-ignoring server did not survive teardown');
     assert.throws(() => process.kill(IGN.pid, 0), err => err.code === 'ESRCH', 'no server process is left behind');
     assert.equal(IGN.signalCode, 'SIGKILL', 'SIGTERM was ignored; only the SIGKILL escalation stopped the server');
+  }
+
+  // Send-back 5, blocker 1: the runner stalls at the spawn boundary (the spawn call for a
+  // flagless server has returned, the fixture has run no further statement), the server
+  // starts meanwhile, and then the runner dies by SIGKILL. The server must still die:
+  // external ownership must exist before server code can run.
+  {
+    const { signal, pids } = await runDyingProbe(['flagless'], { ALATE_TEST_PROBE_STALL_AT_SPAWN_MS: '4000' });
+    try {
+      assert.equal(signal, 'SIGKILL', 'the probe died at the spawn boundary');
+      assert.ok(pids.length >= 1, 'the server reached its preload');
+      assert.deepEqual(await survivorsAfter(pids, 5_500), [], 'a server outlived a runner that died at the spawn boundary');
+    } finally { reapPids(pids); }
+  }
+
+  // The class test (ownership after execution): runners die at points across all of
+  // server startup: stalled at the spawn boundary for 0, 300, 1500 and 4000 ms, and 0, 400
+  // and 1500 ms after the spawn calls. Together they cover the preload, the owner start,
+  // the server's own startup and the listen. Each runner starts a flagless server and a
+  // flagless server under the forced env-proxy fallback. No server process of any startup
+  // point or depth may survive its runner.
+  {
+    const points = [
+      ...['0', '300', '1500', '4000'].map(ms => ({ ALATE_TEST_PROBE_STALL_AT_SPAWN_MS: ms })),
+      ...['0', '400', '1500'].map(ms => ({ ALATE_TEST_PROBE_DIE_AFTER_MS: ms })),
+    ];
+    const runs = await Promise.all(points.map(point => runDyingProbe(['flagless', 'flagless+proxy'], point)));
+    const pids = runs.flatMap(run => run.pids);
+    try {
+      assert.deepEqual(runs.map(run => run.signal), points.map(() => 'SIGKILL'), 'every probe died by SIGKILL');
+      assert.ok(runs.every(run => run.pids.length >= 1), 'every startup point started a server');
+      assert.deepEqual(await survivorsAfter(pids, 5_500), [], 'a server outlived a runner that died during startup');
+    } finally { reapPids(pids); }
   }
 
   // Acceptance (ALAT-219): a runner that dies without cleanup must leave no server. The
