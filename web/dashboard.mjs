@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
-import { assertSourceInside, checkDestination, cloneCommand, collectSkillDirs, dataHost, descriptionText, gitAuthEnv, githubHost, indexExecPaths, originGlob, parseDataSpec, parseGithubHost, redactSecrets, serverGitEnv, skillRootAlias, SNAP_AGENTS_DIR } from '../lib/data.mjs';
+import { assertSourceInside, checkDestination, cloneCommand, collectSkillDirs, dataHost, descriptionText, gitAuthEnv, githubHost, originGlob, parseDataSpec, parseGithubHost, parseIndexExec, redactSecrets, serverGitEnv, skillRootAlias, SNAP_AGENTS_DIR } from '../lib/data.mjs';
 import { isBundlesMode, mergeLineSources, mergeNamedSources, mergeToolsSources, nameListProblems, parseNameList, readBundleFolder } from '../lib/bundles.mjs';
 import { composeWorkerAdd, parseWorkerItems, validateWorkerBytes, workerItemKey } from '../lib/worker-lists.mjs';
 
@@ -826,10 +826,13 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null) {
     // One transaction keeps the previous snapshot intact if any source read fails.
     // The snapshot the server provisions from has no .git, so the import records the
     // source's git-index exec list here (specs/canonical-form.md): the provision hands
-    // the list to the scripts (ALATE_EXEC_PATHS). A source with no index records nothing,
-    // and the provision then never changes an existing file's mode. serverGitEnv applies,
-    // like every other git child of the server: no turn-writable global git config.
-    const execPaths = indexExecPaths(resolved.dir, { env: serverGitEnv() });
+    // the list to the scripts (ALATE_EXEC_PATHS). The read goes through runGit, so the
+    // scoped safe.directory trust for the operator-configured source applies — a
+    // foreign-owned repo records its list, an untrusted or index-less one records
+    // nothing, and the provision then never changes an existing file's mode.
+    // serverGitEnv applies, like every other git child of the server.
+    const lsExec = runGit(resolved.dir, ['ls-files', '--stage', '-z']);
+    const execPaths = lsExec.status === 0 ? parseIndexExec(lsExec.stdout) : null;
     db.exec('BEGIN IMMEDIATE');
     try {
       db.exec('DELETE FROM files');

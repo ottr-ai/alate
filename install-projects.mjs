@@ -187,12 +187,15 @@ function install(root, manifestPath) {
     } else {
       const known = execPaths !== null;
       const mode = known && execPaths.has(`projects/${p.key}`) ? 0o755 : 0o644;
+      const fresh = !existsSync(p.dest);
       mkdirSync(dirname(p.dest), { recursive: true });
       writeFileSync(p.dest, p.snapBytes, { mode });
-      // Without exec truth (a snapshot whose import saw no git index) an existing dest
-      // keeps its mode: never chmod an existing file down, so a checkout hook or script
-      // survives a provision whose source carried no modes.
-      if (known) chmodSync(p.dest, mode);
+      // With exec truth the mode holds on create and update alike — a filesystem 0777
+      // never survives a write. Without exec truth an existing dest keeps its mode
+      // (never chmod an existing file down), while a fresh file is still created at the
+      // exact documented 0644: writeFileSync's mode argument is umask-filtered, so the
+      // fresh create enforces it with the chmod.
+      if (known || fresh) chmodSync(p.dest, mode);
       updates[p.key] = p.fpSnap;
       console.log(p.log);
       if (p.status === 'added') added++; else updated++;

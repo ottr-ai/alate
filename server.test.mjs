@@ -1202,15 +1202,20 @@ try {
 
   // Exec bits through the server (specs/canonical-form.md): the snapshot copy has no
   // .git, so the import records the source index's exec list and the provision hands it
-  // to the scripts (ALATE_EXEC_PATHS). An index-100755 project file installs 0755
-  // through POST /provision; an existing 0755 checkout copy keeps it.
+  // to the scripts (ALATE_EXEC_PATHS). Three checkout shapes, so the 0755 outcome can
+  // only come from the recorded list: an existing 0755 copy keeps it, an existing 0644
+  // copy is raised, and a checkout without the file gets it fresh.
   {
     const execData = join(tmp, 'exec-data');
     mkdirSync(join(execData, 'projects', 'execc', 'scripts'), { recursive: true });
+    mkdirSync(join(execData, 'projects', 'execc2', 'scripts'), { recursive: true });
+    mkdirSync(join(execData, 'projects', 'execc3', 'scripts'), { recursive: true });
     mkdirSync(join(execData, 'user', 'omp', 'agent'), { recursive: true });
     writeFileSync(join(execData, 'user', 'omp', 'agent', 'config.yml'), 'model: test\n');
-    writeFileSync(join(execData, 'projects', 'projects.json'), JSON.stringify({ contextFiles: [], projects: { execc: ['scripts/release.sh'] } }));
+    writeFileSync(join(execData, 'projects', 'projects.json'), JSON.stringify({ contextFiles: [], projects: { execc: ['scripts/release.sh'], execc2: ['scripts/release.sh'], execc3: ['scripts/release.sh'] } }));
     writeFileSync(join(execData, 'projects', 'execc', 'scripts', 'release.sh'), '#!/bin/sh\necho release\n');
+    writeFileSync(join(execData, 'projects', 'execc2', 'scripts', 'release.sh'), '#!/bin/sh\necho release\n');
+    writeFileSync(join(execData, 'projects', 'execc3', 'scripts', 'release.sh'), '#!/bin/sh\necho release\n');
     const gitExec = args => {
       const g = git(['-C', execData, ...args], { encoding: 'utf8' });
       assert.equal(g.status, 0, `exec fixture git failed: ${g.stderr}`);
@@ -1218,11 +1223,18 @@ try {
     gitExec(['init', '-q']);
     gitExec(['add', '.']);
     gitExec(['update-index', '--chmod=+x', 'projects/execc/scripts/release.sh']);
+    gitExec(['update-index', '--chmod=+x', 'projects/execc2/scripts/release.sh']);
+    gitExec(['update-index', '--chmod=+x', 'projects/execc3/scripts/release.sh']);
     gitExec(['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'exec fixture']);
-    // The checkout holds an existing 0755 copy — the shape the bug demoted to 0644.
+    // execc holds an existing 0755 copy — the shape the bug demoted to 0644; execc2 an
+    // existing 0644 copy and execc3 no copy at all, so only the recorded list can end
+    // at 0755 there.
     mkdirSync(join(tmp, 'execc', 'scripts'), { recursive: true });
     writeFileSync(join(tmp, 'execc', 'scripts', 'release.sh'), 'old release bytes\n');
     chmodSync(join(tmp, 'execc', 'scripts', 'release.sh'), 0o755);
+    mkdirSync(join(tmp, 'execc2', 'scripts'), { recursive: true });
+    writeFileSync(join(tmp, 'execc2', 'scripts', 'release.sh'), 'old release bytes\n');
+    mkdirSync(join(tmp, 'execc3', 'scripts'), { recursive: true });
     let rExec = await postJson('/config', { path: execData }, true);
     assert.equal(rExec.status, 200);
     rExec = await postJson('/provision', {}, true);
@@ -1230,7 +1242,11 @@ try {
     const bodyExec = await rExec.json();
     assert.equal(bodyExec.ok, true, 'the exec fixture provisions green');
     assert.equal(statSync(join(tmp, 'execc', 'scripts', 'release.sh')).mode & 0o777, 0o755,
-      'an index-100755 project file installs 0755 through the server');
+      'an existing 0755 checkout copy keeps its exec bit through the server');
+    assert.equal(statSync(join(tmp, 'execc2', 'scripts', 'release.sh')).mode & 0o777, 0o755,
+      'an existing 0644 copy is raised by the recorded list, not by the never-demote rule');
+    assert.equal(statSync(join(tmp, 'execc3', 'scripts', 'release.sh')).mode & 0o777, 0o755,
+      'a fresh checkout file takes the recorded exec mode');
     // Restore the provisioned repo state the next assertions build on: update.behind
     // reads provisionedSha, which a path-source provision leaves empty.
     rExec = await postJson('/config', { repo: origin }, true);
@@ -7681,6 +7697,10 @@ exit 0
         mkdirSync(shimRepo10, { recursive: true });
         git10c(['init', '-q', 'shim-repo10']);
         git10c(['-C', 'shim-repo10', 'symbolic-ref', 'HEAD', 'refs/heads/main']);
+        // The exec-bit read rides the same runGit call form, so this repo carries an
+        // index-100755 file (its filesystem mode stages 100755): the imports below must
+        // record no exec list untrusted and the list once trusted.
+        writeFileSync(join(shimRepo10, 'exec.sh'), '#!/bin/sh\necho shim\n', { mode: 0o755 });
         commit10('shim-repo10', 's1');
         commit10('shim-repo10', 's2');
         const shimShort10 = git10c(['-C', 'shim-repo10', 'rev-parse', '--short', 'HEAD']).stdout.trim();
@@ -7717,10 +7737,14 @@ exit 0
         const dbShimA = mkDb10('alat10-shim-a.db');
         const stShimA = await dash.importSource(dash.loadState(dbShimA), shimRepo10, 'path', null, dbShimA);
         assert.equal(stShimA.source.commitLabel, '', 'an untrusted count call is refused (the runGit -C form the shim sees)');
+        assert.equal(dbShimA.prepare('SELECT COUNT(*) AS n FROM exec_index').get().n, 0,
+          'an untrusted exec read records no exec metadata (the same runGit -C form, refused)');
         dash.setTrustedPathSource(shimRepo10);
         const dbShimB = mkDb10('alat10-shim-b.db');
         const stShimB = await dash.importSource(dash.loadState(dbShimB), shimRepo10, 'path', null, dbShimB);
         assert.equal(stShimB.source.commitLabel, `2-${shimShort10}`, 'the trusted count call carries safe.directory and lands');
+        assert.equal(dbShimB.prepare('SELECT paths FROM exec_index WHERE id = 1').get().paths, JSON.stringify(['exec.sh']),
+          'the trusted exec read records the index 100755 list');
         process.env.PATH = savedPath10;
         dash.setTrustedPathSource(null);
       }

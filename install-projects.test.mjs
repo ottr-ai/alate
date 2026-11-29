@@ -324,14 +324,28 @@ try {
       assert.equal(modeOf(join(wsN, 'iota', 'run.sh')), 0o755, 'an existing 0755 dest keeps its mode when no exec truth exists');
 
       // The server's recorded list (ALATE_EXEC_PATHS) is exec truth for a snapshot copy:
-      // a listed file installs 0755 although the data dir has no .git.
+      // a listed file installs 0755 although the data dir has no .git. The dest starts
+      // at 0644, so only the recorded list can end at 0755 — the never-demote rule
+      // cannot produce this outcome.
       const execList = join(tmp, 'exec-list.json');
       writeFileSync(execList, JSON.stringify({ execPaths: ['projects/iota/run.sh'] }));
-      put(dataN, 'projects/iota/run.sh', '#!/bin/sh\necho hi v4\n');
+      put(dataN, 'projects/iota/run.sh', '#!/bin/sh\necho hi v5\n');
+      chmodSync(join(wsN, 'iota', 'run.sh'), 0o644);
       const rE = run(['--data', dataN, '--root', wsN], { env: { ...process.env, ALATE_EXEC_PATHS: execList } });
       assert.equal(rE.status, 0, rE.stderr);
       assert.match(rE.stdout, /1 updated/, `the recorded-list refresh runs: ${rE.stdout}`);
       assert.equal(modeOf(join(wsN, 'iota', 'run.sh')), 0o755, 'the recorded list installs 0755 for a snapshot data dir');
+
+      // A restrictive umask never leaks into a fresh file's mode: without exec truth the
+      // create still enforces the documented 0644 (writeFileSync's mode argument is
+      // umask-filtered, so the fresh create enforces it with a chmod).
+      process.umask(0o077);
+      put(dataN, 'projects/projects.json', JSON.stringify({ contextFiles: [], projects: { iota: ['run.sh', 'next.sh'] } }, null, 2) + '\n');
+      put(dataN, 'projects/iota/next.sh', '#!/bin/sh\necho next\n');
+      const rU = runIn(dataN, wsN);
+      assert.equal(rU.status, 0, rU.stderr);
+      assert.equal(modeOf(join(wsN, 'iota', 'next.sh')), 0o644, 'a fresh file without exec truth installs exactly 0644 under umask 077');
+      process.umask(0o022);
     } finally {
       process.umask(oldUmask);
     }
