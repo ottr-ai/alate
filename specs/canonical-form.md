@@ -27,7 +27,9 @@ The repo (its git index) holds:
 
 - Text files: LF line endings. Binary means a NUL byte in the first 8000 bytes (git's
   own heuristic); binary files hold raw bytes. A lone CR stays (git parity: `text`
-  normalization removes CRLF, never a bare CR).
+  normalization removes CRLF, never a bare CR). Capture and install decode and encode
+  text as latin1 (a byte-bijective mapping), so a non-UTF-8 byte survives both
+  directions; only CR bytes move.
 - `*.cmd` and `*.bat`: LF in the index, CRLF in every working tree
   (`text eol=crlf` in `.gitattributes`). cmd.exe wants CRLF batch files on every OS,
   so install renders CRLF for them on every target.
