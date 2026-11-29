@@ -4174,6 +4174,61 @@ exit 0
   assert.equal(turnCommitCount(), turnCommitsAfter, 'the second click makes no commit');
   assert.equal(turnDisk('bundles/core/skills.txt'), '# skills of bundle core\n# one name per line; # comments and blank lines are ignored\nalpha\npi-skill\nzeta\n');
 
+  // u. turn-on never writes a name the install refuses (ALAT-262). The known plugin set
+  // holds the omp installed-plugin form name@marketplace (the installed_plugins.json
+  // keys), so the turn-on lists it and the install must accept it; a skill folder name
+  // outside the name rule (the structure gate checks only the frontmatter name) refuses
+  // the turn-on with 400 before any write, so no later provision breaks.
+  const mktSeed = join(tmp, 'mkt-seed');
+  const mktDir = join(tmp, 'mkt-dir');
+  const mktBare = join(tmp, 'gh', 'demo', 'mktdata.git');
+  mkdirSync(join(mktSeed, 'user', 'omp', 'plugins'), { recursive: true });
+  writeFileSync(join(mktSeed, 'user', 'omp', 'plugins', 'installed_plugins.json'), `${JSON.stringify({ version: 2, plugins: { 'superpowers@claude-plugins-official': [] } }, null, 2)}\n`);
+  mkdirSync(join(mktSeed, 'user', 'omp', 'agent', 'skills', 'plain-skill'), { recursive: true });
+  writeFileSync(join(mktSeed, 'user', 'omp', 'agent', 'skills', 'plain-skill', 'SKILL.md'), '---\nname: plain-skill\ndescription: plain skill\n---\n');
+  assert.equal(git(['init', '-q', '-b', 'main', mktSeed]).status, 0);
+  git(['-C', mktSeed, 'config', 'user.name', 't']);
+  git(['-C', mktSeed, 'config', 'user.email', 't@t']);
+  assert.equal(git(['-C', mktSeed, 'add', '-A']).status, 0);
+  assert.equal(git(['-C', mktSeed, 'commit', '-qm', 'seed']).status, 0);
+  assert.equal(git(['init', '-q', '--bare', '-b', 'main', mktBare]).status, 0);
+  assert.equal(git(['-C', mktSeed, 'push', '-q', mktBare, 'main']).status, 0);
+  assert.equal(git(['clone', '-q', mktBare, mktDir]).status, 0);
+  git(['-C', mktDir, 'config', 'user.name', 't']);
+  git(['-C', mktDir, 'config', 'user.email', 't@t']);
+  const mktCommitCount = () => Number(git(['-C', mktDir, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).stdout.trim());
+  r = await postImport(JSON.stringify({ source: mktDir }));
+  assert.equal(r.status, 200, JSON.stringify(await r.json()));
+  const mktCommitsBefore = mktCommitCount();
+  r = await postBundle({ action: 'turn-on' });
+  const mktBody = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(mktBody));
+  assert.match(mktBody.commit, /^[0-9a-f]{40}$/);
+  assert.equal(mktCommitCount(), mktCommitsBefore + 1, 'the turn-on is exactly one commit');
+  assert.equal(bundleDisk('bundles/core/plugins.txt', mktDir), '# plugins of bundle core\n# one name per line; # comments and blank lines are ignored\nsuperpowers@claude-plugins-official\n', 'the installed-plugin name rides core verbatim');
+  assert.equal(bundleDisk('bundles/core/skills.txt', mktDir), '# skills of bundle core\n# one name per line; # comments and blank lines are ignored\nplain-skill\n');
+  assert.deepEqual(mktBody.state.inventory.warnings, [], 'the marketplace name is known, so the scan warns nothing');
+  // The install accepts the turned-on repo (today it exits 1 on the written core list).
+  const mktHome = join(tmp, 'mkt-home');
+  const mktInstall = spawnSync(process.execPath, [join(repoRoot, 'install-user.mjs'), '--home', mktHome, '--data', mktDir], { encoding: 'utf8', env: { ...serverEnv, HOME: mktHome, USERPROFILE: mktHome }, timeout: 120_000 });
+  assert.equal(mktInstall.status, 0, `install-user refused the turned-on repo: ${String(mktInstall.stderr).slice(-400)}`);
+  assert.ok(existsSync(join(mktHome, '.omp', 'agent', 'skills', 'plain-skill', 'SKILL.md')), 'the core skill installs into the home roots');
+
+  // A known skill whose folder name the name rule refuses (a frontmatter name passes the
+  // structure gate) refuses the turn-on with 400 before any write; the install stays green.
+  const foldDir = join(tmp, 'fold-dir');
+  mkdirSync(join(foldDir, 'user', 'omp', 'agent', 'skills', 'Foo_Bar'), { recursive: true });
+  writeFileSync(join(foldDir, 'user', 'omp', 'agent', 'skills', 'Foo_Bar', 'SKILL.md'), '---\nname: foo-bar\ndescription: folded folder\n---\n');
+  r = await postImport(JSON.stringify({ source: foldDir }));
+  assert.equal(r.status, 200, JSON.stringify(await r.json()));
+  r = await postBundle({ action: 'turn-on' });
+  assert.equal(r.status, 400);
+  assert.equal((await r.json()).error, 'bundles/core/skills.txt:3: "Foo_Bar" is not a valid skill name');
+  assert.ok(!existsSync(join(foldDir, 'bundles')), 'the refused turn-on wrote nothing');
+  const foldHome = join(tmp, 'fold-home');
+  const foldInstall = spawnSync(process.execPath, [join(repoRoot, 'install-user.mjs'), '--home', foldHome, '--data', foldDir], { encoding: 'utf8', env: { ...serverEnv, HOME: foldHome, USERPROFILE: foldHome }, timeout: 120_000 });
+  assert.equal(foldInstall.status, 0, `install-user refused the untouched repo: ${String(foldInstall.stderr).slice(-400)}`);
+
   // Index create and delete through POST /api/entry (specs/index-create-delete.md): each
   // save is one commit that carries the entry and its references, on the path source.
   r = await postImport(JSON.stringify({ source: bundleDir }));

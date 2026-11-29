@@ -132,11 +132,14 @@ spec. The acceptance tests judge the installed trees, not a live session.
   follow the existing `workers/<p>/` formats and validators. `skills.txt` and
   `plugins.txt` list item names, one per line, `#` comments and blank lines.
   A skill name matches `[a-z0-9][a-z0-9-]*` (the skill structure gate's rule).
-  A plugin name matches that rule per segment, with one optional scope prefix:
-  `name` or `@scope/name`, where scope follows the same rule (npm package
-  names, as the plugin manifests spell them). A bundle folder holds no other
-  files; an unexpected file is a whole-run refusal that names the bundle and
-  the file.
+  A plugin name matches that rule per segment, with one optional scope prefix
+  and one optional marketplace suffix: `name`, `@scope/name`, or
+  `name@marketplace` (the omp installed-plugin form, the keys of
+  `installed_plugins.json`), where scope follows the same rule and a
+  marketplace name is `[a-z0-9_.-]+` (npm package names and the keys of
+  `installed_plugins.json`, as the manifests and omp spell them). A bundle
+  folder holds no other files; an unexpected file is a whole-run refusal that
+  names the bundle and the file.
 - `projects/projects.json` gains an optional `"bundles": ["<name>", ...]` per
   project. A project value keeps its legacy form, an extras array, or takes an
   object form with optional `extras` and `bundles` arrays. A `bundles` entry
@@ -342,6 +345,11 @@ notes and the refresh behave as for a file edit.
   action: `skills.txt` and `plugins.txt` with the standard two-line header and
   every skill and plugin that installs today (the inventory's known universe),
   one name per line, sorted.
+  A known name that the install's own name rule refuses (a skill folder name
+  outside the rule — the structure gate checks only the frontmatter name — or
+  an installed-plugin key the plugin rule misses) refuses the turn-on with 400
+  and names every offender, before any write: the turn-on never creates
+  bundles content that a later provision would refuse.
   The action copies no worker list. Core merges first for every project and the
   first pin or tool wins, so a fleet list copied into core would let a fleet
   entry beat a project's own entry — today the project wins (`mergeRequirements`

@@ -1174,7 +1174,7 @@ async function dispatchSave(state, db, ops, token) {
 /** @type {RegExp} */
 const bundleFolderName = /^[a-z0-9][a-z0-9-]*$/;
 /** @param {'skill' | 'plugin'} kind @returns {RegExp} */
-const bundleItemName = kind => (kind === 'skill' ? /^[a-z0-9][a-z0-9-]*$/ : /^(?:@[a-z0-9][a-z0-9-]*\/)?[a-z0-9][a-z0-9-]*$/);
+const bundleItemName = kind => (kind === 'skill' ? /^[a-z0-9][a-z0-9-]*$/ : /^(?:@[a-z0-9][a-z0-9-]*\/)?[a-z0-9][a-z0-9-]*(?:@[a-z0-9_.-]+)?$/);
 /** @param {'skill' | 'plugin'} kind @returns {string} */
 const bundleListFile = kind => (kind === 'skill' ? 'skills.txt' : 'plugins.txt');
 // The six singular kinds the structured bundle actions accept (specs/bundles.md, Editing).
@@ -1494,11 +1494,24 @@ async function applyBundleAction(state, db, body, token, known) {
     // stays the list before. Any stored bundles/ path refuses, so a second click
     // does nothing.
     if (listStoredFiles(db).some(f => f.path.startsWith('bundles/'))) fail(409, 'bundles: the data repo already holds bundles content');
-    message = 'alate: turn on bundles with core';
     const turnSkills = [...known.skills].sort();
     const turnPlugins = [...known.plugins].sort();
-    stage('bundles/core/skills.txt', null, Buffer.from(`${bundleListHeader('skill', 'core')}${turnSkills.map(n => `${n}\n`).join('')}`, 'utf8'));
-    stage('bundles/core/plugins.txt', null, Buffer.from(`${bundleListHeader('plugin', 'core')}${turnPlugins.map(n => `${n}\n`).join('')}`, 'utf8'));
+    // The install refuses any known name its own parse rule rejects (a skill folder name
+    // outside the rule — the structure gate checks only the frontmatter name — or an
+    // installed-plugin key the plugin rule misses), and the turn-on promises that nothing
+    // changes. Compose the two lists, run the install's exact parse over them, and refuse
+    // with every offender before any stage or write.
+    const turnLists = [
+      { rel: 'bundles/core/skills.txt', kind: /** @type {'skill' | 'plugin'} */ ('skill'), names: turnSkills },
+      { rel: 'bundles/core/plugins.txt', kind: /** @type {'skill' | 'plugin'} */ ('plugin'), names: turnPlugins },
+    ].map(t => ({ ...t, bytes: Buffer.from(`${bundleListHeader(t.kind, 'core')}${t.names.map(n => `${n}\n`).join('')}`, 'utf8') }));
+    const broken = [];
+    for (const t of turnLists) {
+      try { parseNameList(t.bytes, t.rel, t.kind); } catch (err) { broken.push(/** @type {Error} */ (err).message); }
+    }
+    if (broken.length) fail(400, broken.join('; '));
+    message = 'alate: turn on bundles with core';
+    for (const t of turnLists) stage(t.rel, null, t.bytes);
     // No worker list is copied: core merges first for every project and the first
     // pin or tool wins, so a fleet copy would let a fleet entry beat a project's
     // own entry (today the project wins: mergeRequirements reads
