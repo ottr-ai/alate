@@ -126,6 +126,34 @@ try {
   assert.match(r.stderr, /Nothing synced/);
   put('.omp/agent/mcp.json', '{}\n');
 
+  // Duplicate object member names: JSON.parse keeps only the last value of a repeated key,
+  // so an earlier occurrence can hide a literal from the parse-based credential scan. The
+  // duplicate itself refuses the whole capture before any write.
+  put('.omp/agent/mcp.json', '{"mcpServers":{"s":{"command":"npx","env":{"API_KEY":"dummy-literal-value-7f3k","API_KEY":"$API_KEY"}}}}\n');
+  r = run();
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /Nothing synced/);
+  assert.ok(r.stderr.includes('"API_KEY" is a duplicate object member name'), r.stderr);
+  assert.ok(!r.stderr.includes('dummy-literal-value-7f3k'), 'never prints the hidden literal');
+  assert.equal(snap('omp/agent/mcp.json'), beforeMcp, 'a refused run syncs nothing');
+  // Escaped key spellings decode to the same member name, so this variant of the bypass
+  // refuses too.
+  put('.omp/agent/mcp.json', '{"mcpServers":{"s":{"env":{"API_KEY":"dummy-literal-value-7f3k","API_KE\\u0059":"$API_KEY"}}}}\n');
+  r = run();
+  assert.equal(r.status, 1);
+  assert.ok(r.stderr.includes('"API_KEY" is a duplicate object member name'), r.stderr);
+  assert.equal(snap('omp/agent/mcp.json'), beforeMcp, 'a refused run syncs nothing');
+  // The same name in two different objects is ordinary JSON: two servers, each with its own
+  // env reference, still capture. The two runs restore the snapshot this point started from.
+  put('.omp/agent/mcp.json', JSON.stringify({ mcpServers: { a: { env: { API_KEY: '${A_API_KEY}' } }, b: { env: { API_KEY: '${B_API_KEY}' } } } }, null, 2) + '\n');
+  r = run();
+  assert.equal(r.status, 0, r.stderr);
+  put('.omp/agent/mcp.json', beforeMcp);
+  r = run();
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(snap('omp/agent/mcp.json'), beforeMcp);
+  put('.omp/agent/mcp.json', '{}\n');
+
   // YAML contract: a spelling YAML decodes but the raw bytes lack ("api\u004bey" is the key apiKey)
   // is refused fail-closed, and a refused run never touches the previous snapshot.
   const good = snap('omp/agent/config.yml');

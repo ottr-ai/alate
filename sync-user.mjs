@@ -100,12 +100,60 @@ const continuationProblem = (lines, i, keyIndex) => {
   }
   return null;
 };
+// Duplicate object member names refuse before the credential walk: JSON.parse keeps only
+// the last value of a repeated key, so an earlier occurrence could hide a literal from the
+// walk below. This scanner reads the raw text instead of the parsed doc, so every
+// occurrence counts. Keys decode escapes first, so escaped spellings cannot split one name
+// in two; each object gets its own key map, so the same name in two objects never
+// collides. Problems name the key and both lines, never the value. Runs only on text that
+// JSON.parse accepted, so malformed input never reaches the scanner.
+/** @param {string} text @param {(message: string) => void} say @returns {void} */
+const duplicateMemberProblems = (text, say) => {
+  /** @type {Record<string, string>} */
+  const ESCAPES = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+  // JSON string escapes to the exact key text JSON.parse produces, so \uXXXX spellings
+  // compare equal to their plain spellings.
+  /** @param {string} raw @returns {string} */
+  const decode = raw => raw.replace(/\\(?:u[0-9a-fA-F]{4}|.)/gs, esc =>
+    esc[1] === 'u' ? String.fromCharCode(parseInt(esc.slice(2), 16)) : ESCAPES[esc[1]] ?? esc[1]);
+  /** @type {(Map<string, number> | null)[]} */ // name -> first line; null tracks array depth
+  const scopes = [];
+  let line = 1;
+  for (let i = 0; i < text.length;) {
+    if (text[i] === '"') {
+      let raw = '';
+      i++;
+      while (i < text.length && text[i] !== '"') {
+        if (text[i] === '\\') { raw += text[i] + (text[i + 1] ?? ''); i += 2; }
+        else { raw += text[i]; i++; }
+      }
+      i++; // closing quote
+      let j = i;
+      while (j < text.length && /\s/.test(text[j])) { if (text[j] === '\n') line++; j++; }
+      i = j;
+      const scope = scopes[scopes.length - 1];
+      if (scope && text[i] === ':') {
+        const name = decode(raw);
+        const first = scope.get(name);
+        if (first === undefined) scope.set(name, line);
+        else say(`"${name}" is a duplicate object member name (lines ${first} and ${line}); keep one member and make it reference an env var`);
+      }
+      continue;
+    }
+    if (text[i] === '{') scopes.push(new Map());
+    else if (text[i] === '[') scopes.push(null);
+    else if (text[i] === '}' || text[i] === ']') scopes.pop();
+    else if (text[i] === '\n') line++;
+    i++;
+  }
+};
 // mcp.json: parse-based scan so escaped keys resolve before matching; invalid JSON
 // refuses. Problems name the field only, never the value.
 /** @param {string} text @param {(message: string) => void} say @returns {void} */
 const jsonProblems = (text, say) => {
   let doc;
   try { doc = JSON.parse(text); } catch { say('is not valid JSON'); return; }
+  duplicateMemberProblems(text, say);
   /** @param {any} node */
   const visit = node => {
     if (Array.isArray(node)) return node.forEach(visit);
