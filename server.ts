@@ -2,7 +2,7 @@
 // Run directly: node server.ts (Node type stripping, no build step).
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -128,9 +128,20 @@ function loadConfig(): Config {
   }
 }
 
+// A temp file in the config's own folder, then a rename over the config file: a sibling
+// read (and a crash mid-save) sees the whole old file or the whole new one, never a cut
+// one. The periodic dashboard check saves on every tick, so an in-place write raced readers.
+// O_EXCL ('wx') creates the temp file fresh with mode 0600 and never writes through a
+// planted name; a failed save removes only the temp file it created.
 function saveConfig(cfg: Config): void {
-  writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 })
-  try { chmodSync(CONFIG_FILE, 0o600) } catch {}
+  const tmp = `${CONFIG_FILE}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+    renameSync(tmp, CONFIG_FILE)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') rmSync(tmp, { force: true })
+    throw err
+  }
 }
 
 const config = loadConfig()

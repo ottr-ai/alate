@@ -10299,6 +10299,43 @@ exit 0
     } finally { probe.kill('SIGKILL'); reapPids(pids); }
   }
 
+  // saveConfig replaces the config file through a temp file and a rename. The periodic
+  // dashboard check rewrites the file every tick, so an in-place write (truncate, then
+  // write) let a sibling read see a cut file. The preload's ALATE_TEST_CONFIG_FAULT_FILE
+  // splits each config write in two and records what the config file holds between the
+  // halves, or fails the temp write or the rename; no timing decides the result.
+  {
+    const atomicDir = mkdtempSync(join(tmp, 'atomic-config-'));
+    const cfgA = join(atomicDir, 'server-config.json');
+    const fault = join(atomicDir, 'fault');
+    const srvA = spawnServer(['--port', '0', '--config', cfgA, '--db', join(atomicDir, 'state.db')], { ...serverEnv, ALATE_TEST_CONFIG_FAULT_FILE: fault });
+    try {
+      const { apiKey, base } = await awaitStartup(srvA);
+      const leftovers = () => readdirSync(atomicDir).filter(n => n.startsWith('server-config.json.'));
+      writeFileSync(fault, 'probe');
+      const before = readFileSync(cfgA, 'utf8');
+      let r = await fetch(new URL('/api/key', base), { method: 'POST', headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, body: '{}' });
+      assert.equal(r.status, 200, 'the key rotation answers 200');
+      const key = (await r.json()).key;
+      const seen = readFileSync(`${fault}.probe`, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+      assert.deepEqual(seen, [before], 'a read during the save sees the whole old config file');
+      assert.equal(JSON.parse(readFileSync(cfgA, 'utf8')).apiKey, key, 'the rotated key replaced the config file');
+      if (process.platform !== 'win32') assert.equal(statSync(cfgA).mode & 0o777, 0o600, 'the replaced config file keeps mode 0600');
+      assert.deepEqual(leftovers(), [], 'a save leaves no temp file');
+      // /api/settings, not /api/key: a failed rotation keeps the new key in memory only.
+      for (const step of ['fail-write', 'fail-rename']) {
+        writeFileSync(fault, step);
+        const whole = readFileSync(cfgA, 'utf8');
+        r = await fetch(new URL('/api/settings', base), { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ token: `alate-test-${step}` }) });
+        assert.equal(r.status, 500, `${step}: the failed save answers 500`);
+        assert.equal(readFileSync(cfgA, 'utf8'), whole, `${step}: the old config file stays whole`);
+        assert.deepEqual(leftovers(), [], `${step}: no temp file remains`);
+      }
+    } finally {
+      await stopServer(srvA);
+    }
+  }
+
   // Windows cannot deliver a cooperative signal: node's signal argument there is a
   // force-terminate that runs no handler (child_process.d.ts), so the fixture's win32
   // branch must route every teardown stage to the handler-free tree kill. The platform
