@@ -1373,6 +1373,9 @@ try {
     /** @type {any} */
     let table = {};
     if (existsSync(manifestPath)) {
+      // A link that escapes the data repo refuses here, before the read puts
+      // any of the target's bytes into a JSON error message.
+      assertSourceInside(data.dir, manifestPath);
       try {
         table = JSON.parse(readFileSync(manifestPath, 'utf8'));
       } catch (err) {

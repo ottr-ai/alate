@@ -6,7 +6,7 @@
 // skips itself there (install-user.test.mjs keeps the Windows coverage).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -268,6 +268,26 @@ try {
     assert.equal(r.status, 1, 'a per-OS value without the target key refuses the run');
     assert.match(r.stderr, /bundles\/gamedev-2d\/tools\.json.*broken-tool/, r.stderr);
     assert.ok(!existsSync(join(homeDir, '.omp')), 'the refusal writes nothing into the home');
+
+    // An escaping symlink on a read input (ALAT-264): every worker list file and
+    // the manifest refuse with the containment message instead of being
+    // followed, the linked file's bytes never reach stdout or stderr, and the
+    // refusal writes nothing into the home.
+    const secret = 'SECRET_TOKEN=hunter2-outside-the-repo';
+    const outsideSecret = join(tmp, 'outside-secret.txt');
+    const linkCase = (rel, label) => {
+      ({ dataDir, homeDir, run } = fixture());
+      writeFileSync(outsideSecret, `${secret}\n`);
+      rmSync(join(dataDir, rel), { force: true });
+      symlinkSync(outsideSecret, join(dataDir, rel));
+      const rr = run([]);
+      assert.equal(rr.status, 1, `${label}: an escaping link refuses the run (stderr: ${rr.stderr})`);
+      assert.match(rr.stderr, / is outside /, `${label}: the refusal names the containment rule`);
+      assert.ok(!rr.stdout.includes(secret) && !rr.stderr.includes(secret), `${label}: the outside bytes never reach stdout or stderr`);
+      assert.ok(!existsSync(join(homeDir, '.omp')), `${label}: the refusal writes nothing into the home`);
+    };
+    for (const file of ['skills.txt', 'plugins.txt', 'apt.txt', 'tools.json', 'env.txt', 'requirements.txt']) linkCase(`workers/alpha/${file}`, `workers/alpha/${file}`);
+    linkCase('projects/projects.json', 'projects/projects.json');
 
     // Migration: no bundles/ dir installs as today, with the legacy manifest form.
     ({ dataDir, homeDir, run } = fixture({ bundles: false }));

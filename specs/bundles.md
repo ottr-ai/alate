@@ -235,7 +235,10 @@ the first write, the scan gate, and any layer creation:
 - a `bundles` entry in `projects.json` that names no folder under `bundles/`:
   names the project and the bundle;
 - a malformed or misplaced file in `bundles/<name>/`: names the bundle and the
-  file, with the validator's first rule.
+  file, with the validator's first rule;
+- a `workers/<p>/` list file or `projects/projects.json` that is a link out of
+  the data repo: the read refuses with the source containment rule instead of
+  following the link, so no byte of the link target reaches a message.
 
 ## Gates and deletions
 
