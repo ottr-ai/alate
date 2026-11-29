@@ -3,6 +3,13 @@
   "accepted": [
     {
       "skill": "user/agents/skills/check-ottr-board",
+      "rule": "TM1",
+      "file": "SKILL.md",
+      "key": "sha256:6665e086a3c7a715fe6e2c83e8d4a8ab91a9535037c48d0644d09d6158e9363b",
+      "reason": "Reviewed 2026-11-15 (ALAT-142): the flagged step 4 rows (DELETE /api/drain) are prose for a manual repair that the user approves first (drain, rebase onto origin/main, push with a token, end the drain); the skill runs no tool with these parameters itself. Key recomputed 2026-11-20 (ALAT-199) for the vendored 137cad33 bytes; the flagged step 4 row 'local main diverged' is materially the same prose."
+    },
+    {
+      "skill": "user/agents/skills/check-ottr-board",
       "rule": "AE1",
       "file": "SKILL.md",
       "key": "sha256:3692ebf1aa45b005f3646e723d192ad552dd6e0484f93ca6703836ca3f4f937b",

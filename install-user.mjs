@@ -304,7 +304,7 @@ const pluginInstallFile = rel =>
 // skill folder (the data repo root, alate's shipped/). The upstream build is
 // pinned to a tag on purpose:
 // never point this at a moving ref. It needs Python 3.12+ where install-user runs:
-//   pip install "skillspector @ git+https://github.com/NVIDIA/SkillSpector@v2.13.6"
+//   pip install "skillspector @ git+https://github.com/NVIDIA/SkillSpector@v2.13.0"
 // Scanner resolution is a trust contract (specs/skillspector-scanner-trust.md): the home
 // volume is shared with worker agent turns, so a candidate that lives inside the home (or a
 // venv inside it, or one not owned by root) is never executed — not even for a --version
@@ -315,7 +315,7 @@ const pluginInstallFile = rel =>
 // home; then PATH. The version is verified before any verdict is trusted: baseline
 // fingerprints bind to scanner_version, so a scanner that is not the pin would silently
 // suppress nothing.
-const SKILLSPECTOR_REF = 'v2.13.6';
+const SKILLSPECTOR_REF = 'v2.13.0';
 
 // The config.yml that installs: no memory backend entry (a deployment choice) and no
 // skills.customDirectories entry. The skill gates judge only the SKILL_ROOT_NAMES folders,
@@ -381,8 +381,7 @@ const childEnv = extra => {
 // parent.
 const scannerEnv = () => ({ ...childEnv(), PYTHONNOUSERSITE: '1' });
 
-// The pass-3 budgets (ALAT-203): 4x the defaults of the earlier pin (30/300/600). The pinned
-// v2.13.6 keeps 30/300 and raises the workflow default to 1080, so 2400 still lifts it. SkillSpector
+// The pass-3 budgets (ALAT-203): 4x the pinned v2.13.0 defaults (30/300/600). SkillSpector
 // reads these env names at module import per process (docs/ANALYSIS_RESOURCE_BOUNDS.md), so
 // a per-spawn env raises the budgets for that one scan only.
 const SCAN_RETRY_ENV = { SKILLSPECTOR_OSV_TIMEOUT: '120', SKILLSPECTOR_MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT: '1200', SKILLSPECTOR_MAX_WORKFLOW_SECONDS: '2400' };
