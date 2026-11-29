@@ -688,9 +688,13 @@ delete serverEnv.ALATE_API_KEY;
 // ALATE_LAYER would flip the /health layers flag this suite asserts on; the true case
 // spawns its own server with the flag set.
 delete serverEnv.ALATE_LAYER;
-// The server fixture (spawn, the detached process group, the group teardown, and the
-// runner-death stdin tie) lives in lib/server-fixture.mjs: the SIGKILL acceptance probe
-// child boots a server through the same code, so its proof covers the real fixture path.
+// Every node process started with this env loads the test preload; in server.ts it
+// refuses to run without the fixture's owner marker (lib/server-test-preload.mjs), so no
+// test can start a server outside lib/server-fixture.mjs.
+serverEnv.NODE_OPTIONS = `${serverEnv.NODE_OPTIONS ?? ''} --import=${pathToFileURL(join(repoRoot, 'lib', 'server-test-preload.mjs')).href}`.trim();
+// The one spawn path for every server (lib/server-fixture.mjs): the handle is the server
+// process, an external owner kills its whole tree when this process dies, and kill() is
+// the total teardown.
 const { spawnServer, alive, signalGroup, stopServer, stopAllServers } = makeServerFixture({ serverPath: join(repoRoot, 'server.ts'), env: serverEnv });
 let child = spawnServer(['--port', '0', '--config', join(tmp, 'server-config.json'), '--interval', '1', '--db', stateFile]);
 
@@ -712,6 +716,36 @@ const goneWithin = async (pid, ms) => {
     if (Date.now() >= end) return false;
     await new Promise(r => setTimeout(r, 100));
   }
+};
+
+// Server processes seen by the test preload: server-<pid> markers (every server.ts life,
+// the env-proxy re-spawn included) and <block file>.<pid> markers (blocked event loops).
+const markers = (dir, prefix) => readdirSync(dir).filter(n => n.startsWith(prefix) && /^\d+$/.test(n.slice(prefix.length))).map(n => Number(n.slice(prefix.length)));
+// The pids among `pids` that are still alive after `ms`: empty when all are gone.
+const survivorsAfter = async (pids, ms) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const left = pids.filter(pid => { try { process.kill(pid, 0); return true; } catch (err) { return err.code !== 'ESRCH'; } });
+    if (left.length === 0 || Date.now() >= end) return left;
+    await new Promise(r => setTimeout(r, 100));
+  }
+};
+const reapPids = pids => { for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } } };
+// Starts lib/server-fixture-probe.mjs with one server per mode in a fresh dir and resolves
+// once every server listens; the preload writes the server pid markers into that dir.
+const startProbe = async (modes, extraEnv = {}) => {
+  const dir = mkdtempSync(join(tmp, 'probe-'));
+  const probe = spawn(process.execPath, [join(repoRoot, 'lib', 'server-fixture-probe.mjs'), dir, ...modes], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...serverEnv, ALATE_TEST_PID_DIR: dir, ALATE_TEST_BLOCK_LOOP_FILE: join(dir, 'block'), ...extraEnv } });
+  let out = '';
+  probe.stdout.on('data', chunk => { out += chunk; });
+  probe.stderr.on('data', chunk => process.stderr.write(chunk));
+  await waitFor(() => /^all-ready$/m.test(out), 60_000);
+  return { probe, dir };
+};
+// Blocks the event loop of every server in `dir` and waits until `count` of them are blocked.
+const blockLoops = async (dir, count) => {
+  writeFileSync(join(dir, 'block'), '');
+  await waitFor(() => markers(dir, 'block.').length >= count, 15_000);
 };
 
 // node:sqlite has no busy timeout: a write against a database that a checker tick holds
@@ -8130,7 +8164,7 @@ exit 0
       await waitFor(async () => existsSync(capFile), 10_000);
       const child = JSON.parse(readFileSync(capFile, 'utf8'));
       assert.deepEqual(Object.keys(child).sort(), envNames
-        .concat(['ALATE_TEST_CHILD_ENV', 'ALATE_TEST_GH_BASE', 'ALATE_TEST_GITHUB_API_BASE', 'ALATE_TEST_NO_RESULTS_FILE', 'ALATE_TEST_PROVISION_GATE', 'ALATE_TEST_SCRIPT_GATE'])
+        .concat(['ALATE_TEST_CHILD_ENV', 'ALATE_TEST_FIXTURE_OWNER', 'ALATE_TEST_GH_BASE', 'ALATE_TEST_GITHUB_API_BASE', 'ALATE_TEST_NO_RESULTS_FILE', 'ALATE_TEST_PROVISION_GATE', 'ALATE_TEST_SCRIPT_GATE'])
         .sort(), 'the child env carries exactly the allowlisted names plus the ALATE_TEST_ pass-through (no ALATE_LAYER, no secrets)');
       assert.ok(!('ALATE_API_KEY' in child), 'secrets stay outside the child env');
       await mut10Kill(E.p);
@@ -10007,126 +10041,154 @@ exit 0
   }
 
   // Acceptance (ALAT-219): a runner that dies without cleanup must leave no server. The
-  // probe child boots a server through the shared fixture; this test SIGKILLs the probe
-  // the way a Stryker hang timeout kills the runner, and requires the server process to
-  // be gone within a few seconds. The finally does not fake the proof: on a red run it
-  // only kills the leaked server, so the suite still leaves nothing behind.
+  // probe child starts a server through the fixture; this test SIGKILLs the probe the way
+  // a Stryker hang timeout kills the runner, so no cleanup hook runs there, and every
+  // server process must still be gone within a few seconds. Each finally below only reaps
+  // the leftovers of a red run, so the suite leaves nothing behind.
   {
-    const probeCfg = join(tmp, 'server-config-sigkill.json');
-    writeFileSync(probeCfg, JSON.stringify({ apiKey: null }));
-    const probe = spawn(process.execPath, [join(repoRoot, 'lib', 'server-fixture-probe.mjs'), probeCfg, join(tmp, 'state-sigkill.db')], { stdio: ['pipe', 'pipe', 'pipe'], env: serverEnv });
-    let probeOut = '';
-    let serverPid;
-    probe.stdout.on('data', chunk => {
-      probeOut += chunk;
-      const m = /server-pid (\d+)/.exec(probeOut);
-      if (m) serverPid = +m[1];
-    });
-    probe.stderr.on('data', chunk => process.stderr.write(chunk));
+    const { probe, dir } = await startProbe(['guarded']);
+    const pids = markers(dir, 'server-');
     try {
-      await waitFor(() => serverPid !== undefined, 30_000);
       probe.kill('SIGKILL');
-      assert.ok(await goneWithin(serverPid, 5_000), `the server (${serverPid}) outlived its SIGKILLed test runner`);
-    } finally {
-      probe.kill('SIGKILL');
-      if (serverPid !== undefined) { try { process.kill(serverPid, 'SIGKILL'); } catch { /* already gone */ } }
-    }
+      assert.deepEqual(await survivorsAfter(pids, 5_000), [], 'a server outlived its SIGKILLed test runner');
+    } finally { probe.kill('SIGKILL'); reapPids(pids); }
   }
 
-  // The in-server stdin guard, pinned directly (secondary layer): a raw server started
-  // with the flag and held stdin exits when its stdin closes, without any signal. The
-  // primary enforcement is the watchdog; this pins the flag's contract end to end.
+  // Send-back 1, blocker 1: the probe itself dies with its parent. Closing its stdin the
+  // way a dead runner's pipes close must end the probe and every server it started.
   {
-    const eofCfg = join(tmp, 'server-config-eof.json');
-    writeFileSync(eofCfg, JSON.stringify({ apiKey: null }));
-    const eof = spawn(process.execPath, [join(repoRoot, 'server.ts'), '--port', '0', '--exit-when-stdin-closes', '--config', eofCfg, '--db', join(tmp, 'state-eof.db')], { stdio: ['pipe', 'pipe', 'pipe'], env: serverEnv });
+    const { probe, dir } = await startProbe(['guarded']);
+    const pids = markers(dir, 'server-');
+    try {
+      probe.stdin.end();
+      assert.ok(await goneWithin(probe.pid, 5_000), `the probe (${probe.pid}) outlived its parent`);
+      assert.deepEqual(await survivorsAfter(pids, 5_000), [], 'a server outlived its probe');
+    } finally { probe.kill('SIGKILL'); reapPids(pids); }
+  }
+
+  // The in-server stdin guard (a secondary layer): a guarded server exits on its own when
+  // its stdin closes, without any signal. It runs owned, like every suite server.
+  {
+    const eof = spawnServer(['--port', '0', '--config', join(tmp, 'server-config-eof.json'), '--db', join(tmp, 'state-eof.db')]);
     try {
       await awaitStartup(eof);
       eof.stdin.end();
       assert.ok(await goneWithin(eof.pid, 5_000), `the guarded server (${eof.pid}) stayed up after its stdin closed`);
-    } finally {
-      if (alive(eof)) { try { eof.kill('SIGKILL'); } catch { /* already gone */ } }
-    }
+    } finally { await stopServer(eof); }
   }
 
-  // The probe itself must die with its parent: a Stryker hang timeout can kill the suite
-  // while the probe runs. This closes the probe's stdin the way a dead runner's pipes
-  // close, without any kill, and requires the probe and its server to be gone.
+  // Send-back 2, blocker 1, and the opt-in edge: a server started without the flag (the
+  // production command line) keeps running when its stdin closes. It runs owned like
+  // every suite server, so it needs no supervisor of its own, and teardown takes it down.
   {
-    const tieCfg = join(tmp, 'server-config-tie.json');
-    writeFileSync(tieCfg, JSON.stringify({ apiKey: null }));
-    const probe = spawn(process.execPath, [join(repoRoot, 'lib', 'server-fixture-probe.mjs'), tieCfg, join(tmp, 'state-tie.db')], { stdio: ['pipe', 'pipe', 'pipe'], env: serverEnv });
-    let probeOut = '';
-    let serverPid;
-    probe.stdout.on('data', chunk => {
-      probeOut += chunk;
-      const m = /server-pid (\d+)/.exec(probeOut);
-      if (m) serverPid = +m[1];
-    });
-    probe.stderr.on('data', chunk => process.stderr.write(chunk));
+    const bare = spawnServer(['--port', '0', '--config', join(tmp, 'server-config-bare.json'), '--db', join(tmp, 'state-bare.db')], serverEnv, { guard: false });
     try {
-      await waitFor(() => serverPid !== undefined, 30_000);
-      probe.stdin.end();
-      assert.ok(await goneWithin(probe.pid, 5_000), `the probe (${probe.pid}) outlived its parent`);
-      assert.ok(await goneWithin(serverPid, 5_000), `the probe's server (${serverPid}) outlived the probe`);
-    } finally {
+      await awaitStartup(bare);
+      bare.stdin.end();
+      await new Promise(r => setTimeout(r, 2_000));
+      assert.ok(alive(bare), `a flagless server (${bare.pid}) must not exit when its stdin closes`);
+    } finally { await stopServer(bare); }
+    assert.ok(await goneWithin(bare.pid, 5_000), `the flagless server (${bare.pid}) survived teardown`);
+  }
+
+  // Send-back 4, blocker 1: a server.ts started outside the fixture refuses to run, so no
+  // test can start a server that has no external owner. The bare probe tries a raw spawn
+  // with the suite env and reports the server's fate.
+  {
+    const unowned = spawn(process.execPath, [join(repoRoot, 'lib', 'server-bare-probe.mjs'), join(tmp, 'server-config-unowned.json'), join(tmp, 'state-unowned.db')], { stdio: ['pipe', 'pipe', 'pipe'], env: serverEnv });
+    let verdict = '';
+    unowned.stdout.on('data', chunk => { verdict += chunk; });
+    try {
+      await waitFor(() => /^(refused \S+|listening)$/m.test(verdict), 30_000);
+      assert.match(verdict, /^refused 70$/m, `an unowned server.ts must refuse to run: ${verdict.trim()}`);
+    } finally { unowned.stdin.end(); }
+  }
+
+  // Send-back 4, blocker 2: a handle's kill() is the total teardown. The server ignores
+  // SIGTERM, its event loop is blocked, and the forced env-proxy fallback gives it a second
+  // life below the handle; kill(), the call shape of the suite's existing callers, must
+  // still end every server process. On Windows, kill() must be the handler-free taskkill
+  // tree kill (injected platform branch on a stand-in object, so no real process runs).
+  {
+    const dir = mkdtempSync(join(tmp, 'kill-'));
+    const killEnv = { ...serverEnv, ALATE_TEST_SIGTERM: 'ignore', ALATE_TEST_PID_DIR: dir, ALATE_TEST_BLOCK_LOOP_FILE: join(dir, 'block'), HTTPS_PROXY: 'http://127.0.0.1:9', ALATE_TEST_NO_BUILTIN_PROXY: '1' };
+    delete killEnv.NODE_USE_ENV_PROXY;
+    const k = spawnServer(['--port', '0', '--config', join(dir, 'config.json'), '--db', join(dir, 'state.db')], killEnv);
+    let pids = [];
+    try {
+      await awaitStartup(k);
+      await blockLoops(dir, 2);
+      pids = markers(dir, 'server-');
+      assert.equal(pids.length, 2, 'the forced fallback runs two server lives');
+      k.kill();
+      assert.deepEqual(await survivorsAfter(pids, 5_000), [], 'kill() left a server process alive');
+    } finally { await stopServer(k); reapPids(pids); }
+    const taskkills = [];
+    const injected = makeServerFixture({ serverPath: join(repoRoot, 'server.ts'), env: serverEnv, platform: 'win32', spawnSyncImpl: (file, args) => { taskkills.push([file, args]); return { status: 0 }; } });
+    injected.harden({ pid: 424242, exitCode: null, signalCode: null }).kill();
+    assert.deepEqual(taskkills, [['taskkill', ['/pid', '424242', '/T', '/F']]], 'on Windows kill() must be the taskkill tree kill');
+  }
+
+  // Send-back 4, blocker 3: an output failure must not detach a server from its owner. The
+  // probe destroys its read ends of the server's outputs, the blocked server then writes to
+  // them, and the probe dies by SIGKILL: the owner, which has no output, must still end it.
+  {
+    const { probe, dir } = await startProbe(['guarded+close']);
+    let pids = [];
+    try {
+      await blockLoops(dir, 1);
+      pids = markers(dir, 'server-');
+      await new Promise(r => setTimeout(r, 1_000)); // let any output failure play out first
       probe.kill('SIGKILL');
-      if (serverPid !== undefined) { try { process.kill(serverPid, 'SIGKILL'); } catch { /* already gone */ } }
-    }
+      assert.deepEqual(await survivorsAfter(pids, 5_500), [], 'a server outlived its runner after an output failure');
+    } finally { probe.kill('SIGKILL'); reapPids(pids); }
   }
 
-  // The watchdog is the primary lifetime supervisor, outside the mutated server process:
-  // closing its stdin the way a dead runner's pipes close must tree-kill without any
-  // cooperation from the server. The server here is a grandchild of this suite,
-  // reachable only through the watchdog, so both assertions prove the tree kill.
+  // Send-back 4, blocker 4: the handle names the server.ts process itself, so a test that
+  // measures the process (the worker-thread bound above reads /proc/<pid>/status) measures
+  // the server.
   {
-    const wCfg = join(tmp, 'server-config-watchdog.json');
-    writeFileSync(wCfg, JSON.stringify({ apiKey: null }));
-    const wd = spawnServer(['--port', '0', '--config', wCfg, '--db', join(tmp, 'state-watchdog.db')]);
-    let wdOut = '';
-    let serverPid;
-    wd.stdout.on('data', chunk => {
-      wdOut += chunk;
-      const m = /server-pid (\d+)/.exec(wdOut);
-      if (m) serverPid = +m[1];
-    });
+    const dir = mkdtempSync(join(tmp, 'pid-'));
+    const s = spawnServer(['--port', '0', '--config', join(dir, 'config.json'), '--db', join(dir, 'state.db')], { ...serverEnv, ALATE_TEST_PID_DIR: dir });
     try {
-      await awaitStartup(wd);
-      wd.stdin.end();
-      assert.ok(await goneWithin(wd.pid, 5_000), `the watchdog (${wd.pid}) outlived its parent`);
-      assert.ok(await goneWithin(serverPid, 5_000), `the watchdog's server (${serverPid}) outlived the watchdog`);
-    } finally {
-      if (alive(wd)) signalGroup(wd, 'SIGKILL');
-      if (serverPid !== undefined) { try { process.kill(serverPid, 'SIGKILL'); } catch { /* already gone */ } }
-    }
+      await awaitStartup(s);
+      assert.deepEqual(markers(dir, 'server-'), [s.pid], 'the handle must name the server.ts process');
+    } finally { await stopServer(s); }
   }
 
-  // The opt-in edge: a server started without the flag (a production runner) must keep
-  // running when its stdin closes. A supervisor owns the bare server: it is the parent
-  // tie when this suite dies mid-test, and its own process group lets teardown kill both.
+  // Send-back 4, blocker 5 (the regression for send-back 3, blocker 3): with the env-proxy
+  // fallback forced, the real server is a second life below the process the fixture
+  // spawned. A flagless server with a blocked loop and a SIGKILLed runner must lose both
+  // lives; a teardown that reaches only the direct child leaves the second one alive.
   {
-    const bareCfg = join(tmp, 'server-config-bare.json');
-    writeFileSync(bareCfg, JSON.stringify({ apiKey: null }));
-    const sup = spawn(process.execPath, [join(repoRoot, 'lib', 'server-bare-probe.mjs'), bareCfg, join(tmp, 'state-bare.db')], { stdio: ['pipe', 'pipe', 'pipe'], env: serverEnv, detached: process.platform !== 'win32' });
-    let supOut = '';
-    let serverPid;
-    sup.stdout.on('data', chunk => {
-      supOut += chunk;
-      const m = /server-pid (\d+)/.exec(supOut);
-      if (m) serverPid = +m[1];
-    });
-    sup.stderr.on('data', chunk => process.stderr.write(chunk));
+    const { probe, dir } = await startProbe(['flagless+proxy']);
+    let pids = [];
     try {
-      await waitFor(() => serverPid !== undefined, 30_000);
-      await waitFor(() => /server-alive (0|1)/.test(supOut), 10_000);
-      assert.equal(/server-alive (0|1)/.exec(supOut)[1], '1', `a flagless server (${serverPid}) must not exit when its stdin closes`);
-    } finally {
-      signalGroup(sup, 'SIGTERM');
-      if (alive(sup) && !(await goneWithin(sup.pid, 2_000))) signalGroup(sup, 'SIGKILL');
-    }
-    // Cleanup verification on the success path; the finally already signaled both.
-    assert.ok(await goneWithin(serverPid, 5_000), `the bare server (${serverPid}) survived its supervisor's teardown`);
-    assert.ok(await goneWithin(sup.pid, 5_000), `the supervisor (${sup.pid}) survived its teardown`);
+      await blockLoops(dir, 2);
+      pids = markers(dir, 'server-');
+      assert.equal(pids.length, 2, 'the forced fallback runs a second server life');
+      await new Promise(r => setTimeout(r, 1_000));
+      probe.kill('SIGKILL');
+      assert.deepEqual(await survivorsAfter(pids, 5_500), [], 'a server life outlived its runner');
+    } finally { probe.kill('SIGKILL'); reapPids(pids); }
+  }
+
+  // The class test (partial ownership): one runner starts a server in every fixture mode
+  // (guarded, flagless, with the env-proxy fallback, with closed outputs), each ignoring
+  // SIGTERM and with a blocked event loop, so no server can help in its own teardown. The
+  // runner dies by SIGKILL; no server process of any mode or depth may survive it.
+  {
+    const modes = ['guarded', 'flagless', 'guarded+proxy', 'flagless+proxy', 'guarded+close', 'flagless+close'];
+    const { probe, dir } = await startProbe(modes, { ALATE_TEST_SIGTERM: 'ignore' });
+    let pids = [];
+    try {
+      await blockLoops(dir, 8);
+      pids = markers(dir, 'server-');
+      assert.equal(pids.length, 8, 'six modes, two of them with a second server life');
+      await new Promise(r => setTimeout(r, 1_000));
+      probe.kill('SIGKILL');
+      assert.deepEqual(await survivorsAfter(pids, 5_500), [], 'a server process outlived its SIGKILLed runner');
+    } finally { probe.kill('SIGKILL'); reapPids(pids); }
   }
 
   // Windows cannot deliver a cooperative signal: node's signal argument there is a
