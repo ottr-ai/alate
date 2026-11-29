@@ -2176,14 +2176,17 @@ try {
   // scan, and any write, in both modes: a v2 baseline fingerprint binds the scanner_version
   // that wrote it, so a data repo baseline that names another version than the pin
   // suppresses nothing, and the scan would reject every skill whose accepted findings it
-  // holds (the 2026-11-28 pin bump dropped 54 skills from every layer for 11 hours). The
-  // vendored shipped skills stay out: their baselines live in this repo, and a test pins
-  // them to the pin.
+  // holds (the 2026-11-28 pin bump dropped 54 skills from every layer for 11 hours). Every
+  // data repo baseline counts, including those of skills an earlier gate rejected and of
+  // skill folders under an aliased skill root: a stale baseline anywhere means the pin and
+  // the data repo left lockstep. The vendored shipped skills stay out: their baselines
+  // live in this repo, and a test pins them to the pin.
   const pinVersion = SKILLSPECTOR_REF.slice(1);
   /** @type {[string, string][]} */
   const staleBaselines = [];
-  for (const dir of skillDirs) {
-    if (rejectedSkills.has(dir)) continue;
+  const aliasSkillDirs = rootAliases.flatMap(root => readdirSync(root, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && !SKIP_DIRS.has(entry.name)).map(entry => join(root, entry.name)));
+  for (const dir of [...skillDirs, ...aliasSkillDirs]) {
     const version = baselineScannerVersion(dir);
     if (version !== null && version !== pinVersion) staleBaselines.push([`${skillKey(userRoot, dir)}/${SHIPPED_BASELINE}`, version]);
   }
@@ -2584,6 +2587,31 @@ try {
     // A fresh layer never holds its record yet: O_EXCL refuses one planted there.
     writeFileInside(layerHome, manifest, `${JSON.stringify(current, null, 2)}\n`, layerMode, layerPin);
 
+    // Lost skills (specs/baseline-version-lockstep.md): a failed skill item that held at
+    // least one file in the previous record (the live layer's in layer mode, the home's in
+    // place) and holds none in the new one. A record rel maps to its skill item key the way
+    // the results do, so a per-project bundle rel counts under its snapshot skill. A skill
+    // the snapshot dropped has no failed item, so a deliberate drop never counts. The loss
+    // is real once it reaches the home: in place the deletions above already ran, so it
+    // counts now even when a later step fails; a layer loses nothing until it goes live, so
+    // layer mode counts at the switch.
+    /** @param {string} rel @returns {string | null} */
+    const relSkillItem = rel => {
+      const root = /^((?:omp\/agent\/(?:skills|managed-skills)|agents\/skills)\/[^/]+)\//.exec(rel);
+      if (root) return `user/${root[1]}`;
+      const bundle = /^(ottr\/project-skills\/[^/]+\/([^/]+))\//.exec(rel);
+      return bundle ? `user/${skillNameItem.get(bundle[2]) ?? bundle[1]}` : null;
+    };
+    const hadItems = new Set(Object.entries(last).filter(([, fp]) => typeof fp === 'string').map(([rel]) => relSkillItem(rel)));
+    const hasItems = new Set(Object.keys(current).map(relSkillItem));
+    const lostKeys = [...new Set(items.filter(i => i.status === 'rejected' || i.status === 'no-origin' || i.status === 'inconclusive').map(i => i.item))]
+      .filter(key => hadItems.has(key) && !hasItems.has(key)).sort();
+    const countLost = () => {
+      lostSkills = lostKeys.length;
+      if (lostSkills > 0) console.log(`${lostSkills} skill(s) lost against the previous ${layerMode ? 'layer' : 'install'}: ${lostKeys.join(', ')}`);
+    };
+    if (!layerMode) countLost();
+
     let pluginsStatus = /** @type {'installed' | 'unchanged' | null} */ (null);
     const pluginsInSnapshot = existsSync(join(userRoot, 'omp', 'plugins', 'package.json'));
     if (!skipPlugins && pluginsInSnapshot) {
@@ -2677,6 +2705,7 @@ try {
       renameSync(tmpLink, currentLink);
       switched = true;
       console.log(`switched ${currentLink} -> ${newLayerDir}`);
+      countLost();
       // Clean-up keeps the live layer, the one before it, the new one, and anything a pinned
       // turn holds (in-use.json; absent means no runner has pinned a layer yet). An unreadable
       // or unusable record stops deletion: safety over disk space. Keep entries are layer ids, never full
@@ -2775,17 +2804,6 @@ try {
         if (f.status === 'no-origin' && f.report) console.log(`    ${f.report}`);
       }
     }
-    // Lost skills (specs/baseline-version-lockstep.md): a failed skill item whose folder
-    // held at least one file in the previous record (the live layer's in layer mode, the
-    // home's in place) and holds none in the new one. A skill the snapshot dropped has no
-    // failed item, so a deliberate drop never counts. Set only on a finished run: a refused
-    // run switches nothing and reports 0.
-    const lostKeys = [...new Set(failed.map(f => f.item))].filter(key => {
-      const prefix = `${key.slice('user/'.length)}/`;
-      return key.startsWith('user/') && Object.keys(last).some(rel => rel.startsWith(prefix)) && !Object.keys(current).some(rel => rel.startsWith(prefix));
-    });
-    lostSkills = lostKeys.length;
-    if (lostSkills > 0) console.log(`${lostSkills} skill(s) lost against the previous ${layerMode ? 'layer' : 'install'}: ${lostKeys.join(', ')}`);
     if (failed.length || nestedFailed) process.exitCode = 1;
   } catch (err) {
     // A layer that never went live must not survive its own failed install; a path this run

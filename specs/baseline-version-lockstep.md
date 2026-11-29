@@ -17,8 +17,11 @@ reverted the pin (b288925) on 2026-11-29.
 ### 1. Lockstep refusal before any scan (install-user.mjs)
 
 - Before any scan and before any write, in both modes, install-user reads the
-  `scanner_version` of each `.skillspector-baseline.yaml` at the root of a data repo
-  snapshot skill folder (`skillDirs`, the folders the scan gate judges).
+  `scanner_version` of each `.skillspector-baseline.yaml` at the root of every data repo
+  snapshot skill folder (`skillDirs`). This includes skills that an earlier gate rejects
+  (no origin, structure, hidden characters) and skill folders under an aliased skill
+  root. A stale baseline anywhere means that the pin and the data repo are not in
+  lockstep.
 - The value is the first top-level `scanner_version:` line, with optional quotes. A
   baseline without that line has no version to compare and is not checked.
 - When one or more values differ from the pin (`SKILLSPECTOR_REF` without its `v`),
@@ -66,9 +69,15 @@ Lockstep rule: `SKILLSPECTOR_REF` in alate (`install-user.mjs`, `Dockerfile`,
 - install-user writes a top-level `lostSkills` number into its results file
   (`ALATE_PROVISION_RESULTS`), on every run. A skill counts as lost when its item
   failed in this run (`rejected`, `no-origin`, or `inconclusive`), the previous install
-  record held at least one file under the skill folder, and the new record holds none.
+  record held at least one file of the skill, and the new record holds none. A record
+  file maps to its skill item key like the results do: a per-project bundle file
+  (`ottr/project-skills/<project>/<skill>/`) counts under its snapshot skill.
   The previous record is the live layer's record in layer mode and the home record in
-  in-place mode. A refused run writes `0`: it switches and writes nothing.
+  in-place mode.
+- The count follows the loss on disk. In-place mode counts after the deletions and the
+  record write, so a later failure (for example a failed plugin install, `fatal: true`)
+  still reports the loss. Layer mode counts at the switch: a layer that never goes live
+  loses nothing. A refusal before any write reports `0`.
 - A skill that the snapshot no longer ships is a deliberate drop, not a loss: it has
   no failed item, so it never counts.
 - `server.ts` stores `lostSkills` on `dashState.provision` as the sum of the valid

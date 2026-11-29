@@ -6,7 +6,7 @@
 // skips itself there (install-user.test.mjs keeps the Windows coverage).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +18,7 @@ const home = join(tmp, 'home');
 const childHome = join(tmp, 'child-home');
 mkdirSync(childHome);
 mkdirSync(join(scriptDir, 'lib'), { recursive: true });
-for (const rel of ['install-user.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs']) {
+for (const rel of ['install-user.mjs', 'sync.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs']) {
   copyFileSync(fileURLToPath(new URL(`./${rel}`, import.meta.url)), join(scriptDir, rel));
 }
 const copyTree = (src, dst) => {
@@ -264,6 +264,30 @@ try {
     assert.ok(!existsSync(join(homeDir, '.ottr/project-skills/alpha/gamedev-skill')), 'a skill that left its bundle is deleted from the project folder');
     assert.ok(existsSync(join(homeDir, '.ottr/workers/alpha/apt.txt')), 'the merged worker list survives while its sources stand');
     assert.equal(got(homeDir, '.ottr/plugins/alpha.txt'), '@scope/web-b\n', 'the plugin list is unchanged by the skill drop');
+
+    // Lost-skill count over bundle paths (specs/baseline-version-lockstep.md): a bundle
+    // skill that installed into a project folder, then fails its content gate, loses its
+    // only record rels under .ottr/project-skills/<project>/<skill>/. The loss counts under
+    // the snapshot skill's item key, in place and in layer mode (at the switch).
+    for (const mode of [[], ['--layer']]) {
+      const lost = fixture();
+      const results = join(tmp, `lost-${mode.length ? 'layer' : 'inplace'}.json`);
+      const runLost = () => spawnSync(process.execPath, [join(scriptDir, 'install-user.mjs'), '--home', lost.homeDir, '--data', lost.dataDir, '--skip-plugins', ...mode], {
+        encoding: 'utf8', env: { ...sandbox(), ALATE_PROVISION_RESULTS: results },
+      });
+      const live = mode.length ? () => realpathSync(join(lost.homeDir, '.alate', 'current')) : () => lost.homeDir;
+      r = runLost();
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(JSON.parse(readFileSync(results, 'utf8')).lostSkills, 0, 'a clean bundle run loses nothing');
+      assert.ok(existsSync(join(live(), '.ottr/project-skills/alpha/gamedev-skill/SKILL.md')), 'the bundle skill installed');
+      put(lost.dataDir, 'user/omp/agent/skills/gamedev-skill/SKILL.md', `${skillMd('gamedev-skill')}x\u200b\n`);
+      r = runLost();
+      assert.equal(r.status, 1, `the rejected bundle skill fails the run: ${r.stdout}`);
+      const res = JSON.parse(readFileSync(results, 'utf8'));
+      assert.ok(res.items.some(i => i.item === 'user/omp/agent/skills/gamedev-skill' && i.status === 'rejected'), JSON.stringify(res.items));
+      assert.ok(!existsSync(join(live(), '.ottr/project-skills/alpha/gamedev-skill')), 'the rejected bundle skill left the project folder');
+      assert.equal(res.lostSkills, 1, `the lost bundle skill counts (${mode.join(' ') || 'in place'}): ${r.stdout}`);
+    }
 
     // Unknown skill name in a bundle: refusal before any write.
     ({ homeDir, run } = fixture({ unknownSkill: true }));

@@ -5081,33 +5081,81 @@ exit 0
 
     // (d) A data repo baseline that names another version than the pin refuses the run
     // before the scanner probe, any scan, and any write, in both modes. The probe stub
-    // logs every call, the --version probe too.
-    const ldDir = join(lkData, 'user/omp/agent/skills/stale-base');
-    mkdirSync(ldDir, { recursive: true });
-    writeFileSync(join(ldDir, 'SKILL.md'), skillText('stale-base'));
-    writeFileSync(join(ldDir, '.skillspector-baseline.yaml'), `version: 2\nscanner_version: "${staleVersion}" # written by another scanner\nfindings: []\n`);
+    // logs every call, the --version probe too. Every data repo baseline counts: one in a
+    // skill an earlier gate rejects (a hidden character in its SKILL.md) and one under an
+    // aliased skill root refuse the same way.
     const probeDir = join(tmp, 'lockstep-probe');
     const probeLog = join(probeDir, 'calls.log');
     mkdirSync(probeDir, { recursive: true });
     writeFileSync(join(probeDir, 'skillspector'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${probeLog}'\nif [ "$1" = "--version" ]; then echo '${pinStub}'; exit 0; fi\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
     chmodSync(join(probeDir, 'skillspector'), 0o755);
-    for (const mode of [[], ['--layer']]) {
-      const ldHome = join(tmpReal, `home-lockstep-refuse${mode.length ? '-layer' : ''}`);
-      mkdirSync(ldHome, { recursive: true });
-      writeFileSync(join(ldHome, 'keep.txt'), 'machine\n');
-      rmSync(lkResults, { force: true });
-      const dr = run(['--data', lkData, '--skip-plugins', ...mode], ldHome, { ...process.env, PATH: `${probeDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), ALATE_PROVISION_RESULTS: lkResults });
-      assert.equal(dr.status, 1, `a stale data repo baseline refuses the run (${mode.join(' ') || 'in place'}): ${dr.stdout}`);
-      assert.ok(dr.stderr.includes(ref) && dr.stderr.includes(staleVersion), dr.stderr);
-      assert.match(dr.stderr, /lockstep/);
-      assert.ok(dr.stderr.includes('user/omp/agent/skills/stale-base/.skillspector-baseline.yaml'), 'the refusal names the baseline path');
-      const dres = JSON.parse(readFileSync(lkResults, 'utf8'));
-      assert.equal(dres.fatal, true);
-      assert.equal(dres.lostSkills, 0, 'a refused run loses nothing');
-      assert.ok(!existsSync(probeLog), 'the scanner never runs, not even the --version probe');
-      assert.deepEqual(readdirSync(ldHome), ['keep.txt'], 'the home stays unchanged: no install, no record, no layer');
+    for (const [label, rel, md] of [
+      ['clean', 'user/omp/agent/skills/stale-base', skillText('stale-base')],
+      ['content-rejected', 'user/omp/agent/skills/stale-hidden', skillText('stale-hidden', 'x\u200b\n')],
+      ['alias-root', 'user/omp/agent/Skills/stale-alias', skillText('stale-alias')],
+    ]) {
+      const ldDir = join(lkData, rel);
+      mkdirSync(ldDir, { recursive: true });
+      writeFileSync(join(ldDir, 'SKILL.md'), md);
+      writeFileSync(join(ldDir, '.skillspector-baseline.yaml'), `version: 2\nscanner_version: "${staleVersion}" # written by another scanner\nfindings: []\n`);
+      for (const mode of [[], ['--layer']]) {
+        const ldHome = join(tmpReal, `home-lockstep-refuse-${label}${mode.length ? '-layer' : ''}`);
+        mkdirSync(ldHome, { recursive: true });
+        writeFileSync(join(ldHome, 'keep.txt'), 'machine\n');
+        rmSync(lkResults, { force: true });
+        rmSync(probeLog, { force: true });
+        const dr = run(['--data', lkData, '--skip-plugins', ...mode], ldHome, { ...process.env, PATH: `${probeDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), ALATE_PROVISION_RESULTS: lkResults });
+        const where = `${label}, ${mode.join(' ') || 'in place'}`;
+        assert.equal(dr.status, 1, `a stale data repo baseline refuses the run (${where}): ${dr.stdout}`);
+        assert.ok(dr.stderr.includes(ref) && dr.stderr.includes(staleVersion), dr.stderr);
+        assert.match(dr.stderr, /lockstep/);
+        assert.ok(dr.stderr.includes(`${rel}/.skillspector-baseline.yaml`), `the refusal names the baseline path (${where}): ${dr.stderr}`);
+        const dres = JSON.parse(readFileSync(lkResults, 'utf8'));
+        assert.equal(dres.fatal, true, where);
+        assert.equal(dres.lostSkills, 0, 'a refused run loses nothing');
+        assert.ok(!existsSync(probeLog), `the scanner never runs, not even the --version probe (${where})`);
+        assert.deepEqual(readdirSync(ldHome), ['keep.txt'], `the home stays unchanged: no install, no record, no layer (${where})`);
+      }
+      rmSync(ldDir, { recursive: true, force: true });
     }
-    rmSync(ldDir, { recursive: true, force: true });
+    rmSync(join(lkData, 'user/omp/agent/Skills'), { recursive: true, force: true });
+
+    // (e) In place, a loss counts once it reaches the home, even when a later step fails:
+    // the hidden-character gate deletes the installed copy of `losable`, then the plugin
+    // install fails, so the run is fatal and still reports the lost skill.
+    const lpData = join(tmpReal, 'data-lost-plugins');
+    mkdirSync(join(lpData, 'user/omp/agent/skills/losable'), { recursive: true });
+    mkdirSync(join(lpData, 'user/omp/plugins'), { recursive: true });
+    writeFileSync(join(lpData, 'user/omp/agent/config.yml'), 'modelRoles:\n  default: zai/glm\n');
+    writeFileSync(join(lpData, 'user/omp/agent/skills/losable/SKILL.md'), skillText('losable'));
+    writeFileSync(join(lpData, 'user/omp/plugins/package.json'), '{"dependencies":{}}\n');
+    writeFileSync(join(lpData, 'user/omp/plugins/bun.lock'), '{}\n');
+    const lpBunDir = join(tmp, 'lost-bun');
+    const lpBunExit = join(lpBunDir, 'exit');
+    mkdirSync(lpBunDir, { recursive: true });
+    writeFileSync(join(lpBunDir, 'bun'), `#!/bin/sh\nexit "$(cat '${lpBunExit}')"\n`);
+    chmodSync(join(lpBunDir, 'bun'), 0o755);
+    const lpHome = join(tmpReal, 'home-lost-plugins');
+    mkdirSync(lpHome, { recursive: true });
+    const lpRun = () => {
+      rmSync(lkResults, { force: true });
+      const res = run(['--data', lpData], lpHome, { ...lkEnv(lkResults), PATH: `${stubDir}${delimiter}${lpBunDir}${delimiter}${process.env.PATH ?? ''}` });
+      return { res, results: JSON.parse(readFileSync(lkResults, 'utf8')) };
+    };
+    writeStub(0, pinStub);
+    writeFileSync(lpBunExit, '0\n');
+    let lp = lpRun();
+    assert.equal(lp.res.status, 0, lp.res.stderr);
+    assert.ok(existsSync(join(lpHome, '.omp/agent/skills/losable/SKILL.md')), 'the skill installed');
+    writeFileSync(join(lpData, 'user/omp/agent/skills/losable/SKILL.md'), skillText('losable', 'x\u200b\n'));
+    writeFileSync(lpBunExit, '1\n');
+    lp = lpRun();
+    assert.equal(lp.res.status, 1, lp.res.stdout);
+    assert.match(lp.res.stderr, /bun install failed/);
+    assert.equal(lp.results.fatal, true, 'the failed plugin install makes the run fatal');
+    assert.ok(!existsSync(join(lpHome, '.omp/agent/skills/losable')), 'the rejected skill left the home');
+    assert.equal(lp.results.lostSkills, 1, `the deleted skill counts although a later step failed: ${lp.res.stdout}`);
+    writeStub(0);
   }
 
   console.log('install-user.mjs ok');
