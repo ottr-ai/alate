@@ -8,7 +8,10 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fingerprint, forAll, keepTemp, withoutHostPaths, withoutMemoryBackend, yamlProblems } from './lib/data.mjs';
 
-const tmp = mkdtempSync(join(tmpdir(), 'alate-user-'));
+// The leftover-socket fixture below listens on a path inside home, and a unix socket
+// path caps at ~107 chars (sun_path). On POSIX the fixture tree therefore sits under
+// /tmp and stays short whatever the runner's TMPDIR length is; Windows has no such cap.
+const tmp = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'alate-user-'));
 const repo = join(tmp, 'repo');
 const data = join(tmp, 'data');
 const home = join(tmp, 'home');
