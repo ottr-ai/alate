@@ -125,6 +125,8 @@ release.
 - A red-before proof for a server.test.mjs change runs only the touched tests (`node --test --test-name-pattern '<pattern>' server.test.mjs`), never the whole file. The pattern scopes only tests that node:test registers, and server.test.mjs registers none today and has no filter env, so prove red on it with a scratch copy of the file trimmed to the touched sub-case until its sections become named tests. The file's other sub-cases (wall-clock probes, network lookups) flake under sibling load, and a full run costs 13 to 24 minutes (ALAT-223). Cap any load-wait loop at about 5 minutes, then run anyway. This extends ALAT-105 lesson 2 (run the touched test file standalone before the chain) from file level to test level.
 - When a change classifies scanner, model, or ledger reports for a gate, list in the ready report every report shape that must still reject — a flag without its diagnostic line, an unknown phase or reason code, a report that carries both verdict classes, a degraded re-scan — and name each shape's fail-before test.
 - When the card names a set of inputs by a rule about what a consumer reads or walks (dependency specs, workspace globs, remapped paths), enumerate that consumer's full resolution semantics and give each derived input class a fail-before test in the first commit; a rule-named set is not a closed set.
+- A gate that prints diagnostics about content it scans validates that content first, and its regression test asserts value secrecy: quote only the key and the offending lines, never the value.
+- A gate that hunts a pattern in raw bytes runs before every normalizing transform (for example toStoredForm) in every caller path, with a fail-before test per path.
 
 ## Merging changes
 
