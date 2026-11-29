@@ -7,7 +7,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { assertSourceInside, checkDestination, cloneCommand, collectSkillDirs, dataHost, descriptionText, gitAuthEnv, githubHost, originGlob, parseDataSpec, parseGithubHost, redactSecrets, serverGitEnv, skillRootAlias, SNAP_AGENTS_DIR } from '../lib/data.mjs';
-import { isBundlesMode, mergeLineSources, mergeNamedSources, mergeToolsSources, parseNameList, readBundleFolder } from '../lib/bundles.mjs';
+import { isBundlesMode, mergeLineSources, mergeNamedSources, mergeToolsSources, nameListProblems, parseNameList, readBundleFolder } from '../lib/bundles.mjs';
 import { composeWorkerAdd, parseWorkerItems, validateWorkerBytes, workerItemKey } from '../lib/worker-lists.mjs';
 
 /** @typedef {import('node:sqlite').DatabaseSync} DashDb */
@@ -1499,16 +1499,14 @@ async function applyBundleAction(state, db, body, token, known) {
     // The install refuses any known name its own parse rule rejects (a skill folder name
     // outside the rule — the structure gate checks only the frontmatter name — or an
     // installed-plugin key the plugin rule misses), and the turn-on promises that nothing
-    // changes. Compose the two lists, run the install's exact parse over them, and refuse
-    // with every offender before any stage or write.
+    // changes. parseNameList stops at the first broken line, so the turn-on validates
+    // each name through nameListProblems and refuses with every offender, over both
+    // lists, before any stage or write.
     const turnLists = [
       { rel: 'bundles/core/skills.txt', kind: /** @type {'skill' | 'plugin'} */ ('skill'), names: turnSkills },
       { rel: 'bundles/core/plugins.txt', kind: /** @type {'skill' | 'plugin'} */ ('plugin'), names: turnPlugins },
     ].map(t => ({ ...t, bytes: Buffer.from(`${bundleListHeader(t.kind, 'core')}${t.names.map(n => `${n}\n`).join('')}`, 'utf8') }));
-    const broken = [];
-    for (const t of turnLists) {
-      try { parseNameList(t.bytes, t.rel, t.kind); } catch (err) { broken.push(/** @type {Error} */ (err).message); }
-    }
+    const broken = turnLists.flatMap(t => nameListProblems(t.rel, t.kind, t.names, 2));
     if (broken.length) fail(400, broken.join('; '));
     message = 'alate: turn on bundles with core';
     for (const t of turnLists) stage(t.rel, null, t.bytes);

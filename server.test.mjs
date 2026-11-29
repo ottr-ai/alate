@@ -4215,15 +4215,18 @@ exit 0
   assert.ok(existsSync(join(mktHome, '.omp', 'agent', 'skills', 'plain-skill', 'SKILL.md')), 'the core skill installs into the home roots');
 
   // A known skill whose folder name the name rule refuses (a frontmatter name passes the
-  // structure gate) refuses the turn-on with 400 before any write; the install stays green.
+  // structure gate) refuses the turn-on with 400 before any write; the refusal names
+  // every bad known name, not only the first (ALAT-262).
   const foldDir = join(tmp, 'fold-dir');
   mkdirSync(join(foldDir, 'user', 'omp', 'agent', 'skills', 'Foo_Bar'), { recursive: true });
   writeFileSync(join(foldDir, 'user', 'omp', 'agent', 'skills', 'Foo_Bar', 'SKILL.md'), '---\nname: foo-bar\ndescription: folded folder\n---\n');
+  mkdirSync(join(foldDir, 'user', 'omp', 'agent', 'skills', 'Other_Bad'), { recursive: true });
+  writeFileSync(join(foldDir, 'user', 'omp', 'agent', 'skills', 'Other_Bad', 'SKILL.md'), '---\nname: other-bad\ndescription: other folded folder\n---\n');
   r = await postImport(JSON.stringify({ source: foldDir }));
   assert.equal(r.status, 200, JSON.stringify(await r.json()));
   r = await postBundle({ action: 'turn-on' });
   assert.equal(r.status, 400);
-  assert.equal((await r.json()).error, 'bundles/core/skills.txt:3: "Foo_Bar" is not a valid skill name');
+  assert.equal((await r.json()).error, 'bundles/core/skills.txt:3: "Foo_Bar" is not a valid skill name; bundles/core/skills.txt:4: "Other_Bad" is not a valid skill name', 'the refusal names every bad known name');
   assert.ok(!existsSync(join(foldDir, 'bundles')), 'the refused turn-on wrote nothing');
   const foldHome = join(tmp, 'fold-home');
   const foldInstall = spawnSync(process.execPath, [join(repoRoot, 'install-user.mjs'), '--home', foldHome, '--data', foldDir], { encoding: 'utf8', env: { ...serverEnv, HOME: foldHome, USERPROFILE: foldHome }, timeout: 120_000 });
