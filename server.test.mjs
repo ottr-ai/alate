@@ -9257,6 +9257,49 @@ exit 0
       /answered 1 probes while the synthetic stalled op held the worker/, 'a stalled main loop fails the served-during-op check');
     console.log('ok - assertFastProbes bounds the worst probe by both control windows and keeps the stall detector');
   }
+  {
+    // probeHealthWhile against a real fixture server, a child process with its own event
+    // loop. `/slow-after` makes every later /health answer take 450 ms and holds its own
+    // answer for 7 s, so the load climbs during the op and stays for the second control
+    // window. `/stall` blocks the fixture's event loop for 1.5 s, the shape of an op that
+    // runs on the main loop instead of the worker.
+    const fixtureSrc = `
+      const http = require('node:http');
+      let healthDelay = 0;
+      http.createServer((req, res) => {
+        if (req.url === '/health') return setTimeout(() => res.end('ok'), healthDelay);
+        if (req.url === '/slow-after') { healthDelay = 450; return setTimeout(() => res.end('done'), 7000); }
+        if (req.url === '/stall') { const end = Date.now() + 1500; while (Date.now() < end); return res.end('stalled'); }
+        res.statusCode = 404; res.end();
+      }).listen(0, '127.0.0.1', function () { console.log(this.address().port); });`;
+    const startFixture = () => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['-e', fixtureSrc], { stdio: ['ignore', 'pipe', 'inherit'] });
+      let out = '';
+      child.stdout.on('data', chunk => {
+        out += chunk;
+        const m = out.match(/^(\d+)\n/);
+        if (m) resolve({ child, base: `http://127.0.0.1:${m[1]}` });
+      });
+      child.on('error', reject);
+      child.on('exit', code => reject(new Error(`probe fixture exited early (${code})`)));
+    });
+    const fixture = await startFixture();
+    try {
+      // The stall runs first: `/slow-after` leaves /health slow for the rest of the fixture.
+      const stalled = await probeHealthWhile(fixture.base, () => fetch(new URL('/stall', fixture.base)));
+      // The probe loop is sequential, so a stalled loop serves too few probes for the
+      // probe-count check, which assertFastProbes runs before the served-during-op check.
+      assert.throws(() => assertFastProbes(stalled, 'the stalled fixture op'),
+        /at least 10 probes ran while the stalled fixture op held the worker \([0-3]\)/, 'a real stalled loop fails assertFastProbes');
+      assert.ok(stalled.at.filter(t => t < stalled.runEnd).length < 3, 'a real stalled loop answers fewer than 3 probes during the op');
+      const loaded = await probeHealthWhile(fixture.base, () => fetch(new URL('/slow-after', fixture.base)));
+      assert.equal(loaded.controlAfter.length, 30, 'probeHealthWhile samples a 30-probe control window after the op');
+      assert.ok(Math.min(...loaded.controlAfter) >= 450, `the second control window ran after the op and saw its load (best: ${Math.min(...loaded.controlAfter)} ms)`);
+      assert.ok(Math.max(...loaded.times) >= 450, 'the op window saw the climbed load');
+      assertFastProbes(loaded, 'the fixture op whose load stays after it');
+    } finally { fixture.child.kill(); }
+    console.log('ok - probeHealthWhile samples the second control window after the op, and a real stall fails the probe checks');
+  }
 
   {
     // Import isolation: a ~42k-file source. The pre-worker import read every file and
