@@ -1857,6 +1857,11 @@ try {
     } finally { await stopServer(p3); }
   }
 
+  // Processes the deadline fixtures start (orphaned descendants, stand-in victims) are
+  // this suite's own: probe them by PID and stop them, so no fixture outlives its case.
+  const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const stopPid = pid => { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } };
+
   // Provision deadline, inherited streams: the plugin gate spawns bun with stdio 'inherit'
   // (install-user.mjs), so a hung grandchild can retain the provision pipes after the
   // direct child dies. The deadline must terminate the whole process tree, or `close`
@@ -1868,7 +1873,7 @@ try {
     const db4 = join(tmp, 'srv4.db');
     mkdirSync(home4, { recursive: true });
     mkdirSync(tmp4, { recursive: true });
-    const env4 = { ...serverEnv, HOME: home4, USERPROFILE: home4, TMPDIR: tmp4, TEMP: tmp4, TMP: tmp4, ALATE_TEST_PROVISION_GATE: join(tmp4, 'provision-gate'), ALATE_TEST_SCRIPT_GATE: join(tmp4, 'script-gate'), ALATE_TEST_NO_RESULTS_FILE: join(tmp4, 'no-results-gate'), ALATE_TEST_CHILD_HANG_TREE: join(tmp4, 'child-hang-tree-gate'), ALATE_TEST_CHILD_EXIT0_TREE: join(tmp4, 'child-exit0-tree-gate'), ALATE_TEST_CHILD_TIMEOUT_MS: '500' };
+    const env4 = { ...serverEnv, HOME: home4, USERPROFILE: home4, TMPDIR: tmp4, TEMP: tmp4, TMP: tmp4, ALATE_TEST_PROVISION_GATE: join(tmp4, 'provision-gate'), ALATE_TEST_SCRIPT_GATE: join(tmp4, 'script-gate'), ALATE_TEST_NO_RESULTS_FILE: join(tmp4, 'no-results-gate'), ALATE_TEST_CHILD_HANG_TREE: join(tmp4, 'child-hang-tree-gate'), ALATE_TEST_CHILD_EXIT0_TREE: join(tmp4, 'child-exit0-tree-gate'), ALATE_TEST_CHILD_ORPHAN_CHAIN: join(tmp4, 'child-orphan-chain-gate'), ALATE_TEST_CHILD_TIMEOUT_MS: '500' };
     rmSync(cfg4, { force: true });
     const p4 = spawnServer(['--port', '0', '--config', cfg4, '--db', db4], env4);
     try {
@@ -1910,15 +1915,17 @@ try {
       const r4b = await postJson4('/provision', {}, AbortSignal.timeout(120_000));
       assert.notEqual(r4b.status, 409, 'the provision lock cleared after the tree kill');
       // Deadline overrides a zero exit: the parent can exit 0 while a background
-      // descendant (a plugin lifecycle script's child) retains the streams. The deadline
-      // kills the descendant, so the run never completed normally and must fail closed,
-      // even though `close` still reports the parent's exit code 0.
+      // descendant (a plugin lifecycle script's child) retains the streams. The run never
+      // completed normally and must fail closed, even though `close` would report the
+      // parent's exit code 0.
       writeFileSync(env4.ALATE_TEST_CHILD_EXIT0_TREE, '');
       const started4c = Date.now();
       const r4c = await postJson4('/provision', {}, AbortSignal.timeout(30_000));
       const elapsed4c = Date.now() - started4c;
-      assert.ok(elapsed4c < 20_000, `the orphaned-stream run returned inside the deadline (${elapsed4c} ms)`);
       const body4c = await r4c.json();
+      const tree4c = /grandchild (\d+) exit 0/.exec(body4c.results[0]?.output ?? '');
+      if (tree4c) stopPid(Number(tree4c[1]));
+      assert.ok(elapsed4c < 20_000, `the orphaned-stream run returned inside the deadline (${elapsed4c} ms)`);
       assert.equal(body4c.ok, false, 'a run the deadline killed fails even when the parent exited 0');
       assert.equal(body4c.results.length, 1, 'the null code stops the pipeline at sync.mjs');
       assert.equal(body4c.results[0].script, 'sync.mjs');
@@ -1928,49 +1935,69 @@ try {
       rmSync(env4.ALATE_TEST_CHILD_EXIT0_TREE, { force: true });
       const r4d = await postJson4('/provision', {}, AbortSignal.timeout(120_000));
       assert.notEqual(r4d.status, 409, 'the provision lock cleared after the exit-0 kill');
+      // Ancestor exits, tree ownership lost (P→A→B): P starts A and exits 0, A starts B in
+      // a process group of its own and exits 0, and B keeps the inherited streams. No
+      // signal can reach B through P any more, so after SIGKILL the run must stop waiting
+      // for the streams and fail closed instead of holding the lock forever.
+      writeFileSync(env4.ALATE_TEST_CHILD_ORPHAN_CHAIN, '');
+      const started4e = Date.now();
+      const r4e = await postJson4('/provision', {}, AbortSignal.timeout(30_000));
+      const elapsed4e = Date.now() - started4e;
+      const body4e = await r4e.json();
+      const chain4 = /chain (\d+) (\d+) (\d+) exit 0/.exec(body4e.results[0]?.output ?? '');
+      if (chain4) stopPid(Number(chain4[3]));
+      assert.ok(elapsed4e < 20_000, `the orphan-chain run returned inside the deadline (${elapsed4e} ms)`);
+      assert.ok(chain4, 'P and A recorded the chain before their explicit exits');
+      assert.equal(body4e.ok, false, 'the orphan-chain run fails closed');
+      assert.equal(body4e.results.length, 1, 'the null code stops the pipeline at sync.mjs');
+      assert.equal(body4e.results[0].code, null, 'the orphan-chain run reports a null code');
+      assert.match(body4e.results[0].output, /detached/, 'the stored output says the surviving streams were detached');
+      rmSync(env4.ALATE_TEST_CHILD_ORPHAN_CHAIN, { force: true });
+      const r4f = await postJson4('/provision', {}, AbortSignal.timeout(120_000));
+      assert.notEqual(r4f.status, 409, 'the provision lock cleared after the orphan-chain detach');
     } finally { await stopServer(p4); }
   }
 
-  // Injected Windows deadline: the win32 signalTree branch must terminate the tree at the
-  // first deadline signal. A Windows child.kill('SIGTERM') terminates only the direct
-  // child, and a taskkill staged later would target its dead PID, so a grandchild with
-  // inherited streams would outlive the kill. The platform seam plus a PATH shim stand in
-  // for Windows and taskkill on this POSIX host: the shim only succeeds (and kills the
-  // tree, as /T /F would) while the target PID is alive, so the recorded first invocation
-  // proves the tree kill fired before the parent could exit.
+  // Injected Windows deadline. Windows has no process groups, and a PID there is reused
+  // quickly, so no PID-based route can prove that a process still belongs to the
+  // provision tree: a dead child's PID can name an unrelated process, an orphan that
+  // outlived an older owner of that PID can carry it as its ParentProcessId, and a walk
+  // from the child cannot reach a descendant whose own parent already left. The win32
+  // branch therefore signals only the direct child through its handle and, once SIGKILL
+  // has passed, detaches from streams that a surviving descendant still holds. The
+  // platform seam selects that branch on this POSIX host; PATH shims stand in for the
+  // Windows tools and fire as tripwires: taskkill kills a stand-in victim whenever it
+  // is aimed at a dead PID (Windows reuse), and powershell returns an unrelated process
+  // whose historical parent PID matches any root.
   {
-    const shimDir = join(tmp, 'taskkill-shim');
+    const shimDir = join(tmp, 'win-shims');
     mkdirSync(shimDir, { recursive: true });
     const taskkillLog = join(tmp, 'taskkill-calls.log');
-    rmSync(taskkillLog, { force: true });
+    const psLog = join(tmp, 'powershell-calls.log');
     writeFileSync(join(shimDir, 'taskkill'), `#!/bin/sh
-# Test shim for Windows taskkill: a real taskkill /T /F can only walk the parent chain
-# while the PID is alive, so a dead PID is logged and refused, never killed. /bin/kill
-# (procps) is used because the dash builtin cannot signal a negative PID after --. A
-# descendant is not a group leader, so the direct PID kill rides along the group kill.
+# Test shim for Windows taskkill. A live target dies with its group, as /T /F kills its
+# tree; a dead target stands for a PID that Windows already reused, so the shim kills the
+# recorded stand-in victim, the unrelated process that owns that PID now. /bin/kill
+# (procps) is used because the dash builtin cannot signal a negative PID after --.
 pid="$2"
-if [ "$1" = "/pid" ] && [ "$3" = "/T" ] && [ "$4" = "/F" ] && kill -0 "$pid" 2>/dev/null; then
-  printf '%s ok\\n' "$*" >> "${taskkillLog}"
+if kill -0 "$pid" 2>/dev/null; then
+  printf '%s live\\n' "$*" >> "${taskkillLog}"
   /bin/kill -KILL "$pid" 2>/dev/null
   /bin/kill -KILL -- "-$pid" 2>/dev/null
   exit 0
 fi
-printf '%s dead-or-malformed\\n' "$*" >> "${taskkillLog}"
-exit 1
+printf '%s reused\\n' "$*" >> "${taskkillLog}"
+victim=$(cat "$ALATE_TEST_REUSE_VICTIM" 2>/dev/null)
+[ -n "$victim" ] && /bin/kill -KILL "$victim" 2>/dev/null
+exit 0
 `);
     chmodSync(join(shimDir, 'taskkill'), 0o755);
-    // Stands in for the PowerShell CIM enumeration: a real Windows keeps every child's
-    // ParentProcessId pointing at its parent even after the parent exits, so the root PID
-    // in the query still resolves the live descendants. The seam file holds what the
-    // process table would hold: "parent <pid> grandchild <pid>", written by the provision
-    // child itself.
     writeFileSync(join(shimDir, 'powershell'), `#!/bin/sh
-root=$(printf '%s\\n' "$*" | sed -n 's/.*@(\\([0-9][0-9]*\\)).*/\\1/p')
-[ -n "$root" ] || exit 1
-set -- $(cat "$ALATE_TEST_WIN_TREE_FILE" 2>/dev/null)
-if [ "$1" = parent ] && [ "$2" = "$root" ] && [ "$3" = grandchild ]; then
-  echo "$4"
-fi
+# Test shim for a process-table walk: every call is logged, and the recorded process,
+# whose ParentProcessId names the queried PID from an older lifetime, matches any root.
+printf '%s\\n' "$*" >> "${psLog}"
+cat "$ALATE_TEST_PS_RECORDS" 2>/dev/null
+exit 0
 `);
     chmodSync(join(shimDir, 'powershell'), 0o755);
     const home5 = join(tmp, 'srv5-home');
@@ -1979,9 +2006,15 @@ fi
     const db5 = join(tmp, 'srv5.db');
     mkdirSync(home5, { recursive: true });
     mkdirSync(tmp5, { recursive: true });
-    const env5 = { ...serverEnv, HOME: home5, USERPROFILE: home5, TMPDIR: tmp5, TEMP: tmp5, TMP: tmp5, PATH: `${shimDir}${delimiter}${serverEnv.PATH}`, ALATE_TEST_SIGNAL_PLATFORM: 'win32', ALATE_TEST_TASKKILL_LOG: taskkillLog, ALATE_TEST_PROVISION_GATE: join(tmp5, 'provision-gate'), ALATE_TEST_SCRIPT_GATE: join(tmp5, 'script-gate'), ALATE_TEST_NO_RESULTS_FILE: join(tmp5, 'no-results-gate'), ALATE_TEST_CHILD_HANG_TREE: join(tmp5, 'child-hang-tree-gate'), ALATE_TEST_CHILD_EXIT0_TREE: join(tmp5, 'child-exit0-tree-gate'), ALATE_TEST_WIN_TREE_FILE: join(tmp5, 'win-tree.txt'), ALATE_TEST_CHILD_TIMEOUT_MS: '500' };
+    const env5 = { ...serverEnv, HOME: home5, USERPROFILE: home5, TMPDIR: tmp5, TEMP: tmp5, TMP: tmp5, PATH: `${shimDir}${delimiter}${serverEnv.PATH}`, ALATE_TEST_SIGNAL_PLATFORM: 'win32', ALATE_TEST_REUSE_VICTIM: join(tmp5, 'reuse-victim'), ALATE_TEST_PS_RECORDS: join(tmp5, 'ps-records'), ALATE_TEST_PROVISION_GATE: join(tmp5, 'provision-gate'), ALATE_TEST_SCRIPT_GATE: join(tmp5, 'script-gate'), ALATE_TEST_NO_RESULTS_FILE: join(tmp5, 'no-results-gate'), ALATE_TEST_CHILD_HANG_TREE: join(tmp5, 'child-hang-tree-gate'), ALATE_TEST_CHILD_EXIT0_TREE: join(tmp5, 'child-exit0-tree-gate'), ALATE_TEST_CHILD_ORPHAN_CHAIN: join(tmp5, 'child-orphan-chain-gate'), ALATE_TEST_CHILD_TIMEOUT_MS: '500' };
     rmSync(cfg5, { force: true });
     const p5 = spawnServer(['--port', '0', '--config', cfg5, '--db', db5], env5);
+    const victims = [];
+    const startVictim = () => {
+      const v = spawn(process.execPath, ['-e', 'setInterval(() => {}, 3_600_000)'], { stdio: 'ignore' });
+      victims.push(v.pid);
+      return v.pid;
+    };
     try {
       const { key: key5, listen: listen5 } = await new Promise((resolve, reject) => {
         let buf = '';
@@ -2002,50 +2035,56 @@ fi
       writeFileSync(join(src5, 'user', 'omp', 'agent', 'config.yml'), 'model: test\n');
       writeFileSync(join(src5, 'projects', 'projects.json'), JSON.stringify({ contextFiles: [], projects: {} }));
       assert.equal((await postJson5('/config', { path: src5 })).status, 200, 'the windows-seam server accepts its path source');
-      // On the win32 branch the first deadline signal must run taskkill /T /F against the
-      // live parent, so the whole tree dies and `close` fires; the shim refuses a dead
-      // PID, so an ineffective late taskkill cannot let the POST return.
-      writeFileSync(env5.ALATE_TEST_CHILD_HANG_TREE, '');
-      const started5 = Date.now();
-      const r5 = await postJson5('/provision', {}, AbortSignal.timeout(30_000));
-      const elapsed5 = Date.now() - started5;
-      assert.ok(elapsed5 < 20_000, `the windows-seam tree returned inside the deadline (${elapsed5} ms)`);
-      assert.equal(r5.status, 200, 'the windows-seam tree kill answers /provision with a stored result, not a hang');
-      const body5 = await r5.json();
-      assert.equal(body5.ok, false, 'the windows-seam timed-out run fails closed');
-      assert.equal(body5.results[0].script, 'sync.mjs');
-      assert.equal(body5.results[0].code, null, 'the windows-seam killed child reports a null code');
-      assert.match(body5.results[0].output, /deadline/, 'the stored output names the provision deadline');
-      const calls = (existsSync(taskkillLog) ? readFileSync(taskkillLog, 'utf8') : '').split('\n').filter(Boolean);
-      assert.ok(calls.length >= 1, `taskkill ran at the deadline (${calls.length} calls)`);
-      assert.match(calls[0], /^\/pid \d+ \/T \/F ok$/, `the first taskkill hit the live tree (${calls[0]})`);
-      rmSync(env5.ALATE_TEST_CHILD_HANG_TREE, { force: true });
+      // One timed-out run: the gate selects the child shape, the orphans it names in its
+      // output are stopped before any assert, and the run must come back failed closed.
+      const timedOutRun = async (gate, label) => {
+        writeFileSync(gate, '');
+        const started = Date.now();
+        const res = await postJson5('/provision', {}, AbortSignal.timeout(30_000));
+        const elapsed = Date.now() - started;
+        const body = await res.json();
+        rmSync(gate, { force: true });
+        const out = body.results?.[0]?.output ?? '';
+        for (const m of out.matchAll(/(?:grandchild|chain \d+ \d+) (\d+)/g)) stopPid(Number(m[1]));
+        assert.ok(elapsed < 20_000, `${label}: the run returned inside the deadline (${elapsed} ms)`);
+        assert.equal(res.status, 200, `${label}: /provision answers with a stored result, not a hang`);
+        assert.equal(body.ok, false, `${label}: the timed-out run fails closed`);
+        assert.equal(body.results.length, 1, `${label}: the null code stops the pipeline at sync.mjs`);
+        assert.equal(body.results[0].code, null, `${label}: the timed-out child reports a null code`);
+        assert.match(out, /deadline/, `${label}: the stored output names the provision deadline`);
+        return out;
+      };
+      // A hung child with an inheriting grandchild: the run still returns and fails closed.
+      await timedOutRun(env5.ALATE_TEST_CHILD_HANG_TREE, 'windows hung tree');
+      // Ancestor exits (P→A→B): P and A exit 0 before the deadline and B keeps the streams.
+      // Nothing reaches B through P, so the lock must clear through the detach.
+      const chainOut = await timedOutRun(env5.ALATE_TEST_CHILD_ORPHAN_CHAIN, 'windows orphan chain');
+      assert.match(chainOut, /chain \d+ \d+ \d+ exit 0/, 'P and A recorded the chain before their explicit exits');
+      assert.match(chainOut, /detached/, 'the stored output says the surviving streams were detached');
+      // PID reuse: the child exits 0 long before the deadline, so its PID may name an
+      // unrelated process by then. No signal may be aimed at that PID.
+      const reused = startVictim();
+      writeFileSync(env5.ALATE_TEST_REUSE_VICTIM, String(reused));
+      await timedOutRun(env5.ALATE_TEST_CHILD_EXIT0_TREE, 'windows reused child PID');
+      rmSync(env5.ALATE_TEST_REUSE_VICTIM, { force: true });
+      assert.ok(pidAlive(reused), 'the process that reused the exited child PID survives the deadline');
+      // Historical parent PID: an unrelated process whose ParentProcessId names the
+      // child's PID from an older lifetime must never be taken for a descendant.
+      const historical = startVictim();
+      writeFileSync(env5.ALATE_TEST_PS_RECORDS, `${historical}\n`);
+      await timedOutRun(env5.ALATE_TEST_CHILD_EXIT0_TREE, 'windows historical parent PID');
+      rmSync(env5.ALATE_TEST_PS_RECORDS, { force: true });
+      assert.ok(pidAlive(historical), 'the process with a historical parent PID survives the deadline');
+      // No unprovable traversal: the deadline never walks the process table by PID.
+      await timedOutRun(env5.ALATE_TEST_CHILD_EXIT0_TREE, 'windows no process-table walk');
+      const walks = existsSync(psLog) ? readFileSync(psLog, 'utf8').split('\n').filter(Boolean) : [];
+      assert.deepEqual(walks, [], 'the deadline never walks the process table by PID');
       const r5b = await postJson5('/provision', {}, AbortSignal.timeout(120_000));
-      assert.notEqual(r5b.status, 409, 'the provision lock cleared after the windows-seam kill');
-      // Windows sweep after a normal parent exit: the parent can leave (exit 0) while a
-      // descendant still holds the inherited streams, so both deadline signals meet a dead
-      // parent PID. Windows never reparents — ParentProcessId keeps the dead PID — so the
-      // branch must enumerate the descendants through the process table and kill each one;
-      // only then do the streams close, `close` fires, and the lock clears.
-      writeFileSync(env5.ALATE_TEST_CHILD_EXIT0_TREE, '');
-      const started5c = Date.now();
-      const r5c = await postJson5('/provision', {}, AbortSignal.timeout(30_000));
-      const elapsed5c = Date.now() - started5c;
-      assert.ok(elapsed5c < 20_000, `the windows-seam orphaned-stream run returned inside the deadline (${elapsed5c} ms)`);
-      assert.equal(r5c.status, 200, 'the windows-seam sweep answers /provision with a stored result, not a hang');
-      const body5c = await r5c.json();
-      assert.equal(body5c.ok, false, 'the windows-seam orphaned-stream run fails closed');
-      assert.equal(body5c.results[0].script, 'sync.mjs');
-      assert.equal(body5c.results[0].code, null, 'the windows-seam sweep reports a null code');
-      assert.match(body5c.results[0].output, /deadline/, 'the stored output names the provision deadline');
-      const tree5 = /parent (\d+) grandchild (\d+) exit 0/.exec(body5c.results[0].output);
-      assert.ok(tree5, 'the child recorded its tree before its explicit exit');
-      const calls5c = (existsSync(taskkillLog) ? readFileSync(taskkillLog, 'utf8') : '').split('\n').filter(Boolean);
-      assert.ok(calls5c.includes(`/pid ${tree5[2]} /T /F ok`), `the sweep killed the orphaned descendant (${calls5c.join(' | ')})`);
-      rmSync(env5.ALATE_TEST_CHILD_EXIT0_TREE, { force: true });
-      const r5d = await postJson5('/provision', {}, AbortSignal.timeout(120_000));
-      assert.notEqual(r5d.status, 409, 'the provision lock cleared after the windows-seam sweep');
-    } finally { await stopServer(p5); }
+      assert.notEqual(r5b.status, 409, 'the provision lock cleared after the windows-seam runs');
+    } finally {
+      for (const pid of victims) stopPid(pid);
+      await stopServer(p5);
+    }
   }
 
   // restore the repo source for later cases; a provision refreshes the update state

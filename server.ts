@@ -1,6 +1,6 @@
 // alate server: provisioning API + inventory dashboard UI (single server; the standalone dashboard server was folded in).
 // Run directly: node server.ts (Node type stripping, no build step).
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -33,37 +33,41 @@ const SCRIPTS = ['sync.mjs', 'install-user.mjs', 'install-projects.mjs']
 // period; the numbers are a gate decision, not a tuning knob.
 const PROVISION_CHILD_TIMEOUT_MS = 10 * 60 * 1000
 const PROVISION_CHILD_KILL_GRACE_MS = 5000
-// Enumerates the live descendants of a PID through the process table: Windows never
-// reparents, so ParentProcessId keeps pointing at a provision child that already exited
-// normally, and the walk still finds every descendant holding its inherited streams.
-// Core has no Job Objects, so this CIM walk is the only tree control that survives a
-// parent that left before the deadline.
-const win32TreePids = (pid: number): number[] => {
-  const out = spawnSync('powershell', ['-NoProfile', '-Command',
-    `$p=@(${pid}); $all=Get-CimInstance Win32_Process; for($i=0; $i -lt $p.Count; $i++) { $all | Where-Object { $p -contains $_.ParentProcessId } | ForEach-Object { if ($p -notcontains $_.ProcessId) { $p += [int]$_.ProcessId } } }; $p | Where-Object { $_ -ne ${pid} }`],
-    { encoding: 'utf8' })
-  return (out.stdout ?? '').split(/\r?\n/).map(s => Number.parseInt(s.trim(), 10)).filter(n => Number.isSafeInteger(n) && n > 0)
-}
-// Signals the child's whole process tree: install-user.mjs spawns bun with inherited
-// stdout and stderr (the plugin gate), so a hung grandchild can retain the provision
-// pipes after the direct child dies and `close` never fires — the lock stays held.
-// POSIX signals the process group; Windows has no deliverable graceful signal and no
-// group kill, so it force-kills the tree by PID walk at the first deadline signal.
-// Test seam: ALATE_TEST_SIGNAL_PLATFORM selects the branch on a POSIX CI host, where
-// PATH shims stand in for taskkill and the process-table walk.
+// After SIGKILL, how long the run still waits for the streams before it detaches from them.
+const PROVISION_CHILD_DETACH_MS = 1000
+// Test seams for the provision deadline: [gate env key, child source]. While the gate
+// file exists, the provision child runs that source instead of its script. Every child
+// that leaves orphans prints their PIDs, so a fixture can stop them after its case.
+const ORPHAN_CHAIN_A = "const { spawn } = require('node:child_process'); const b = spawn(process.execPath, ['-e', 'setInterval(() => {}, 3_600_000)'], { stdio: 'inherit', detached: true }); require('node:fs').writeSync(1, 'chain ' + process.argv[1] + ' ' + process.pid + ' ' + b.pid + ' exit 0\\n'); process.exit(0)"
+const DEADLINE_SEAMS: [string, string][] = [
+  // a child that never exits
+  ['ALATE_TEST_CHILD_HANG', 'setInterval(() => {}, 3_600_000)'],
+  // a hung parent whose grandchild inherits the streams
+  ['ALATE_TEST_CHILD_HANG_TREE', "const { spawn } = require('node:child_process'); const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 3_600_000)'], { stdio: 'inherit' }); require('node:fs').writeSync(1, 'parent ' + process.pid + ' grandchild ' + g.pid + ' hang\\n'); setInterval(() => {}, 3_600_000)"],
+  // a parent that exits 0 at once while its grandchild keeps the streams
+  ['ALATE_TEST_CHILD_EXIT0_TREE', "const { spawn } = require('node:child_process'); const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 3_600_000)'], { stdio: 'inherit' }); require('node:fs').writeSync(1, 'parent ' + process.pid + ' grandchild ' + g.pid + ' exit 0\\n'); process.exit(0)"],
+  // P→A→B: P and A exit 0 at once, and B, in a process group of its own, keeps the streams
+  ['ALATE_TEST_CHILD_ORPHAN_CHAIN', `const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', ${JSON.stringify(ORPHAN_CHAIN_A)}, String(process.pid)], { stdio: 'inherit' }); process.exit(0)`],
+]
+// Signals the child's process tree as far as it is provably ours. install-user.mjs spawns
+// bun with inherited stdout and stderr (the plugin gate), so a hung grandchild can retain
+// the provision pipes after the direct child dies. On POSIX the child leads its own
+// process group, and while the child is unreaped its PID pins that PGID, so the group
+// signal reaches only the provision tree; once the child is gone, the number may name a
+// stranger, so nothing is signalled. Windows has no process groups and reuses PIDs
+// quickly, so every PID-based route there is unprovable: a dead child's PID can name an
+// unrelated process, an orphan of an older owner of that PID can carry it as its
+// ParentProcessId, and a walk from the child cannot reach a descendant whose own parent
+// already left. Windows therefore signals only the direct child, through the handle Node
+// holds. A descendant that no signal reaches is detached from after SIGKILL (see the
+// deadline below). Test seam: ALATE_TEST_SIGNAL_PLATFORM selects the branch on a POSIX
+// CI host.
 function signalTree(child: ChildProcess, signal: 'SIGTERM' | 'SIGKILL'): void {
   if ((process.env.ALATE_TEST_SIGNAL_PLATFORM ?? process.platform) === 'win32') {
-    // child.kill() terminates only the direct child, and a later taskkill would target
-    // its dead PID, so the tree dies now, by force, while the parent's PID can still
-    // lead /T to every descendant. The grace stage repeats both: a descendant spawned
-    // between the snapshot and the kill, or one whose parent already left (exit 0 with
-    // the streams still held), is caught by the process-table walk.
-    if (child.pid) {
-      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'])
-      for (const pid of win32TreePids(child.pid)) spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'])
-    } else child.kill(signal)
+    child.kill(signal)
     return
   }
+  if (child.exitCode !== null || child.signalCode !== null) return
   try { process.kill(-child.pid!, signal) } catch { /* the group is already gone */ }
 }
 const KNOWN_ROUTES = ['/health', '/config', '/provision', '/api/updates', '/api/updates/check', '/api/files', '/api/file', '/api/bundle', '/api/entry']
@@ -223,22 +227,13 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       // so the git probe in install-user.mjs keeps its nogit fallback.
       const importedSha = copiedSource?.kind === 'repo' ? copiedSource.importedSha ?? '' : ''
       const commitArg = script === 'install-user.mjs' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(importedSha) ? ['--commit', importedSha] : []
-      // Test seam, mirroring the ALATE_TEST_NO_RESULTS_FILE gate above: while the gate file
-      // exists, the child is a process that never exits, so the deadline below is exercised
-      // without hanging a real provisioning script.
-      const hangGate = process.env.ALATE_TEST_CHILD_HANG
-      const treeGate = process.env.ALATE_TEST_CHILD_HANG_TREE
-      const exit0Gate = process.env.ALATE_TEST_CHILD_EXIT0_TREE
-      const childArgs = hangGate && existsSync(hangGate)
-        ? ['-e', 'setInterval(() => {}, 3_600_000)']
-        : treeGate && existsSync(treeGate)
-          ? ['-e', "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setInterval(() => {}, 3_600_000)'], { stdio: 'inherit' }); setInterval(() => {}, 3_600_000)"]
-          : exit0Gate && existsSync(exit0Gate)
-            // Test seam, mirroring the gates above: the parent exits 0 explicitly, well
-            // before the deadline, while a background descendant retains the inherited
-            // streams; it prints the tree and records it for the Windows-seam fixture.
-            ? ['-e', "const { spawn } = require('node:child_process'); const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 3_600_000)'], { stdio: 'inherit' }); const line = `parent ${process.pid} grandchild ${g.pid} exit 0`; require('node:fs').writeSync(1, line + '\\n'); if (process.env.ALATE_TEST_WIN_TREE_FILE) require('node:fs').writeFileSync(process.env.ALATE_TEST_WIN_TREE_FILE, line + '\\n'); process.exit(0);"]
-            : [join(repoRoot, script), '--data', dir, ...commitArg, ...(script === 'install-projects.mjs' && projectsRoot ? ['--root', projectsRoot] : [])]
+      // Test seam, mirroring the ALATE_TEST_NO_RESULTS_FILE gate above: while a gate file
+      // exists, the child is the matching DEADLINE_SEAMS shape instead of the script, so
+      // the deadline below is exercised without hanging a real provisioning script.
+      const seam = DEADLINE_SEAMS.find(([key]) => { const gate = process.env[key]; return !!gate && existsSync(gate) })
+      const childArgs = seam
+        ? ['-e', seam[1]]
+        : [join(repoRoot, script), '--data', dir, ...commitArg, ...(script === 'install-projects.mjs' && projectsRoot ? ['--root', projectsRoot] : [])]
       const child = spawn(process.execPath, childArgs, {
         cwd: repoRoot,
         env,
@@ -257,16 +252,30 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       // SIGKILL after the grace period. The killed child then closes with a null code and
       // the run fails closed below, like any other killed child.
       const childTimeoutMs = Number(process.env.ALATE_TEST_CHILD_TIMEOUT_MS) || PROVISION_CHILD_TIMEOUT_MS
-      let timedOut = false
-      let killGrace: NodeJS.Timeout | undefined
-      const deadline = setTimeout(() => {
-        timedOut = true
-        signalTree(child, 'SIGTERM')
-        killGrace = setTimeout(() => signalTree(child, 'SIGKILL'), PROVISION_CHILD_KILL_GRACE_MS)
-      }, childTimeoutMs)
       const { promise: closed, resolve, reject } = Promise.withResolvers<number | null>()
       child.on('close', code => resolve(code))
       child.on('error', reject)
+      let timedOut = false
+      let detached = false
+      let killGrace: NodeJS.Timeout | undefined
+      let detach: NodeJS.Timeout | undefined
+      const deadline = setTimeout(() => {
+        timedOut = true
+        signalTree(child, 'SIGTERM')
+        killGrace = setTimeout(() => {
+          signalTree(child, 'SIGKILL')
+          // A descendant that no signal reaches any more (it left the process group, or
+          // any descendant on Windows, where only the direct child is provably ours) keeps
+          // the inherited streams open, and `close` would never fire. Stop waiting: drop
+          // the server's pipe ends and finish the run as killed, so the lock clears.
+          detach = setTimeout(() => {
+            detached = true
+            child.stdout.destroy()
+            child.stderr.destroy()
+            resolve(null)
+          }, PROVISION_CHILD_DETACH_MS)
+        }, PROVISION_CHILD_KILL_GRACE_MS)
+      }, childTimeoutMs)
       // The timers must not outlive the await: a spawn error rejects here, and an armed
       // deadline would keep the event loop alive for its full span.
       let captured: number | null
@@ -275,6 +284,7 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       } finally {
         clearTimeout(deadline)
         clearTimeout(killGrace)
+        clearTimeout(detach)
       }
       // The deadline kill must fail the run even when the parent already exited 0 and only
       // a background descendant kept the streams open: the tree the script started was
@@ -285,7 +295,7 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       const raw = truncated ? output.slice(0, CAP) : output
       // The deadline line is server-generated (no child bytes, no secrets), so it is safe
       // to append after the CAP truncation.
-      const stored = timedOut ? `${raw}\nprovision deadline: ${script} exceeded ${childTimeoutMs} ms; SIGTERM then SIGKILL sent` : raw
+      const stored = timedOut ? `${raw}\nprovision deadline: ${script} exceeded ${childTimeoutMs} ms; SIGTERM then SIGKILL sent${detached ? '; a surviving descendant still held the output streams, so they were detached, not drained' : ''}` : raw
       results.push({ script, code, output: redactSecrets(stored, dashToken()), truncated })
       // Merge per-item results by stable key; the worse status wins, and reports join.
       const parsed = readProvisionResults(resultsFile)
