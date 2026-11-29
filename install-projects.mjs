@@ -16,7 +16,7 @@
 // stays out per item, a copy this path installed before is removed, and the run exits 1.
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { assertSourceInside, canonicalizeBytes, checkDestination, describeProblem, fingerprint, indexExecPaths, parseArgs, PROVISION_ENV, readBaselines, renderForTarget, resolveDataDir, ruleProblems, safeRel, writeBaselines, writeProvisionResults } from './lib/data.mjs';
+import { assertSourceInside, canonicalizeBytes, checkDestination, describeProblem, fingerprint, parseArgs, PROVISION_ENV, readBaselines, renderForTarget, resolveDataDir, resolveExecPaths, ruleProblems, safeRel, writeBaselines, writeProvisionResults } from './lib/data.mjs';
 
 /** @typedef {{ values: Record<string, string | undefined>, flags: Set<string>, positional: string[] }} CliArgs */
 /** @typedef {string[] | { extras?: string[], bundles?: string[] }} ProjectValue */
@@ -170,13 +170,13 @@ function install(root, manifestPath) {
 
   // ponytail: preflight is not a transaction: one copy may land before a later write fails;
   // rerun after fixing the cause. Upgrade to staging+rename if atomicity matters.
-  // Modes come from the data repo's git index, never the filesystem (specs/canonical-form.md):
-  // an index-executable snapshot installs 0755, everything else 0644; a data dir that is not
-  // a git checkout (or a missing git) gives 0644 everywhere. The mode holds on create and
-  // update alike — writeFileSync's mode applies at creation only, so the chmodSync enforces
-  // it on an existing dest: a filesystem 0777 never survives a write. Keys already hold
-  // forward slashes.
-  const execPaths = indexExecPaths(data.dir) ?? new Set();
+  // Modes come from the exec truth (specs/canonical-form.md): an index-executable
+  // snapshot installs 0755, everything else 0644 — a git-checkout data dir answers from
+  // its index, a server snapshot from the recorded list (ALATE_EXEC_PATHS). The mode
+  // holds on create and update alike — writeFileSync's mode applies at creation only, so
+  // the chmodSync enforces it on an existing dest: when the truth is known, a filesystem
+  // 0777 never survives a write. Keys already hold forward slashes.
+  const execPaths = resolveExecPaths(data.dir);
   let added = 0, updated = 0, unchanged = 0;
   /** @type {Record<string, string>} */
   const updates = {};
@@ -185,10 +185,14 @@ function install(root, manifestPath) {
       unchanged++;
       if ((baselines?.[p.key] ?? null) !== p.fpSnap) updates[p.key] = p.fpSnap;
     } else {
-      const mode = execPaths.has(`projects/${p.key}`) ? 0o755 : 0o644;
+      const known = execPaths !== null;
+      const mode = known && execPaths.has(`projects/${p.key}`) ? 0o755 : 0o644;
       mkdirSync(dirname(p.dest), { recursive: true });
       writeFileSync(p.dest, p.snapBytes, { mode });
-      chmodSync(p.dest, mode);
+      // Without exec truth (a snapshot whose import saw no git index) an existing dest
+      // keeps its mode: never chmod an existing file down, so a checkout hook or script
+      // survives a provision whose source carried no modes.
+      if (known) chmodSync(p.dest, mode);
       updates[p.key] = p.fpSnap;
       console.log(p.log);
       if (p.status === 'added') added++; else updated++;

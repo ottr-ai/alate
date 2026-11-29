@@ -1200,6 +1200,46 @@ try {
     assert.equal((await r.json()).ok, true);
   }
 
+  // Exec bits through the server (specs/canonical-form.md): the snapshot copy has no
+  // .git, so the import records the source index's exec list and the provision hands it
+  // to the scripts (ALATE_EXEC_PATHS). An index-100755 project file installs 0755
+  // through POST /provision; an existing 0755 checkout copy keeps it.
+  {
+    const execData = join(tmp, 'exec-data');
+    mkdirSync(join(execData, 'projects', 'execc', 'scripts'), { recursive: true });
+    mkdirSync(join(execData, 'user', 'omp', 'agent'), { recursive: true });
+    writeFileSync(join(execData, 'user', 'omp', 'agent', 'config.yml'), 'model: test\n');
+    writeFileSync(join(execData, 'projects', 'projects.json'), JSON.stringify({ contextFiles: [], projects: { execc: ['scripts/release.sh'] } }));
+    writeFileSync(join(execData, 'projects', 'execc', 'scripts', 'release.sh'), '#!/bin/sh\necho release\n');
+    const gitExec = args => {
+      const g = git(['-C', execData, ...args], { encoding: 'utf8' });
+      assert.equal(g.status, 0, `exec fixture git failed: ${g.stderr}`);
+    };
+    gitExec(['init', '-q']);
+    gitExec(['add', '.']);
+    gitExec(['update-index', '--chmod=+x', 'projects/execc/scripts/release.sh']);
+    gitExec(['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'exec fixture']);
+    // The checkout holds an existing 0755 copy — the shape the bug demoted to 0644.
+    mkdirSync(join(tmp, 'execc', 'scripts'), { recursive: true });
+    writeFileSync(join(tmp, 'execc', 'scripts', 'release.sh'), 'old release bytes\n');
+    chmodSync(join(tmp, 'execc', 'scripts', 'release.sh'), 0o755);
+    let rExec = await postJson('/config', { path: execData }, true);
+    assert.equal(rExec.status, 200);
+    rExec = await postJson('/provision', {}, true);
+    assert.equal(rExec.status, 200);
+    const bodyExec = await rExec.json();
+    assert.equal(bodyExec.ok, true, 'the exec fixture provisions green');
+    assert.equal(statSync(join(tmp, 'execc', 'scripts', 'release.sh')).mode & 0o777, 0o755,
+      'an index-100755 project file installs 0755 through the server');
+    // Restore the provisioned repo state the next assertions build on: update.behind
+    // reads provisionedSha, which a path-source provision leaves empty.
+    rExec = await postJson('/config', { repo: origin }, true);
+    assert.equal(rExec.status, 200);
+    rExec = await postJson('/provision', {}, true);
+    assert.equal(rExec.status, 200);
+    assert.equal((await rExec.json()).ok, true, 'the restored repo source provisions green');
+  }
+
   assert.equal((await postJson('/config', { repo: origin }, true)).status, 200, 're-import preserves the provisioned baseline');
   // Write flags (specs/source-write-flags.md): a repo source reports neither.
   body = await (await get('/health')).json();
@@ -6875,7 +6915,7 @@ exit 0
     // top of the section imports fixtures through it too.
     const mkDb10 = name => {
       const db = new DatabaseSync(join(tmp, name));
-      db.exec('CREATE TABLE state (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL); CREATE TABLE files (path TEXT PRIMARY KEY, content BLOB NOT NULL)');
+      db.exec('CREATE TABLE state (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL); CREATE TABLE files (path TEXT PRIMARY KEY, content BLOB NOT NULL); CREATE TABLE exec_index (id INTEGER PRIMARY KEY CHECK (id = 1), paths TEXT NOT NULL)');
       return db;
     };
     // Temp-dir leak watcher: dashboard and snapshot temp dirs never outlive a call, also

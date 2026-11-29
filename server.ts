@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { AddressInfo } from 'node:net'
 import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify'
 import fastify from 'fastify'
-import { childEnv, DEFAULT_GITHUB_HOST, keepTemp, parseDataSpec, PROVISION_ENV, redactSecrets } from './lib/data.mjs'
+import { childEnv, DEFAULT_GITHUB_HOST, EXEC_PATHS_ENV, keepTemp, parseDataSpec, PROVISION_ENV, redactSecrets } from './lib/data.mjs'
 import { runBundleAction, runCleanup, runEdit, runEntryAction, runImport, runSnapshot } from './lib/server-worker.mjs'
 import { getTrustedPathSource, isGitWorkTree, isWritableDir, listStoredFiles, loadState, readStoredFile, remoteAhead, remoteHead, setTrustedPathSource } from './web/dashboard.mjs'
 import type { StateDef } from './web/dashboard.mjs'
@@ -187,6 +187,7 @@ if (process.platform !== 'win32') chmodSync(dbFile, 0o600)
 db.exec(`
   CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, content BLOB NOT NULL);
+  CREATE TABLE IF NOT EXISTS exec_index (id INTEGER PRIMARY KEY CHECK (id = 1), paths TEXT NOT NULL);
 `)
 initUpdates(db)
 
@@ -219,8 +220,11 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
   // event loop stays free while it runs.
   snapshotting = true
   let dir: string
+  let execPaths: string[] | null = null
   try {
-    dir = await runSnapshot({ dbFile })
+    const snapshot = await runSnapshot({ dbFile })
+    dir = snapshot.dir
+    execPaths = snapshot.execPaths
   } finally {
     snapshotting = false
     runDeferredCheck()
@@ -232,6 +236,13 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
   const copiedSource = dashState.source
   const tmp = mkdtempSync(join(tmpdir(), 'alate-provision-'))
   try {
+    // Exec truth for the snapshot copy (specs/canonical-form.md): the import recorded the
+    // source index's exec list when it saw one, and the scripts read it through
+    // ALATE_EXEC_PATHS because the snapshot dir has no .git. No record: the scripts keep
+    // every existing file's mode and create fresh files 0644, so a provision whose source
+    // carried no modes never demotes an installed hook or script.
+    const execFile = execPaths ? join(tmp, 'exec-paths.json') : null
+    if (execFile) writeFileSync(execFile, JSON.stringify({ execPaths }), { mode: 0o600 })
     // --root for install-projects.mjs: the operator-configured projects workspace, or the
     // source's parent dir for a path source, because the snapshot copy is temporary and
     // the real project checkouts live beside it (specs/install-projects.md).
@@ -245,6 +256,7 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       // exit non-zero with no results file, exercising the pipeline's fail-closed branch.
       const noResultsGate = process.env.ALATE_TEST_NO_RESULTS_FILE
       if (!(noResultsGate && existsSync(noResultsGate))) env[PROVISION_ENV] = resultsFile
+      if (execFile) env[EXEC_PATHS_ENV] = execFile
       // The snapshot dir has no .git, so install-user.mjs cannot read the imported commit
       // itself: the server passes it for a repo source, and a layer id then carries it
       // instead of "nogit" (specs/agent-layer-switch.md). A path source gets no --commit,

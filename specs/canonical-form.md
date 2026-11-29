@@ -44,9 +44,15 @@ The repo (its git index) holds:
   `0755` for an index-executable file and `0644` for everything else, and the mode
   applies to fresh and updated files alike: every write enforces it (`fchmodSync` on
   the open fd, `chmodSync` beside `writeFileSync`), so an existing file never keeps a
-  filesystem mode the index contradicts. A data dir that
-  is not a git checkout gives `0644`. A capture records no mode: exec lives in the
+  filesystem mode the index contradicts. A capture records no mode: exec lives in the
   index, set by git (`git update-index --chmod=+x`) at commit time.
+- Exec truth travels with the server snapshot (the snapshot copy has no `.git`): the
+  import records the source index's `100755` list (the `exec_index` table) and the
+  provision hands it to the scripts (`ALATE_EXEC_PATHS`, a mode-0600 JSON file beside
+  the provision results). `resolveExecPaths` prefers the data dir's own git index.
+  Without either source a fresh file is created `0644` and an existing file keeps its
+  mode: a provision whose source carried no modes never demotes an installed hook or
+  script.
 
 `.gitattributes` carries the rules: `* text=auto eol=lf`, `*.cmd text eol=crlf`,
 `*.bat text eol=crlf`, the binary types `binary`, and the existing pinned exceptions
@@ -97,7 +103,11 @@ file it must stay in sync with.
   becomes the one scan path; the exec-bit-only condition is subsumed). The verdict
   cache keys the staged bytes, which are exactly the bytes the install copies.
 - Modes come from the index rule above. `writeFileInside` gains a mode parameter;
-  every install write passes `0755` or `0644` from it.
+  every install write passes `0755` or `0644` from it. Through the server the index
+  rule reads the recorded snapshot list (`ALATE_EXEC_PATHS`); with no exec truth the
+  install creates fresh files `0644` and never changes an existing file's mode, in
+  place and across a layer switch (the live layer's file decides the fresh layer's
+  mode there).
 - Merged worker lists (`tools.json`, `apt.txt`, `env.txt`, `requirements.txt`) render
   the same way, in bundles mode, in the `workers/_all/` fleet folder, and in the
   verbatim non-bundles path.

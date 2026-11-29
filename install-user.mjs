@@ -45,7 +45,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { assertDirIdentity, assertSourceInside, CAPTURE_ROOTS, checkDestination, cleanupData, collectSkillDirs, CRLF_SUFFIXES, describeProblem, describeScanReport, dirIdentity, fingerprint, forTarget, indexExecPaths, makeDirInside, nextLayerCounter, originGate, parseArgs, PROVISION_ENV, readMachineFile, remapHomePaths, renderForTarget, resolveDataDir, ruleProblems, sameContent, SKIP_DIRS, SKILL_ROOT_NAMES, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, withoutHostPaths, withoutMemoryBackend, writeFileInside, writeProvisionResults, yamlProblems } from './lib/data.mjs';
+import { assertDirIdentity, assertSourceInside, CAPTURE_ROOTS, checkDestination, cleanupData, collectSkillDirs, CRLF_SUFFIXES, describeProblem, describeScanReport, dirIdentity, fingerprint, forTarget, makeDirInside, nextLayerCounter, originGate, parseArgs, PROVISION_ENV, readMachineFile, remapHomePaths, renderForTarget, resolveDataDir, resolveExecPaths, ruleProblems, sameContent, SKIP_DIRS, SKILL_ROOT_NAMES, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, withoutHostPaths, withoutMemoryBackend, writeFileInside, writeProvisionResults, yamlProblems } from './lib/data.mjs';
 import { isBundlesMode, parseManifestProjects, renderToolsJson, resolveBundlePlan } from './lib/bundles.mjs';
 import { SHIPPED_SKILLS_DIR, SHIPPED_TREE, shippedSkills } from './lib/shipped.mjs';
 
@@ -99,10 +99,11 @@ const layerHome = layerMode ? resolveHome(home) : home;
 const trustHome = resolveHome(home);
 const data = resolveDataDir(args, { allowClone: true });
 const userRoot = join(data.dir, 'user');
-// File modes come from the data repo's git index, never the filesystem (specs/canonical-form.md):
-// execPaths holds the source paths the index marks 100755; a data dir that is not a git
-// checkout installs 0644 everywhere.
-const execPaths = indexExecPaths(data.dir) ?? new Set();
+// File modes come from exec truth, never the filesystem (specs/canonical-form.md):
+// resolveExecPaths answers from the data repo's git index, or from the server's recorded
+// snapshot list (ALATE_EXEC_PATHS) when the data dir is a snapshot copy without .git.
+// null = no exec truth: fresh files are created 0644 and no existing file's mode changes.
+const execPaths = resolveExecPaths(data.dir);
 // The alate checkout itself: the vendored shipped skills and their review file live under it.
 const toolRoot = dirname(fileURLToPath(import.meta.url));
 // Lifecycle scripts are off unless the data repo opts in: a `plugins-allow-scripts` marker
@@ -2373,11 +2374,22 @@ try {
     const labels = { added: 0, updated: 0, unchanged: 0 };
     for (const [kind, dest, bytes, , label, repoRel] of plan) {
       if (!layerMode && kind === 'unchanged') { unchanged++; continue; }
-      // The installed mode comes from the git index, never the filesystem (specs/
-      // canonical-form.md): an index-executable source installs 0755, everything else 0644 —
-      // bind-mount exec noise included. A null repoRel (vendored shipped skills, merged
-      // plugin lists) installs 0644.
-      writeFileInside(layerHome, dest, /** @type {Buffer} */ (bytes), false, layerPin, repoRel !== null && execPaths.has(repoRel) ? 0o755 : 0o644);
+      // The installed mode comes from the exec truth, never the filesystem (specs/
+      // canonical-form.md): an index-executable source installs 0755, everything else
+      // 0644 — bind-mount exec noise included. A null repoRel (vendored shipped skills,
+      // merged plugin lists) installs 0644. Without exec truth a fresh file is created
+      // 0644 and an existing file keeps its mode — never chmod an existing file down;
+      // in layer mode the fresh layer is empty by construction, so the live layer's
+      // counterpart decides the created file's mode.
+      let mode;
+      if (execPaths !== null) mode = repoRel !== null && execPaths.has(repoRel) ? 0o755 : 0o644;
+      else if (repoRel === null) mode = 0o644;
+      else {
+        const existing = layerMode ? join(readRoot, relative(writeRoot, dest)) : dest;
+        const st = lstatSync(existing, { throwIfNoEntry: false });
+        mode = st ? st.mode & 0o777 : 0o644;
+      }
+      writeFileInside(layerHome, dest, /** @type {Buffer} */ (bytes), false, layerPin, mode);
       installed++;
       // A layer-mode plan entry always carries a label string; null is the in-place shape.
       if (layerMode) labels[/** @type {'added' | 'updated' | 'unchanged'} */ (label)]++;

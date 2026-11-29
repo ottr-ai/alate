@@ -309,7 +309,29 @@ try {
       chmodSync(join(wsN, 'iota', 'run.sh'), 0o777);
       const rN2 = runIn(dataN, wsN);
       assert.equal(rN2.status, 0, rN2.stderr);
-      assert.equal(modeOf(join(wsN, 'iota', 'run.sh')), 0o644, 'a refreshed file loses a filesystem 0777 even without a git index');
+      // Without exec truth the install never demotes an existing dest: the file the
+      // checkout already holds keeps its mode (a fresh file still installs 0644, as rN
+      // pins above).
+      assert.equal(modeOf(join(wsN, 'iota', 'run.sh')), 0o777, 'without exec truth a refreshed file keeps its mode (never demoted)');
+
+      // The checkout's exec bit survives a refresh from a snapshot without exec truth:
+      // the shape the server provision hit (an existing 0755 copy losing its bit).
+      put(dataN, 'projects/iota/run.sh', '#!/bin/sh\necho hi v3\n');
+      chmodSync(join(wsN, 'iota', 'run.sh'), 0o755);
+      const rN3 = runIn(dataN, wsN);
+      assert.equal(rN3.status, 0, rN3.stderr);
+      assert.match(rN3.stdout, /1 updated/, `the changed snapshot refreshes: ${rN3.stdout}`);
+      assert.equal(modeOf(join(wsN, 'iota', 'run.sh')), 0o755, 'an existing 0755 dest keeps its mode when no exec truth exists');
+
+      // The server's recorded list (ALATE_EXEC_PATHS) is exec truth for a snapshot copy:
+      // a listed file installs 0755 although the data dir has no .git.
+      const execList = join(tmp, 'exec-list.json');
+      writeFileSync(execList, JSON.stringify({ execPaths: ['projects/iota/run.sh'] }));
+      put(dataN, 'projects/iota/run.sh', '#!/bin/sh\necho hi v4\n');
+      const rE = run(['--data', dataN, '--root', wsN], { env: { ...process.env, ALATE_EXEC_PATHS: execList } });
+      assert.equal(rE.status, 0, rE.stderr);
+      assert.match(rE.stdout, /1 updated/, `the recorded-list refresh runs: ${rE.stdout}`);
+      assert.equal(modeOf(join(wsN, 'iota', 'run.sh')), 0o755, 'the recorded list installs 0755 for a snapshot data dir');
     } finally {
       process.umask(oldUmask);
     }

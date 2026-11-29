@@ -1278,6 +1278,39 @@ try {
   assert.equal(modeOf(modeHome, '.omp/agent/skills/modey/hook.sh'), 0o644, 'an updated file takes its index mode over a filesystem 0777');
   assert.equal(readFileSync(join(modeHome, '.omp/agent/skills/modey/hook.sh'), 'utf8'), '#!/bin/sh\necho modey v2\n', 'the updated bytes installed');
 
+  // Without exec truth (no git index, no recorded list) the install never demotes an
+  // existing dest (specs/canonical-form.md): a fresh file is created 0644, and the mode
+  // an earlier install or a turn left on a script survives the replaced bytes.
+  const nogitData = join(tmp, 'nogit-mode-data');
+  mkdirSync(join(nogitData, 'user', 'omp', 'agent', 'bin'), { recursive: true });
+  writeFileSync(join(nogitData, 'user', 'omp', 'agent', 'bin', 'tool.sh'), '#!/bin/sh\necho nogit v1\n');
+  const nogitHome = join(tmp, 'nogit-mode-home');
+  r = run(['--data', nogitData, '--skip-plugins', '--force'], nogitHome);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(modeOf(nogitHome, '.omp/agent/bin/tool.sh'), 0o644, 'a fresh file without exec truth is created 0644');
+  writeFileSync(join(nogitData, 'user', 'omp', 'agent', 'bin', 'tool.sh'), '#!/bin/sh\necho nogit v2\n');
+  chmodSync(join(nogitHome, '.omp/agent/bin/tool.sh'), 0o755);
+  r = run(['--data', nogitData, '--skip-plugins', '--force'], nogitHome);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(modeOf(nogitHome, '.omp/agent/bin/tool.sh'), 0o755, 'an existing dest keeps its mode when no exec truth exists');
+  assert.equal(readFileSync(join(nogitHome, '.omp/agent/bin/tool.sh'), 'utf8'), '#!/bin/sh\necho nogit v2\n', 'the replaced bytes installed');
+
+  // The server's recorded list (ALATE_EXEC_PATHS) is exec truth for a snapshot copy: a
+  // listed file installs 0755 although the data dir has no .git, an unlisted one 0644.
+  const execList = join(tmp, 'exec-list.json');
+  writeFileSync(execList, JSON.stringify({ execPaths: ['user/omp/agent/bin/tool.sh'] }));
+  const envData = join(tmp, 'env-mode-data');
+  mkdirSync(join(envData, 'user', 'omp', 'agent', 'bin'), { recursive: true });
+  writeFileSync(join(envData, 'user', 'omp', 'agent', 'bin', 'tool.sh'), '#!/bin/sh\necho tool\n');
+  writeFileSync(join(envData, 'user', 'omp', 'agent', 'bin', 'aux.sh'), '#!/bin/sh\necho aux\n');
+  const envHome = join(tmp, 'env-mode-home');
+  // Same stub-scanner env shape the default run() builds, plus the recorded list.
+  r = run(['--data', envData, '--skip-plugins'], envHome,
+    { ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), ALATE_EXEC_PATHS: execList });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(modeOf(envHome, '.omp/agent/bin/tool.sh'), 0o755, 'the recorded list installs 0755 for a snapshot data dir');
+  assert.equal(modeOf(envHome, '.omp/agent/bin/aux.sh'), 0o644, 'an unlisted file installs 0644');
+
   // The verdict cache keys the rendered bytes (specs/canonical-form.md): the same logical
   // skill in a CRLF checkout and an LF checkout produces the same key, so the second install
   // rescans nothing and still installs LF.
@@ -3280,6 +3313,33 @@ exit 0
     r = runL(layerHome, ['--skip-plugins', '--layer']);
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(readdirSync(llayers).sort(), ['nogit-2', 'nogit-3'], 'cleanup keeps the current layer and the one before it');
+
+    // Without exec truth a provision never demotes a script the last layer had: the fresh
+    // layer is empty by construction, so the live layer's counterpart decides the created
+    // file's mode (specs/canonical-form.md). Its own fixture home, so the shared layer
+    // fixture's layer numbering above stays untouched.
+    const hookData = join(tmpReal, 'data-hook');
+    const hookHome = join(tmpReal, 'layer-home-hook');
+    const putHook = text => {
+      mkdirSync(dirname(join(hookData, 'user', 'omp', 'agent', 'bin', 'hook.sh')), { recursive: true });
+      mkdirSync(join(hookData, 'user', 'omp', 'agent'), { recursive: true });
+      writeFileSync(join(hookData, 'user', 'omp', 'agent', 'config.yml'), 'model: test\n');
+      writeFileSync(join(hookData, 'user', 'omp', 'agent', 'bin', 'hook.sh'), text);
+    };
+    const runHook = extra => run(['--data', hookData, ...extra], hookHome);
+    putHook('#!/bin/sh\necho hook v1\n');
+    r = runHook(['--skip-plugins', '--layer']);
+    assert.equal(r.status, 0, r.stderr);
+    const hookLayer = realpathSync(join(hookHome, '.alate', 'current'));
+    assert.equal(modeOf(hookLayer, '.omp/agent/bin/hook.sh'), 0o644, 'a fresh layer file without exec truth is created 0644');
+    chmodSync(join(hookLayer, '.omp/agent/bin/hook.sh'), 0o755);
+    putHook('#!/bin/sh\necho hook v2\n');
+    r = runHook(['--skip-plugins', '--layer']);
+    assert.equal(r.status, 0, r.stderr);
+    const nextHookLayer = realpathSync(join(hookHome, '.alate', 'current'));
+    assert.notEqual(nextHookLayer, hookLayer, 'the new layer went live');
+    assert.equal(modeOf(nextHookLayer, '.omp/agent/bin/hook.sh'), 0o755, 'the live layer counterpart mode carries into the fresh layer');
+    assert.equal(lgot(nextHookLayer, '.omp/agent/bin/hook.sh'), '#!/bin/sh\necho hook v2\n', 'the replaced bytes installed');
 
     // Every case provisions a scratch home through the installer, with an older lease,
     // an unleased stale layer, and a previous target. No case uses the machine home.
