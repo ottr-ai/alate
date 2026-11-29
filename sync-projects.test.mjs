@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fingerprint, forAll, keepTemp, safeRel } from './lib/data.mjs';
+import { fingerprint, forAll, keepTemp, safeRel, writeBaselines } from './lib/data.mjs';
 
 const tmp = mkdtempSync(join(tmpdir(), 'alate-projects-'));
 const repo = join(tmp, 'repo');
@@ -416,6 +416,22 @@ try {
     'note: nested/old.md is gone in a2; delete projects/a2/nested/old.md by hand if stale',
   ]);
   assert.match(r2.stdout, /0 added, 0 updated, 0 unchanged from /);
+
+  // writeBaselines writes through a same-dir temp file: a failed write (full disk, kill
+  // mid-write) must leave the previous record intact. Inject the failure as a directory
+  // occupying the temp path; an in-place write would truncate the record instead.
+  mkdirSync(join(tmp, 'wb', '.alate'), { recursive: true });
+  const wbState = join(tmp, 'wb', '.alate', 'captured-projects.json');
+  const oldRecord = { 'zeta/AGENTS.md': fingerprint('zeta/AGENTS.md', Buffer.from('z\n')), 'alpha/AGENTS.md': fingerprint('alpha/AGENTS.md', Buffer.from('a\n')) };
+  const oldBytes = JSON.stringify(oldRecord, null, 2) + '\n';
+  writeFileSync(wbState, oldBytes);
+  mkdirSync(`${wbState}.${process.pid}.tmp`, { recursive: true });
+  assert.throws(() => writeBaselines(wbState, { 'alpha/AGENTS.md': fingerprint('alpha/AGENTS.md', Buffer.from('a2\n')) }));
+  assert.equal(readFileSync(wbState, 'utf8'), oldBytes, 'a failed write must keep the old record');
+  rmSync(`${wbState}.${process.pid}.tmp`, { recursive: true });
+  writeBaselines(wbState, { 'b/AGENTS.md': 'bb', 'a/CLAUDE.md': 'aa' });
+  assert.deepEqual(JSON.parse(readFileSync(wbState, 'utf8')), { 'a/CLAUDE.md': 'aa', 'b/AGENTS.md': 'bb' });
+  assert.ok(!existsSync(`${wbState}.${process.pid}.tmp`), 'a successful write leaves no temp residue');
 
   console.log('sync-projects.mjs ok');
 } finally {
