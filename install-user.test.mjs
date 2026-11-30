@@ -5156,6 +5156,120 @@ exit 0
     assert.ok(!existsSync(join(lpHome, '.omp/agent/skills/losable')), 'the rejected skill left the home');
     assert.equal(lp.results.lostSkills, 1, `the deleted skill counts although a later step failed: ${lp.res.stdout}`);
     writeStub(0);
+
+    // ALAT-269 send-back 2. Bug class: the lost-skill count came from a run-internal proxy
+    // (the new record, skill roots spelled out by hand, read at one point of the run)
+    // instead of from the outcome on disk. The count now judges the disk in `finally`.
+    // eioHook: a preload that makes the record write (an O_WRONLY open of
+    // .alate/installed.json) fail with EIO, after the deletions already ran.
+    const eioHook = join(tmp, 'record-eio-hook.mjs');
+    writeFileSync(eioHook, [
+      "import fs from 'node:fs';",
+      "import { syncBuiltinESMExports } from 'node:module';",
+      'const open = fs.openSync;',
+      "fs.openSync = (p, flags, ...rest) => { if (String(p).endsWith('/.alate/installed.json') && typeof flags === 'number' && (flags & fs.constants.O_WRONLY)) throw Object.assign(new Error('EIO: injected record write failure'), { code: 'EIO' }); return open(p, flags, ...rest); };",
+      'syncBuiltinESMExports();',
+      '',
+    ].join('\n'));
+    /** @param {string} dataDir @param {string} h @param {string[]} extra @param {{ eio?: boolean, bunExit?: number }} [opts] */
+    const lossRun = (dataDir, h, extra, opts = {}) => {
+      rmSync(lkResults, { force: true });
+      writeFileSync(lpBunExit, `${opts.bunExit ?? 0}\n`);
+      const env = { ...lkEnv(lkResults), PATH: `${stubDir}${delimiter}${lpBunDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_BIN: '' };
+      const preload = opts.eio ? [`--import=${pathToFileURL(eioHook).href}`] : [];
+      const res = spawnSync(process.execPath, [...preload, join(scriptDir, 'install-user.mjs'), '--home', h, '--data', dataDir, ...extra], { encoding: 'utf8', env: sandbox(env) });
+      return { res, results: JSON.parse(readFileSync(lkResults, 'utf8')) };
+    };
+    writeStub(0, pinStub);
+
+    // Blocker 1 (source-path-escape): the baseline of a skill an earlier gate rejects is a
+    // symlink to a file outside the data repo. Its text must never reach a message.
+    {
+      const sData = join(tmpReal, 'data-baseline-link');
+      const sSkill = join(sData, 'user/omp/agent/skills/linked');
+      mkdirSync(sSkill, { recursive: true });
+      writeFileSync(join(sSkill, 'SKILL.md'), skillText('linked', 'x\u200b\n'));
+      const outside = join(tmpReal, 'outside-secret.yaml');
+      writeFileSync(outside, 'version: 2\nscanner_version: 7.7.7-outside-secret\n');
+      symlinkSync(outside, join(sSkill, '.skillspector-baseline.yaml'));
+      const sHome = join(tmpReal, 'home-baseline-link');
+      mkdirSync(sHome, { recursive: true });
+      const { res } = lossRun(sData, sHome, ['--skip-plugins']);
+      assert.ok(!`${res.stdout}${res.stderr}`.includes('7.7.7-outside-secret'), `an outside file's text never reaches a message: ${res.stderr}`);
+      assert.doesNotMatch(res.stderr, /lockstep/, 'a baseline the read guard refuses is not compared');
+    }
+
+    // Blocker 2 (lost-skill-count): a skill under a root no list names (pi/agent/skills)
+    // installs, then fails its content gate: the loss counts.
+    {
+      const pData = join(tmpReal, 'data-pi-root');
+      const pSkill = join(pData, 'user/pi/agent/skills/pi-skill');
+      mkdirSync(pSkill, { recursive: true });
+      writeFileSync(join(pSkill, 'SKILL.md'), skillText('pi-skill'));
+      const pHome = join(tmpReal, 'home-pi-root');
+      mkdirSync(pHome, { recursive: true });
+      let p = lossRun(pData, pHome, ['--skip-plugins']);
+      assert.equal(p.res.status, 0, p.res.stderr);
+      assert.ok(existsSync(join(pHome, '.pi/agent/skills/pi-skill/SKILL.md')), 'the pi-root skill installed');
+      writeFileSync(join(pSkill, 'SKILL.md'), skillText('pi-skill', 'x\u200b\n'));
+      p = lossRun(pData, pHome, ['--skip-plugins']);
+      assert.ok(!existsSync(join(pHome, '.pi/agent/skills/pi-skill')), 'the rejected pi-root skill left the home');
+      assert.equal(p.results.lostSkills, 1, `the lost pi-root skill counts: ${p.res.stdout}`);
+    }
+
+    // Blocker 3 (lost-skill-count): in place, the deletion runs, then the record write fails
+    // with EIO. The run is fatal, and the loss still counts.
+    {
+      const eData = join(tmpReal, 'data-record-eio');
+      const eSkill = join(eData, 'user/omp/agent/skills/eio-skill');
+      mkdirSync(eSkill, { recursive: true });
+      writeFileSync(join(eSkill, 'SKILL.md'), skillText('eio-skill'));
+      const eHome = join(tmpReal, 'home-record-eio');
+      mkdirSync(eHome, { recursive: true });
+      let e = lossRun(eData, eHome, ['--skip-plugins']);
+      assert.equal(e.res.status, 0, e.res.stderr);
+      writeFileSync(join(eSkill, 'SKILL.md'), skillText('eio-skill', 'x\u200b\n'));
+      e = lossRun(eData, eHome, ['--skip-plugins'], { eio: true });
+      assert.match(e.res.stderr, /EIO: injected record write failure/, 'the hook fired on the record write');
+      assert.equal(e.results.fatal, true);
+      assert.ok(!existsSync(join(eHome, '.omp/agent/skills/eio-skill')), 'the deletion ran before the failed write');
+      assert.equal(e.results.lostSkills, 1, `the loss counts although the record write failed: ${e.res.stdout}`);
+    }
+
+    // The class: whatever the skill root and whatever step fails, lostSkills equals the
+    // number of previously installed, now failed skills whose files are gone from the root
+    // turns read after the run (the oracle reads the disk, never the run's own record).
+    {
+      const roots = ['omp/agent/skills', 'omp/agent/managed-skills', 'agents/skills', 'pi/agent/skills'];
+      for (const mode of [[], ['--layer']]) {
+        for (const failure of ['none', 'record-eio', 'plugins']) {
+          const label = `${mode.length ? 'layer' : 'inplace'}-${failure}`;
+          const cData = join(tmpReal, `data-class-${label}`);
+          const cHome = join(tmpReal, `home-class-${label}`);
+          mkdirSync(cHome, { recursive: true });
+          mkdirSync(join(cData, 'user/omp/plugins'), { recursive: true });
+          mkdirSync(join(cData, 'user/omp/agent'), { recursive: true });
+          writeFileSync(join(cData, 'user/omp/agent/config.yml'), 'modelRoles:\n  default: zai/glm\n');
+          writeFileSync(join(cData, 'user/omp/plugins/package.json'), '{"dependencies":{}}\n');
+          writeFileSync(join(cData, 'user/omp/plugins/bun.lock'), '{}\n');
+          const skillRels = roots.map((root, i) => `${root}/class-${i}`);
+          for (const [i, rel] of skillRels.entries()) {
+            mkdirSync(join(cData, 'user', rel), { recursive: true });
+            writeFileSync(join(cData, 'user', rel, 'SKILL.md'), skillText(`class-${i}`));
+          }
+          let c = lossRun(cData, cHome, mode);
+          assert.equal(c.res.status, 0, `${label}: the clean run passes: ${c.res.stderr}`);
+          for (const [i, rel] of skillRels.entries()) writeFileSync(join(cData, 'user', rel, 'SKILL.md'), skillText(`class-${i}`, 'x\u200b\n'));
+          c = lossRun(cData, cHome, mode, { eio: failure === 'record-eio', bunExit: failure === 'plugins' ? 1 : 0 });
+          assert.equal(c.res.status, 1, `${label}: the rejections fail the run`);
+          const live = mode.length ? realpathSync(join(cHome, '.alate', 'current')) : cHome;
+          const gone = skillRels.filter(rel => !existsSync(join(live, `.${rel}`))).length;
+          assert.equal(c.results.lostSkills, gone, `${label}: lostSkills matches the disk (${gone} gone): ${c.res.stdout}`);
+          if (!mode.length) assert.equal(gone, roots.length, `${label}: in place every rejected skill left the home`);
+        }
+      }
+    }
+    writeStub(0);
   }
 
   console.log('install-user.mjs ok');

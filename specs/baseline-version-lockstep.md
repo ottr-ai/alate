@@ -24,6 +24,10 @@ reverted the pin (b288925) on 2026-11-29.
   lockstep.
 - The value is the first top-level `scanner_version:` line, with optional quotes. A
   baseline without that line has no version to compare and is not checked.
+- The read stays inside the skill folder. It goes through the machine-read guard
+  (`readMachineFile`): a baseline that is a symlink, a hard link, or a special file is
+  never opened, so no text of a file outside the data repo can reach a message. Such a
+  baseline is not compared, like an unreadable one.
 - When one or more values differ from the pin (`SKILLSPECTOR_REF` without its `v`),
   the run refuses as a whole (`fatal: true`, exit 1, nothing written, no scan, no
   scanner probe). The message names the pin, each differing baseline version, up to
@@ -67,17 +71,21 @@ Lockstep rule: `SKILLSPECTOR_REF` in alate (`install-user.mjs`, `Dockerfile`,
 ### 3. Lost-skill count (results file, server, dashboard)
 
 - install-user writes a top-level `lostSkills` number into its results file
-  (`ALATE_PROVISION_RESULTS`), on every run. A skill counts as lost when its item
-  failed in this run (`rejected`, `no-origin`, or `inconclusive`), the previous install
-  record held at least one file of the skill, and the new record holds none. A record
-  file maps to its skill item key like the results do: a per-project bundle file
-  (`ottr/project-skills/<project>/<skill>/`) counts under its snapshot skill.
-  The previous record is the live layer's record in layer mode and the home record in
-  in-place mode.
-- The count follows the loss on disk. In-place mode counts after the deletions and the
-  record write, so a later failure (for example a failed plugin install, `fatal: true`)
-  still reports the loss. Layer mode counts at the switch: a layer that never goes live
-  loses nothing. A refusal before any write reports `0`.
+  (`ALATE_PROVISION_RESULTS`), on every run.
+- The count reads the outcome on disk, never a run-internal proxy such as the new
+  record. A skill counts as lost when all of these hold:
+  - its item failed in this run (`rejected`, `no-origin`, or `inconclusive`);
+  - the previous record held at least one file of the skill (the live layer's record
+    in layer mode, the home record in in-place mode);
+  - after the run, none of those files is present in the root that turns read: the
+    home in in-place mode; in layer mode the new layer when the switch happened, else
+    the previous root.
+- The item key is the skill's identity, whatever skill root holds it. The skill's
+  files are the record files under the key's own path, plus its per-project bundle
+  copies (`ottr/project-skills/<project>/<skill>/`). No list of skill roots is involved.
+- The count runs in the `finally` step of the script. A failure at any step (the record
+  write, the plugin install, the switch) still reports the loss that reached the disk.
+  A refusal before any write reports `0`, because nothing on disk changed.
 - A skill that the snapshot no longer ships is a deliberate drop, not a loss: it has
   no failed item, so it never counts.
 - `server.ts` stores `lostSkills` on `dashState.provision` as the sum of the valid

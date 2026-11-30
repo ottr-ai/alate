@@ -562,13 +562,18 @@ const SHIPPED_BASELINE = '.skillspector-baseline.yaml';
 // The scanner_version a shipped baseline names (specs/baseline-version-lockstep.md): the
 // first top-level `scanner_version:` line, quotes and a trailing comment stripped. A v2
 // fingerprint binds that version, so a baseline written by another scanner suppresses
-// nothing. No file, no line, or an empty value: null, nothing to compare. An unreadable
-// file is null too: the hash and scan gates report it for the skill.
+// nothing. No file, no line, or an empty value: null, nothing to compare. The read is
+// contained in the skill folder: a symlink, a hard link, a special file, or any other
+// alias (readMachineFile's guard, before the open) is never followed, so no outside
+// file's text can reach a message; such a baseline, like an unreadable one, is null,
+// and the hash and scan gates report it for the skill.
 /** @param {string} dir @returns {string | null} */
 const baselineScannerVersion = dir => {
   let text;
   try {
-    text = readFileSync(join(dir, SHIPPED_BASELINE), 'utf8');
+    const bytes = readMachineFile(dir, join(dir, SHIPPED_BASELINE));
+    if (bytes === null) return null;
+    text = bytes.toString('utf8');
   } catch {
     return null;
   }
@@ -1197,6 +1202,10 @@ let error = null;
 let nestedFailed = false;
 // Skills this run lost against the previous record; the results file always carries it.
 let lostSkills = 0;
+// Counts this run's lost skills from the disk outcome; set once the run can write. The
+// results file asks it in `finally`, whatever step failed.
+/** @type {() => string[]} */
+let lostSkillKeys = () => [];
 // A failed item's report is diagnostics with a bound, like every stored report.
 /** @param {string} report @returns {string} */
 const capReport = report => report.length > 4000 ? `${report.slice(0, 4000)}…` : report;
@@ -2379,6 +2388,36 @@ try {
   // rename deletes the fresh layer and leaves current — and with it every running turn —
   // untouched; the switch itself is one atomic rename.
   let switched = false;
+  // Lost skills (specs/baseline-version-lockstep.md), judged from the outcome on disk, never
+  // from a run-internal proxy: a failed skill item whose previous record held files and
+  // whose every one of those files is gone from the root turns read after the run. The
+  // item key is the skill's identity, whatever root holds it: its files are the record
+  // rels under the key's own path, plus the per-project bundle copies of the skill. The
+  // check runs in `finally`, so a failure at any later step (deletions done, record write,
+  // plugins, switch) still reports what the home lost; a layer that never went live
+  // leaves the previous root in place, so it loses nothing. A skill the snapshot dropped
+  // has no failed item, so a deliberate drop never counts.
+  lostSkillKeys = () => {
+    const liveRoot = !layerMode ? writeRoot : switched ? /** @type {string} */ (newLayerDir) : migratingHome ? layerHome : readRoot;
+    const previous = Object.entries(last).filter(([, fp]) => typeof fp === 'string').map(([rel]) => rel);
+    /** @param {string} rel @returns {boolean} */
+    const present = rel => {
+      try { return lstatSync(join(liveRoot, `.${rel}`), { throwIfNoEntry: false }) !== undefined; } catch { return false; }
+    };
+    const failedKeys = new Set(items.filter(i => i.status === 'rejected' || i.status === 'no-origin' || i.status === 'inconclusive').map(i => i.item));
+    return [...failedKeys].filter(key => {
+      if (!key.startsWith('user/')) return false;
+      const own = `${key.slice('user/'.length)}/`;
+      const name = basename(key);
+      /** @param {string} rel @returns {boolean} */
+      const bundleCopy = rel => {
+        const bundle = /^ottr\/project-skills\/[^/]+\/([^/]+)\//.exec(rel);
+        return bundle !== null && bundle[1] === name && `user/${skillNameItem.get(name) ?? ''}` === key;
+      };
+      const owned = previous.filter(rel => rel.startsWith(own) || bundleCopy(rel));
+      return owned.length > 0 && !owned.some(present);
+    }).sort();
+  };
   let layerCreated = false;
   /** @type {{ dir: string, id: string } | null} */
   let layerPin = null;
@@ -2587,31 +2626,6 @@ try {
     // A fresh layer never holds its record yet: O_EXCL refuses one planted there.
     writeFileInside(layerHome, manifest, `${JSON.stringify(current, null, 2)}\n`, layerMode, layerPin);
 
-    // Lost skills (specs/baseline-version-lockstep.md): a failed skill item that held at
-    // least one file in the previous record (the live layer's in layer mode, the home's in
-    // place) and holds none in the new one. A record rel maps to its skill item key the way
-    // the results do, so a per-project bundle rel counts under its snapshot skill. A skill
-    // the snapshot dropped has no failed item, so a deliberate drop never counts. The loss
-    // is real once it reaches the home: in place the deletions above already ran, so it
-    // counts now even when a later step fails; a layer loses nothing until it goes live, so
-    // layer mode counts at the switch.
-    /** @param {string} rel @returns {string | null} */
-    const relSkillItem = rel => {
-      const root = /^((?:omp\/agent\/(?:skills|managed-skills)|agents\/skills)\/[^/]+)\//.exec(rel);
-      if (root) return `user/${root[1]}`;
-      const bundle = /^(ottr\/project-skills\/[^/]+\/([^/]+))\//.exec(rel);
-      return bundle ? `user/${skillNameItem.get(bundle[2]) ?? bundle[1]}` : null;
-    };
-    const hadItems = new Set(Object.entries(last).filter(([, fp]) => typeof fp === 'string').map(([rel]) => relSkillItem(rel)));
-    const hasItems = new Set(Object.keys(current).map(relSkillItem));
-    const lostKeys = [...new Set(items.filter(i => i.status === 'rejected' || i.status === 'no-origin' || i.status === 'inconclusive').map(i => i.item))]
-      .filter(key => hadItems.has(key) && !hasItems.has(key)).sort();
-    const countLost = () => {
-      lostSkills = lostKeys.length;
-      if (lostSkills > 0) console.log(`${lostSkills} skill(s) lost against the previous ${layerMode ? 'layer' : 'install'}: ${lostKeys.join(', ')}`);
-    };
-    if (!layerMode) countLost();
-
     let pluginsStatus = /** @type {'installed' | 'unchanged' | null} */ (null);
     const pluginsInSnapshot = existsSync(join(userRoot, 'omp', 'plugins', 'package.json'));
     if (!skipPlugins && pluginsInSnapshot) {
@@ -2705,7 +2719,6 @@ try {
       renameSync(tmpLink, currentLink);
       switched = true;
       console.log(`switched ${currentLink} -> ${newLayerDir}`);
-      countLost();
       // Clean-up keeps the live layer, the one before it, the new one, and anything a pinned
       // turn holds (in-use.json; absent means no runner has pinned a layer yet). An unreadable
       // or unusable record stops deletion: safety over disk space. Keep entries are layer ids, never full
@@ -2824,7 +2837,11 @@ try {
   process.exitCode = 1; // not process.exit: finally below must still remove a cloned temp dir
 } finally {
   // The server's per-item results, whatever the run's outcome; a refusal carries
-  // fatal: true and the items the gates judged before it.
+  // fatal: true and the items the gates judged before it. The lost-skill count reads the
+  // disk after every step, failed ones included.
+  const lostKeys = lostSkillKeys();
+  lostSkills = lostKeys.length;
+  if (lostSkills > 0) console.log(`${lostSkills} skill(s) lost against the previous ${layerMode ? 'layer' : 'install'}: ${lostKeys.join(', ')}`);
   if (process.env[PROVISION_ENV]) writeProvisionResults(/** @type {string} */ (process.env[PROVISION_ENV]), { fatal, error, items, lostSkills });
   cleanupData(data);
 }
