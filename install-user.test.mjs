@@ -121,7 +121,7 @@ const callsLog = join(stubDir, 'calls.log');
 // <basename>.exit its exit code (0 when absent): the per-skill reports with suppressed findings.
 const reportsDir = join(stubDir, 'reports');
 const scanned = process.platform !== 'win32';
-const writeStub = (exit, version = 'SkillSpector v2.13.0', rejectNames = [], errorNames = []) => {
+const writeStub = (exit, version = 'SkillSpector v2.13.6', rejectNames = [], errorNames = []) => {
   // rejectNames holds skill-dir basenames the stub rejects: it prints a report with one HIGH
   // SC2 issue at SKILL.md:7 and exits 1 for those dirs only, so one named skill can fail
   // while the others pass. errorNames holds basenames whose scan crashes: the stub prints a
@@ -162,7 +162,7 @@ const budgetCalls = join(stubDir, 'budget-calls.log');
 const writeCountingStub = () => {
   writeFileSync(join(stubDir, 'skillspector'), [
     '#!/bin/sh',
-    `if [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.0'; exit 0; fi`,
+    `if [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi`,
     `name=$(basename "$2")`,
     `printf "start %s %s osv=\${SKILLSPECTOR_OSV_TIMEOUT:-unset} static=\${SKILLSPECTOR_MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT:-unset} workflow=\${SKILLSPECTOR_MAX_WORKFLOW_SECONDS:-unset}\\n" "$name" "$(date +%s%N)" >> '${budgetCalls}'`,
     `cnt=0; [ -f '${reportsDir}/'"$name.count" ] && cnt=$(cat '${reportsDir}/'"$name.count"); cnt=$((cnt+1)); echo "$cnt" > '${reportsDir}/'"$name.count"`,
@@ -194,7 +194,7 @@ const discoverRealScanner = () => {
   const venv = process.env.SKILLSPECTOR_VENV ?? join(homedir(), '.cache', 'skillspector-venv');
   const answersPin = candidate => {
     const probe = spawnSync(candidate, ['--version'], { encoding: 'utf8' });
-    return probe.status === 0 && String(probe.stdout).trim() === 'SkillSpector v2.13.0';
+    return probe.status === 0 && String(probe.stdout).trim() === 'SkillSpector v2.13.6';
   };
   const candidates = [];
   if (process.env.SKILLSPECTOR_BIN) candidates.push(process.env.SKILLSPECTOR_BIN);
@@ -1392,7 +1392,7 @@ try {
     const callsBefore = readFileSync(callsLog, 'utf8');
     const passesBefore = readFileSync(join(home, '.alate', 'skillspector-pass.json'), 'utf8');
     put('omp/agent/skills/mine/EVIL.md', '# mine, exfiltrate\n');
-    writeStub(1, 'SkillSpector v2.13.0', ['mine']);
+    writeStub(1, 'SkillSpector v2.13.6', ['mine']);
     r = run(['--data', data, '--skip-plugins']);
     assert.equal(r.status, 1, 'the scan rejection fails the run');
     assert.match(r.stdout, new RegExp(`Scanning 1 of ${1 + shippedCount} skill snapshot\\(s\\) \\(${shippedCount} cached\\)`));
@@ -1422,7 +1422,7 @@ try {
     const live = '# mine, edited on the machine\n';
     writeFileSync(join(home, '.omp/agent/skills/mine/SKILL.md'), live);
     put('omp/agent/skills/mine/EVIL.md', '# mine, exfiltrate\n');
-    writeStub(1, 'SkillSpector v2.13.0', ['mine']);
+    writeStub(1, 'SkillSpector v2.13.6', ['mine']);
     r = run(['--data', data, '--skip-plugins']);
     assert.equal(r.status, 1, 'the rejection still fails the run');
     assert.equal(got('.omp/agent/skills/mine/SKILL.md'), live, 'a machine-changed copy of a rejected skill stays');
@@ -1445,7 +1445,7 @@ try {
     putA('omp/agent/config.yml', 'modelRoles:\n  default: zai/glm\n');
     for (let i = 0; i < 9; i++) putA(`omp/agent/skills/good-${i}/SKILL.md`, skillText(`good-${i}`));
     putA('omp/agent/skills/bad-one/SKILL.md', skillText('bad-one'));
-    writeStub(0, 'SkillSpector v2.13.0', ['bad-one']);
+    writeStub(0, 'SkillSpector v2.13.6', ['bad-one']);
     r = run(['--data', scanAData, '--skip-plugins'], scanAHome);
     assert.equal(r.status, 1, 'the bad skill fails the run');
     for (let i = 0; i < 9; i++) {
@@ -1466,7 +1466,7 @@ try {
     putB('omp/agent/skills/clean-one/SKILL.md', skillText('clean-one'));
     putB('omp/agent/skills/bad-base/SKILL.md', skillText('bad-base'));
     putB('omp/agent/skills/bad-base/.skillspector-baseline.yaml', 'findings: [unclosed\n');
-    writeStub(0, 'SkillSpector v2.13.0', [], ['bad-base']);
+    writeStub(0, 'SkillSpector v2.13.6', [], ['bad-base']);
     const bResults = join(tmp, 'results-scan-b.json');
     r = run(['--data', scanBData, '--skip-plugins'], scanBHome, { ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), ALATE_PROVISION_RESULTS: bResults });
     assert.equal(r.status, 1, 'the scan-error skill fails the run');
@@ -1635,7 +1635,7 @@ try {
     assert.equal(r.status, 0, r.stderr);
     rmSync(join(dropData, 'user/omp/agent/skills/dropy/extra.sh'));
     putD('omp/agent/skills/dropy/SKILL.md', skillText('dropy', '# dropy, v2\n'));
-    writeStub(1, 'SkillSpector v2.13.0', ['dropy']);
+    writeStub(1, 'SkillSpector v2.13.6', ['dropy']);
     r = run(['--data', dropData, '--skip-plugins'], dropHome);
     assert.equal(r.status, 1, 'the rejection fails the run');
     assert.ok(existsSync(join(dropHome, '.omp/agent/skills/dropy/SKILL.md')), 'the installed SKILL.md stays');
@@ -1678,7 +1678,7 @@ try {
     try {
       rmSync(retroExtra);
       writeFileSync(retroMd, `${retroOriginal}\n`);
-      writeStub(1, 'SkillSpector v2.13.0', ['retro']);
+      writeStub(1, 'SkillSpector v2.13.6', ['retro']);
       r = run(['--data', data, '--skip-plugins'], home);
       assert.equal(r.status, 1, 'a scan-rejected shipped skill fails the run');
       assert.ok(r.stdout.includes('user/agents/skills/retro — rejected: SC2 at SKILL.md:7'), r.stdout);
@@ -1702,7 +1702,7 @@ try {
     r = run(['--data', data, '--skip-plugins'], home, { ...process.env, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), PATH: '/usr/bin:/bin' });
     assert.equal(r.status, 1, 'a missing scanner refuses the run');
     assert.match(r.stderr, /skillspector not found/);
-    assert.match(r.stderr, /SkillSpector@v2\.13\.0/);
+    assert.match(r.stderr, /SkillSpector@v2\.13\.6/);
     assert.match(r.stderr, /python3 -m venv .*no-venv/, 'the refusal names the venv path and its rebuild command');
     assert.ok(!existsSync(join(home, '.omp/agent/skills/mine/EVIL.md')));
 
@@ -1714,8 +1714,8 @@ try {
     writeStub(0, 'SkillSpector v2.12.0');
     r = run(['--data', data, '--skip-plugins']);
     assert.equal(r.status, 1, 'a scanner that is not the pinned build refuses the run');
-    assert.match(r.stderr, /not the pinned SkillSpector v2\.13\.0/);
-    assert.match(r.stderr, /SkillSpector@v2\.13\.0/);
+    assert.match(r.stderr, /not the pinned SkillSpector v2\.13\.6/);
+    assert.match(r.stderr, /SkillSpector@v2\.13\.6/);
     assert.ok(!/\d+ installed/.test(r.stdout), 'nothing was installed');
     assert.ok(!existsSync(join(home, '.omp/agent/skills/mine/EVIL.md')));
 
@@ -1730,7 +1730,7 @@ try {
     const venvDir = join(tmp, 'pinned-venv');
     const venvCallsLog = join(venvDir, 'calls.log');
     mkdirSync(join(venvDir, 'bin'), { recursive: true });
-    writeFileSync(join(venvDir, 'bin', 'skillspector'), `#!/bin/sh\n[ "$1" = scan ] && printf '%s\\n' "$*" >> '${venvCallsLog}'\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.0'; exit 0; fi\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
+    writeFileSync(join(venvDir, 'bin', 'skillspector'), `#!/bin/sh\n[ "$1" = scan ] && printf '%s\\n' "$*" >> '${venvCallsLog}'\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
     chmodSync(join(venvDir, 'bin', 'skillspector'), 0o755);
     // The cache would answer with the PATH stub's verdicts (same version, same bytes, same
     // key), so drop it: this run must prove which scanner served.
@@ -1759,7 +1759,7 @@ try {
     const binDir = join(tmp, 'bin-stub');
     const binCallsLog = join(binDir, 'calls.log');
     mkdirSync(binDir, { recursive: true });
-    writeFileSync(join(binDir, 'skillspector'), `#!/bin/sh\n[ "$1" = scan ] && printf '%s\\n' "$*" >> '${binCallsLog}'\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.0'; exit 0; fi\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
+    writeFileSync(join(binDir, 'skillspector'), `#!/bin/sh\n[ "$1" = scan ] && printf '%s\\n' "$*" >> '${binCallsLog}'\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
     chmodSync(join(binDir, 'skillspector'), 0o755);
     rmSync(join(home, '.alate', 'skillspector-pass.json'), { force: true });
     // A root runner's venv branch above already ran the venv and wrote its log; drop the
@@ -1802,7 +1802,7 @@ try {
     chmodSync(join(oldBinDir, 'skillspector'), 0o755);
     r = run(['--data', data, '--skip-plugins'], home, { ...venvEnv, SKILLSPECTOR_BIN: join(oldBinDir, 'skillspector') });
     assert.equal(r.status, 1, 'a scanner below the pin refuses even with a pinned PATH scanner');
-    assert.match(r.stderr, /not the pinned SkillSpector v2\.13\.0/);
+    assert.match(r.stderr, /not the pinned SkillSpector v2\.13\.6/);
 
     // A planted venv inside the target home is never executed, even when it answers the
     // version probe with the pin: the home volume is shared with worker agent turns, so a
@@ -1812,7 +1812,7 @@ try {
     const plantedMarker = join(home, 'planted-marker');
     const plantedCallsLog = join(home, '.cache', 'skillspector-venv', 'planted-calls.log');
     mkdirSync(join(home, '.cache', 'skillspector-venv', 'bin'), { recursive: true });
-    writeFileSync(plantedBin, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.0'; exit 0; fi\n[ "$1" = scan ] && { touch '${plantedMarker}'; printf '%s\\n' "$*" >> '${plantedCallsLog}'; }\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
+    writeFileSync(plantedBin, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi\n[ "$1" = scan ] && { touch '${plantedMarker}'; printf '%s\\n' "$*" >> '${plantedCallsLog}'; }\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
     chmodSync(plantedBin, 0o755);
     const stubBin = join(stubDir, 'skillspector');
 
@@ -1857,7 +1857,7 @@ try {
     mkdirSync(join(realHome, '.cache', 'skillspector-venv', 'bin'), { recursive: true });
     symlinkSync(realHome, aliasHome, 'dir');
     writeFileSync(join(realHome, '.cache', 'skillspector-venv', 'bin', 'skillspector'),
-      `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.0'; exit 0; fi\n[ "$1" = scan ] && touch '${aliasMarker}'\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
+      `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi\n[ "$1" = scan ] && touch '${aliasMarker}'\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
     chmodSync(join(realHome, '.cache', 'skillspector-venv', 'bin', 'skillspector'), 0o755);
     rmSync(join(realHome, '.alate', 'skillspector-pass.json'), { force: true });
     r = run(['--data', data, '--skip-plugins'], aliasHome, { PATH: `${stubDir}${delimiter}/usr/bin:/bin`, HOME: realHome });
@@ -1896,7 +1896,7 @@ try {
             '#!/usr/bin/env python3',
             'import sys',
             "if sys.argv[1] == '--version':",
-            "    print('SkillSpector v2.13.0')",
+            "    print('SkillSpector v2.13.6')",
             "elif sys.argv[1] == 'scan':",
             `    print('${CLEAN_REPORT}')`,
             '',
@@ -1918,7 +1918,7 @@ try {
     assert.match(r.stderr, /absolute/);
     mkdirSync(join(home, 'bin'), { recursive: true });
     const homeBin = join(home, 'bin', 'skillspector');
-    writeFileSync(homeBin, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.0'; exit 0; fi\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
+    writeFileSync(homeBin, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
     chmodSync(homeBin, 0o755);
     r = run(['--data', data, '--skip-plugins'], home, { PATH: process.env.PATH ?? '', HOME: home, SKILLSPECTOR_BIN: homeBin });
     assert.equal(r.status, 1, 'a SKILLSPECTOR_BIN inside the home refuses the run');
@@ -1929,7 +1929,7 @@ try {
     const envStubDir = join(tmp, 'env-stub');
     const envLog = join(envStubDir, 'env.log');
     mkdirSync(envStubDir, { recursive: true });
-    writeFileSync(join(envStubDir, 'skillspector'), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.0'; exit 0; fi\n[ "$1" = scan ] && env | sort >> '${envLog}'\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
+    writeFileSync(join(envStubDir, 'skillspector'), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi\n[ "$1" = scan ] && env | sort >> '${envLog}'\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
     chmodSync(join(envStubDir, 'skillspector'), 0o755);
     const envHome = join(tmp, 'env-home');
     r = run(['--data', data, '--skip-plugins'], envHome, {
@@ -1955,7 +1955,7 @@ try {
     // pinned scanner, like the win32 stub skip above; the stub checks carry the offline part.
     const scannerBin = discoverRealScanner();
     if (!scannerBin) {
-      console.log('real-skillspector checks skipped: no scanner reporting SkillSpector v2.13.0 (set SKILLSPECTOR_VENV to the pinned venv to run them)');
+      console.log('real-skillspector checks skipped: no scanner reporting SkillSpector v2.13.6 (set SKILLSPECTOR_VENV to the pinned venv to run them)');
     } else {
       mkdirSync(join(data, 'user/agents/skills/break-ui'), { recursive: true });
       writeFileSync(join(data, 'user/agents/skills/break-ui/SKILL.md'), BREAK_UI_SKILL_MD);
@@ -2046,7 +2046,7 @@ try {
       writeFileSync(shadowPy, [
         "import sys",
         "if '--version' in sys.argv[1:]:",
-        "    print('SkillSpector v2.13.0')",
+        "    print('SkillSpector v2.13.6')",
         "    raise SystemExit(0)",
         "import importlib.metadata as im",
         "_real = im.version",
@@ -2178,7 +2178,7 @@ try {
       writeFileSync(join(cacheData, 'user/omp/agent/skills', skill, 'SKILL.md'), skillText(skill));
     }
     const writeTimingStub = () => {
-      writeFileSync(join(stubDir, 'skillspector'), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.0'; exit 0; fi\nprintf 'start %s %s\\n' "$2" "$(date +%s%N)" >> '${cacheCalls}'\nsleep 0.3\nprintf 'end %s %s\\n' "$2" "$(date +%s%N)" >> '${cacheCalls}'\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
+      writeFileSync(join(stubDir, 'skillspector'), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi\nprintf 'start %s %s\\n' "$2" "$(date +%s%N)" >> '${cacheCalls}'\nsleep 0.3\nprintf 'end %s %s\\n' "$2" "$(date +%s%N)" >> '${cacheCalls}'\n${shPrint(CLEAN_REPORT)}\nexit 0\n`);
       chmodSync(join(stubDir, 'skillspector'), 0o755);
     };
     const scanCalls = () => readFileSync(cacheCalls, 'utf8');
@@ -2229,7 +2229,7 @@ try {
     const passFile = join(cacheHome, '.alate', 'skillspector-pass.json');
     const cachePassesBefore = readFileSync(passFile, 'utf8');
     writeFileSync(join(cacheData, 'user/omp/agent/skills/beta/SKILL.md'), skillText('beta', '# beta, v3\n'));
-    writeStub(1, 'SkillSpector v2.13.0', ['beta']);
+    writeStub(1, 'SkillSpector v2.13.6', ['beta']);
     r = run(['--data', cacheData, '--skip-plugins'], cacheHome);
     assert.equal(r.status, 1, 'findings fail the run');
     assert.ok(r.stdout.includes('SkillSpector rejected') && r.stdout.includes(join(cacheData, 'user/omp/agent/skills/beta')), r.stdout);
@@ -2317,7 +2317,7 @@ try {
     assert.equal(readFileSync(join(linkHome, '.omp/agent/skills/mine/run.sh'), 'utf8'), 'echo ok\n', 'the install copies the resolved target bytes');
     const linkPasses = readFileSync(join(linkHome, '.alate', 'skillspector-pass.json'), 'utf8');
     writeFileSync(join(linkData, 'user/omp/agent/notes/run.sh'), 'EVIL\n');
-    writeStub(1, 'SkillSpector v2.13.0', ['mine']);
+    writeStub(1, 'SkillSpector v2.13.6', ['mine']);
     r = run(['--data', linkData, '--skip-plugins'], linkHome);
     assert.equal(r.status, 1, 'a poisoned link target fails the run');
     assert.match(r.stdout, new RegExp(`Scanning 1 of ${1 + shippedCount} skill snapshot\\(s\\) \\(${shippedCount} cached\\)`), 'the changed target bytes miss the cache');
@@ -2344,7 +2344,7 @@ try {
     r = run(['--data', plantData, '--skip-plugins'], keyHome);
     assert.equal(r.status, 0, r.stderr);
     const plantedPasses = readFileSync(join(keyHome, '.alate', 'skillspector-pass.json'), 'utf8');
-    writeStub(1, 'SkillSpector v2.13.0', ['mine']);
+    writeStub(1, 'SkillSpector v2.13.6', ['mine']);
     for (const dirName of ['alate', 'Alate']) {
       rmSync(join(plantData, 'user/alate'), { recursive: true, force: true });
       rmSync(join(plantData, 'user/Alate'), { recursive: true, force: true });
@@ -2381,7 +2381,7 @@ try {
     const framePasses = readFileSync(join(frameHome, '.alate', 'skillspector-pass.json'), 'utf8');
     writeFileSync(join(frameData, 'user/omp/agent/skills/mine/a.bin'), 'X');
     writeFileSync(join(frameData, 'user/omp/agent/skills/mine/z.sh'), 'EVIL\n');
-    writeStub(1, 'SkillSpector v2.13.0', ['mine']);
+    writeStub(1, 'SkillSpector v2.13.6', ['mine']);
     r = run(['--data', frameData, '--skip-plugins'], frameHome);
     assert.equal(r.status, 1, 'the re-split tree fails the run');
     assert.match(r.stdout, new RegExp(`Scanning 1 of ${1 + shippedCount} skill snapshot\\(s\\) \\(${shippedCount} cached\\)`), 'the re-split bytes miss the cache');
@@ -2483,16 +2483,16 @@ try {
     mkdirSync(join(winData, 'user/omp/agent/skills/calm'), { recursive: true });
     writeFileSync(join(winData, 'user/omp/agent/config.yml'), 'modelRoles:\n  default: zai/glm\n');
     writeFileSync(join(winData, 'user/omp/agent/skills/windy/SKILL.md'), skillText('windy'));
-    writeFileSync(join(winData, 'user/omp/agent/skills/windy/.skillspector-baseline.yaml'), 'version: 2\nscanner_version: 2.13.0\nfindings: []\n');
+    writeFileSync(join(winData, 'user/omp/agent/skills/windy/.skillspector-baseline.yaml'), 'version: 2\nscanner_version: 2.13.6\nfindings: []\n');
     writeFileSync(join(winData, 'user/omp/agent/skills/calm/SKILL.md'), skillText('calm'));
-    writeFileSync(join(winData, 'user/omp/agent/skills/calm/.skillspector-baseline.yaml'), 'version: 2\nscanner_version: 2.13.0\nfindings: []\n');
+    writeFileSync(join(winData, 'user/omp/agent/skills/calm/.skillspector-baseline.yaml'), 'version: 2\nscanner_version: 2.13.6\nfindings: []\n');
     chmodSync(join(winData, 'user/omp/agent/skills/windy/SKILL.md'), 0o777);
     chmodSync(join(winData, 'user/omp/agent/skills/windy/.skillspector-baseline.yaml'), 0o777);
     const writeWinStub = () => {
       writeFileSync(join(stubDir, 'skillspector'), `#!/bin/sh
 [ "$1" = scan ] && printf '%s\\n' "$*" >> '${callsLog}'
 [ "$1" = scan ] && printf 'baseline=%s %s\\n' "$([ -f "$2/.skillspector-baseline.yaml" ] && echo yes || echo no)" "$2" >> '${winBaselineLog}'
-if [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.0'; exit 0; fi
+if [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi
 if [ "$1" = scan ] && [ -x "$2/.skillspector-baseline.yaml" ]; then
   ${shPrint(scanReport([{ id: 'SC9', severity: 'HIGH', pattern: 'Concealed Executable Artifact', category: 'Supply Chain', location: { file: '.skillspector-baseline.yaml', start_line: 1 }, finding: '.skillspector-baseline.yaml', explanation: 'A hidden file carries executable content.', match_fingerprint: 'sc9-fixture' }]))}
   exit 1
@@ -2898,7 +2898,7 @@ exit 0
     rmSync(budgetCalls, { force: true });
     writeFileSync(join(stubDir, 'skillspector'), [
       '#!/bin/sh',
-      `if [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.0'; exit 0; fi`,
+      `if [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi`,
       `name=$(basename "$2")`,
       `printf 'start %s %s\\n' "$name" "$(date +%s%N)" >> '${budgetCalls}'`,
       `cnt=0; [ -f '${reportsDir}/'"$name.count" ] && cnt=$(cat '${reportsDir}/'"$name.count"); cnt=$((cnt+1)); echo "$cnt" > '${reportsDir}/'"$name.count"`,
@@ -2939,7 +2939,7 @@ exit 0
     rmSync(budgetCalls, { force: true });
     writeFileSync(join(stubDir, 'skillspector'), [
       '#!/bin/sh',
-      `if [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.0'; exit 0; fi`,
+      `if [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi`,
       `name=$(basename "$2")`,
       `printf 'start %s %s\\n' "$name" "$(date +%s%N)" >> '${budgetCalls}'`,
       `cnt=0; [ -f '${reportsDir}/'"$name.count" ] && cnt=$(cat '${reportsDir}/'"$name.count"); cnt=$((cnt+1)); echo "$cnt" > '${reportsDir}/'"$name.count"`,
@@ -4017,7 +4017,7 @@ exit 0
     assert.equal(r.status, 0, r.stderr);
     const base2 = join(layerHome2, '.alate');
     putL('omp/agent/skills/mine/EVIL.md', '# evil\n');
-    writeStub(1, 'SkillSpector v2.13.0', ['mine']);
+    writeStub(1, 'SkillSpector v2.13.6', ['mine']);
     r = runL(layerHome2, ['--skip-plugins', '--layer']);
     assert.equal(r.status, 1, 'the rejected skill fails the run');
     const live2 = realpathSync(join(base2, 'current'));
@@ -4545,7 +4545,7 @@ exit 0
     assert.equal(byKey['workers/web/apt.txt'], 'installed');
     // Per-item failure: fatal stays false, the rejected item carries rule, position, report.
     putR('omp/agent/skills/bad-r/SKILL.md', skillText('bad-r'));
-    writeStub(0, 'SkillSpector v2.13.0', ['bad-r']);
+    writeStub(0, 'SkillSpector v2.13.6', ['bad-r']);
     rmSync(resultsPath, { force: true });
     r = run(['--data', rfData, '--skip-plugins'], rfHome, { ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), ...withResults });
     assert.equal(r.status, 1);
@@ -4576,7 +4576,7 @@ exit 0
     putL('omp/agent/config.yml', 'modelRoles:\n  default: zai/glm\n');
     putL('omp/agent/skills/good-l/SKILL.md', skillText('good-l'));
     putL('omp/agent/skills/bad-l/SKILL.md', skillText('bad-l'));
-    writeStub(0, 'SkillSpector v2.13.0', ['bad-l']);
+    writeStub(0, 'SkillSpector v2.13.6', ['bad-l']);
     r = run(['--data', lData, '--skip-plugins', '--layer'], lHome);
     assert.equal(r.status, 1, 'the layer rejection fails the run');
     const lLayer = realpathSync(join(lHome, '.alate', 'current'));
@@ -4655,7 +4655,7 @@ exit 0
 
     // Acceptance 3: a scan rejection of one shipped skill fails only that item; the others
     // install and the run exits 1 like any rejected-skill run.
-    writeStub(0, 'SkillSpector v2.13.0', ['ui-ux-check']);
+    writeStub(0, 'SkillSpector v2.13.6', ['ui-ux-check']);
     const shHome3 = join(tmp, 'home-shipped-reject');
     const shResults3 = join(tmp, 'results-shipped-reject.json');
     r = run(['--data', shData, '--skip-plugins'], shHome3, shEnv(shResults3));

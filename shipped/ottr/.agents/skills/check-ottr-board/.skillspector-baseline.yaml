@@ -1,26 +1,22 @@
 # SkillSpector baseline — findings listed here are suppressed on future scans.
 # Edit 'reason' fields and add glob 'rules' as needed. See docs/SUPPRESSION.md.
 version: 2
-scanner_version: 2.13.0
+scanner_version: 2.13.6
 rules: []
 fingerprints:
-- hash: sha256:2db71adf68bf051973623f1036df3e8b77aed86da178163c9ec338057bff828e
+- hash: sha256:154e343f2af0c76aa65f838457654beec7ceaf8da9628e1c9c00c5f8b672a772
   rule_id: LP3
   file: SKILL.md
-  reason: "Accepted 2026-11-06: an omp managed skill has no allowed-tools frontmatter; the tool scope comes from the session, and the skill text asks the user before every write outside the board API (same family as impeccable LP3). Fingerprint from the single-folder scan context; regenerated 2026-11-20 for the vendored 137cad33 bytes."
-- hash: sha256:137cf6d5afc52ea22f03a2240a731f32576b94c87d7e2c1671c77916befdd08e
+  reason: "Accepted 2026-11-06: an omp managed skill has no allowed-tools frontmatter; the tool scope comes from the session, and the skill text asks the user before every write outside the board API (same family as impeccable LP3). Fingerprint from the single-folder scan context; regenerated 2026-11-20 for the vendored 137cad33 bytes. Fingerprints regenerated 2026-11-30 for the SkillSpector v2.13.6 pin bump."
+- hash: sha256:653adb80be480491d1dab996b82c83e3ab71e6ed832317e21a1a6a0e63824908
   rule_id: LP3
   file: SKILL.md
-  reason: "Accepted 2026-11-19 (ALAT-193): the same undeclared-tool-scope LP3 finding as the entry above, emitted by the MCP least-privilege analyzer when the scan runs in the install gate's staged multi-skill context (several skill folders side by side). The install gate scans every staged copy, so the baseline carries both context fingerprints. MEDIUM severity, no review entry needed. Hash regenerated 2026-11-20 for the vendored 137cad33 bytes."
-- hash: sha256:fcc41eb7d2505e6147766052acb1d9346c1c03540294f5eed06f747b93431a97
-  rule_id: TM1
-  file: SKILL.md
-  reason: "Accepted 2026-11-06: the step 4 row 'local main diverged' is prose for a manual repair that the user approves first (drain, rebase onto origin/main, push with a token, end the drain); the skill runs no tool with these parameters itself. Hash regenerated 2026-11-20 for the vendored 137cad33 bytes."
-- hash: sha256:7d0c11fe4421e2c28407e956b54ee1e2837317dff613e7b32492b3bc92e9124f
+  reason: "Accepted 2026-11-19 (ALAT-193): the same undeclared-tool-scope LP3 finding as the entry above, emitted by the MCP least-privilege analyzer when the scan runs in the install gate's staged multi-skill context (several skill folders side by side). The install gate scans every staged copy, so the baseline carries both context fingerprints. MEDIUM severity, no review entry needed. Hash regenerated 2026-11-20 for the vendored 137cad33 bytes. Fingerprints regenerated 2026-11-30 for the SkillSpector v2.13.6 pin bump."
+- hash: sha256:acebc29baa47144de885dd38230791fb4ff601a58635fa47017c9a0d0f1425d8
   rule_id: AE1
   file: SKILL.md
-  reason: "Accepted 2026-11-19 (ALAT-193): static_parse_limit coverage note; the bounded static parser cannot fully parse scripts/board-report.ts, so the analyzer reports the SKILL.md reference as partially inspected. The script is a read-only reporter (GET /api/state, stat, git status) and the scan found no misuse. Review entry in shipped/skillspector-reviews.json. Hashes regenerated 2026-11-20 for the vendored 137cad33 bytes."
-- hash: sha256:2d0ceb38b1f09bf837fca16b40eb46950ed350ac07529a8e3834bd4b524a3f08
+  reason: "Accepted 2026-11-19 (ALAT-193): static_parse_limit coverage note; the bounded static parser cannot fully parse scripts/board-report.ts, so the analyzer reports the SKILL.md reference as partially inspected. The script is a read-only reporter (GET /api/state, stat, git status) and the scan found no misuse. Review entry in shipped/skillspector-reviews.json. Hashes regenerated 2026-11-20 for the vendored 137cad33 bytes. Fingerprints regenerated 2026-11-30 for the SkillSpector v2.13.6 pin bump."
+- hash: sha256:d346b8266ad174804f7588196d6cb1d0a9db8087ef1812b9744895b22767b9ab
   rule_id: AE1
   file: SKILL.md
-  reason: "Accepted 2026-11-19 (ALAT-193): static_parse_limit coverage note; same coverage gap as the other AE1 entry, flagged at the second SKILL.md reference to scripts/board-report.ts. Review entry in shipped/skillspector-reviews.json. Hashes regenerated 2026-11-20 for the vendored 137cad33 bytes."
+  reason: "Accepted 2026-11-19 (ALAT-193): static_parse_limit coverage note; same coverage gap as the other AE1 entry, flagged at the second SKILL.md reference to scripts/board-report.ts. Review entry in shipped/skillspector-reviews.json. Hashes regenerated 2026-11-20 for the vendored 137cad33 bytes. Fingerprints regenerated 2026-11-30 for the SkillSpector v2.13.6 pin bump."

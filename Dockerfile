@@ -9,7 +9,7 @@ RUN apk add --no-cache git
 # shipped baseline (docs/how-it-works.md, "SkillSpector pin bump").
 # Transitive pip deps float within the pin's ranges; yara-python compiles from source on
 # musl, so the compiler toolchain is install-only and leaves with the same layer.
-ARG SKILLSPECTOR_REF=v2.13.0
+ARG SKILLSPECTOR_REF=v2.13.6
 RUN apk add --no-cache python3 py3-pip \
     && apk add --no-cache --virtual .skillspector-build gcc musl-dev python3-dev \
     && pip install --no-cache-dir --break-system-packages \
