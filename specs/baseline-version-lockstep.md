@@ -43,7 +43,12 @@ Lockstep rule: `SKILLSPECTOR_REF` in alate (`install-user.mjs`, `Dockerfile`,
 ### 2. Baseline version mismatch keeps the previous copy (scan gate)
 
 - The scan gate knows the probed scanner version. For each scanned skill folder it
-  reads the baseline `scanner_version` (same parse as section 1).
+  reads the baseline `scanner_version` (same parse as section 1) of the skill's
+  trusted source, never of the scanned folder: the data repo snapshot folder or the
+  vendored folder with the same item key. In layer mode the scanned folder is in the
+  fresh layer, and it can hold a turn-edited baseline that the plan kept as a machine
+  change. A layer folder that holds any kept machine change has no trusted baseline,
+  so its rejecting verdict stays a rejection.
 - A scan verdict that would reject the skill for findings or for unreviewed baseline
   acceptances, while the skill's baseline names another scanner version, is a
   baseline version mismatch. With a mismatched baseline the gate cannot tell an

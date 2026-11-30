@@ -837,9 +837,13 @@ const scanOne = (scanner, dir, total, display, skill, entries, extraEnv = {}) =>
  * @param {string[]} skillDirs
  * @param {(dir: string) => string} keyOf the skill item key of a dir, as the provision results spell it
  * @param {Map<string, ReviewEntry[]>} reviews review entries by skill item key
+ * @param {(dir: string) => string | null} trustedBaselineDir the folder whose shipped
+ *   baseline decides a baseline version mismatch for a scanned dir: a trusted source (data
+ *   repo snapshot or vendored tree), never turn-writable bytes; null means no mismatch
+ *   path for that dir, so a rejecting verdict stays a rejection
  * @returns {Promise<{ rejected: Map<string, ScanRejection>, inconclusive: Map<string, { report: string, rule: string | null }> }>}
  */
-const runScan = async (skillDirs, keyOf, reviews) => {
+const runScan = async (skillDirs, keyOf, reviews, trustedBaselineDir) => {
   // Trust first, probe second (specs/skillspector-scanner-trust.md): no candidate runs
   // before its trust check. SKILLSPECTOR_BIN wins when set and is hard-validated — absolute
   // and outside the target home — with no fallback. Then the pinned venv (same layout and
@@ -978,7 +982,11 @@ const runScan = async (skillDirs, keyOf, reviews) => {
     const applyVerdict = (dir, res) => {
       // Only a verdict that would reject for findings or unreviewed acceptances reads the
       // baseline: a scan error and incomplete dependency coverage reject whatever it says.
-      const baseline = 'scanError' in res || res.lookupLimited === true || (!res.issues.length && !res.unreviewed.length) ? null : baselineScannerVersion(dir);
+      // The version comes from the trusted source of the skill, never from the scanned
+      // folder: in layer mode that folder can hold a turn-edited baseline kept as a machine
+      // change, and a forged scanner_version must never turn a rejection into a kept copy.
+      const trusted = 'scanError' in res || res.lookupLimited === true || (!res.issues.length && !res.unreviewed.length) ? null : trustedBaselineDir(dir);
+      const baseline = trusted === null ? null : baselineScannerVersion(trusted);
       if ('scanError' in res) {
         rejected.set(dir, { rule: 'scan error', report: `${res.scanError}${res.report ? `\n${res.report}` : ''}` });
         // Stdout too: the deploy log's tail must name the rejected skill folder.
@@ -1612,6 +1620,10 @@ try {
   // install through the deletion path below.
   /** @type {Map<string, string>} */
   const recordedFp = new Map();
+  // Rels whose machine copy rides into the new layer instead of the snapshot bytes ("machine
+  // change kept"). A skill that holds one has no trusted baseline for the mismatch path.
+  /** @type {Set<string>} */
+  const machineKeptRels = new Set();
   // Plans one snapshot rel: a home rel as today, or in bundles mode a virtual per-project
   // rel. `source` is 'snapshot' for a home rel and the owning skill dir for a virtual one,
   // so a scan rejection of that dir strips exactly its own rels — home and virtual — from
@@ -1765,6 +1777,7 @@ try {
           if (/\.(?:json|ya?ml)$/.test(planRel)) keptBytes = Buffer.from(remapHomePaths(keptBytes.toString('utf8'), machineSrc, /** @type {string} */ (newLayerDir)), 'utf8');
           plan.push(['installed', dest, keptBytes, itemKey, layerLabel(planRel, keptBytes, haveLayer), repoRel]);
           notes.push(`machine change kept: ${readDest} (--force takes the snapshot)`);
+          machineKeptRels.add(planRel);
         }
       }
     }
@@ -1966,6 +1979,7 @@ try {
       } else {
         plan.push(['installed', dest, machineBytes, itemKey, layerLabel(rel, machineBytes, haveLayer), null]);
         notes.push(`machine change kept: ${readDest} (--force takes the snapshot)`);
+        machineKeptRels.add(rel);
       }
     }
     else if (have === null || record || force) plan.push(['installed', dest, bytes, itemKey, layerLabel(rel, bytes, haveLayer), null]);
@@ -2097,6 +2111,7 @@ try {
         } else {
           plan.push(['installed', dest, machineBytes, itemKey, layerLabel(rel, machineBytes, have), null]);
           notes.push(`machine change kept: ${readDest} (--force takes the snapshot)`);
+          machineKeptRels.add(rel);
         }
       }
       else if (have === null || record || force) plan.push(['installed', dest, srcBytes, itemKey, layerLabel(rel, srcBytes, have), null]);
@@ -2213,7 +2228,9 @@ try {
   if (!layerMode && (skillDirs.length || shippedScanDirs.length)) {
     /** @param {string} dir @returns {string} */
     const itemKey = dir => shippedDirKey.get(dir) ?? skillKey(userRoot, dir);
-    const scan = await runScan([...skillDirs.filter(dir => !rejectedSkills.has(dir)), ...shippedScanDirs], itemKey, reviews);
+    // In place every scanned dir is a trusted source itself: a data repo snapshot dir or a
+    // vendored dir of this checkout, never machine bytes.
+    const scan = await runScan([...skillDirs.filter(dir => !rejectedSkills.has(dir)), ...shippedScanDirs], itemKey, reviews, dir => dir);
     // Retention applies to scan-gate rejections only (specs/provision-item-by-item.md):
     // a skill a pre-walk gate rejected (alias, no origin, structure, hidden characters)
     // keeps today's deletion rule, so the retention paths below must not see it.
@@ -2540,7 +2557,21 @@ try {
       if (scanItems.size) {
         /** @param {string} dir @returns {string} */
         const itemKey = dir => /** @type {string} */ (scanItems.get(dir));
-        const scan = await runScan([...scanItems.keys()], itemKey, reviews);
+        // The mismatch path reads the baseline of the skill's trusted source, never the
+        // fresh layer: the data repo snapshot dir or the vendored dir with the same item
+        // key. A layer dir that holds a machine change kept from the turn-writable live
+        // layer has no trusted baseline, so its rejection stays a rejection.
+        const vendoredByKey = new Map([...shippedDirKey].map(([dir, key]) => [key, dir]));
+        /** @param {string} dir @returns {string | null} */
+        const trustedBaselineDir = dir => {
+          if (!layerOwned.has(dir)) return dir;
+          const layerRel = relative(/** @type {string} */ (newLayerDir), dir).split(sep).join('/');
+          const prefix = layerRel.startsWith('.') ? layerRel.slice(1) : layerRel;
+          if ([...machineKeptRels].some(rel => rel.startsWith(`${prefix}/`))) return null;
+          const key = itemKey(dir);
+          return dirByKey.get(key) ?? vendoredByKey.get(key) ?? null;
+        };
+        const scan = await runScan([...scanItems.keys()], itemKey, reviews, trustedBaselineDir);
         const failed = new Set();
         for (const [dir, info] of scan.rejected) {
           // A shelf dir is snapshot content, never layer content: its rejection is only a
