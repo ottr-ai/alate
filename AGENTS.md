@@ -79,6 +79,13 @@ works for a dry run).
   quality, or uses the codebase-design or ponytail-audit skill.
   A gate-restoration card states the measured score, the target, and the kill gap. The turn confirms the target with the user before the first full batch run.
   Run one full foreground `npx stryker run` for each batch of survivor clusters (a full server run takes about 4 h). The final acceptance run covers the whole tree.
+  - A Stryker gate run never runs as a background job. Start it as one
+    foreground bash call, redirect its output to a log file, and block until
+    the run exits. When the turn cannot hold the run, report needs_you with
+    the log path instead of ending the turn. The server config takes about
+    4 h for a full run. For CLI runs, the review run measured 92,126 s
+    (25.6 h) wall on a shared 24-core host, and the green run took about
+    20 h.
   `thresholds.break` never goes above 90. A measured score above 90 may be set to 90.
   Reviews additionally run the property deep tier once, as a source of findings, never
   as a gate (the gate tier runs inside the chain above at the fixed seed 42, 200 runs):
