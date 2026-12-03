@@ -23,7 +23,12 @@ export default {
   testRunner: "command",
   commandRunner: {
     command:
-      "node scripts/mutant-run.mjs zero-deps.test.mjs license-gate.test.mjs sync.test.mjs install-user.test.mjs sync-user.test.mjs sync-projects.test.mjs install-projects.test.mjs lib/bundles.test.mjs lib/canonical.test.mjs install-bundles.test.mjs canonical-form.test.mjs architecture.test.mjs clone.test.mjs skills/create-data-repo/scan-secrets.test.mjs lib/env-proxy.test.mjs server.test.mjs",
+      // The chain mirrors npm test's script-exercising section in npm test order: the
+      // 2026-11-29 growth pulled the dependency and script gates into stage 1, and the
+      // four install-user-* files after install-user.test.mjs are ALAT-260's
+      // survivor-kill suites — behavior probes for the install-user.mjs gate surfaces,
+      // each probe proven to fail on its spliced mutants.
+      "node scripts/mutant-run.mjs zero-deps.test.mjs license-gate.test.mjs sync.test.mjs install-user.test.mjs install-user-gates.test.mjs install-user-scan.test.mjs install-user-flows.test.mjs install-user-layers.test.mjs sync-user.test.mjs sync-projects.test.mjs install-projects.test.mjs lib/bundles.test.mjs lib/canonical.test.mjs install-bundles.test.mjs canonical-form.test.mjs architecture.test.mjs clone.test.mjs skills/create-data-repo/scan-secrets.test.mjs lib/env-proxy.test.mjs server.test.mjs",
   },
   coverageAnalysis: "off",
   // TypeScript 7 (the native port, since f8cc3ec) no longer exports
@@ -40,6 +45,10 @@ export default {
   // before new tests landed is served stale. Delete this file after growing the runner
   // chain or the mutate set (as the 2026-11-29 growth did) before the next run.
   tempDirName: join(tmpdir(), "alate-stryker-cli"),
+  // Eight workers, measured 2026-11-29: twenty workers on 24 cores stretched every
+  // chain run about three-fold (mutant chains spawn children, and survivors never exit
+  // early, so they pay the whole stretch), and the set ran 1.9 mutants per minute
+  // against 4.5 per minute at eight workers. Fewer busy workers run faster here.
   concurrency: 8,
   // Budget per run = timeoutMS + timeoutFactor x dry-run net time. The CLI suites spawn
   // script processes and the scanner stub, so the 5 s default is too tight.

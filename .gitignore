@@ -3,6 +3,7 @@ server-config.json
 node_modules/
 stryker-incremental.json
 stryker-incremental-cli.json
+reports/
 alate.db*
 .impeccable/
 bun.lock

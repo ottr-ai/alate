@@ -36,10 +36,11 @@ import { fileURLToPath } from 'node:url';
 // test named here sits in the runner chain of the config that mutates the key.
 export const SPAWN_EDGES = {
   'sync.mjs': ['sync.test.mjs', 'clone.test.mjs'],
-  'install-user.mjs': ['install-user.test.mjs', 'sync-user.test.mjs', 'canonical-form.test.mjs', 'install-bundles.test.mjs'],
+  'install-user.mjs': ['install-user.test.mjs', 'install-user-gates.test.mjs', 'install-user-scan.test.mjs', 'install-user-flows.test.mjs', 'install-user-layers.test.mjs', 'sync-user.test.mjs', 'canonical-form.test.mjs', 'install-bundles.test.mjs'],
   'sync-user.mjs': ['sync-user.test.mjs', 'canonical-form.test.mjs'],
   'sync-projects.mjs': ['sync-projects.test.mjs', 'install-projects.test.mjs'],
   'install-projects.mjs': ['install-projects.test.mjs', 'architecture.test.mjs'],
+  'lib/data.mjs': ['install-user-gates.test.mjs', 'install-user-scan.test.mjs', 'install-user-flows.test.mjs', 'install-user-layers.test.mjs', 'install-bundles.test.mjs'],
   'lib/env-proxy.mjs': ['server.test.mjs'],
   'lib/server-worker.mjs': ['server.test.mjs'],
   'server.ts': ['server.test.mjs'],
