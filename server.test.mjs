@@ -9461,16 +9461,20 @@ exit 0
   }
   {
     // probeHealthWhile against a real fixture server, a child process with its own event
-    // loop. `/slow-after` makes every later /health answer take 450 ms and holds its own
+    // loop. `/slow-after` makes every later /health answer take 500 ms and holds its own
     // answer for 7 s, so the load climbs during the op and stays for the second control
-    // window. `/stall` blocks the fixture's event loop for 1.5 s, the shape of an op that
-    // runs on the main loop instead of the worker.
+    // window. The floor checks below compare against 450, not 500: libuv schedules each
+    // timer against its cached loop time, so a true window lands up to a few
+    // milliseconds under the nominal delay (a 450 ms timer measured 449.6 ms), and the
+    // checks need that headroom to stay deterministic. `/stall` blocks the fixture's
+    // event loop for 1.5 s, the shape of an op that runs on the main loop instead of the
+    // worker.
     const fixtureSrc = `
       const http = require('node:http');
       let healthDelay = 0;
       http.createServer((req, res) => {
         if (req.url === '/health') return setTimeout(() => res.end('ok'), healthDelay);
-        if (req.url === '/slow-after') { healthDelay = 450; return setTimeout(() => res.end('done'), 7000); }
+        if (req.url === '/slow-after') { healthDelay = 500; return setTimeout(() => res.end('done'), 7000); }
         if (req.url === '/stall') { const end = Date.now() + 1500; while (Date.now() < end); return res.end('stalled'); }
         res.statusCode = 404; res.end();
       }).listen(0, '127.0.0.1', function () { console.log(this.address().port); });`;
