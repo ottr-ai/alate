@@ -57,7 +57,7 @@ const post = (path, body) => fetch(base + path, { method: 'POST', headers: { ori
 
 ## 2. Run the board report
 
-The script `scripts/board-report.ts` in this skill's folder (`<skill-dir>` below) does steps 2 and 3 in one run. It reads only `GET /api/state`, the log mtimes, `mergeHold` from `src/scheduler.ts` and `git status`. It prints one markdown table (card, stage/state, verdict, note, reason), the main checkouts with an `ahead` flag, and the asked questions. Options appear next to each question; `*` marks the recommended one.
+The script `scripts/board-report.ts` in this skill's folder (`<skill-dir>` below) does steps 2 and 3 in one run. It reads only `GET /api/state`, the log mtimes, `mergeHold` from `src/scheduler.ts` and `git status`. It prints one markdown table (card, stage/state, verdict, note, reason), the main checkouts with an `ahead` flag, the host faults, and the asked questions. Options appear next to each question; `*` marks the recommended one.
 
 - Board mode: `bun <skill-dir>/scripts/board-report.ts`
 - Host mode: `docker exec -i ottr-server-1 bun - < <skill-dir>/scripts/board-report.ts`
@@ -68,9 +68,13 @@ For one card, `GET /api/projects/<project>/tasks/<id>` gives the card and its `t
 
 Then read the `## Main checkouts` section. `git status --porcelain --branch` lists the files, and its first line shows `[ahead N]` or `[behind N]` against the last fetch of origin.
 
+The `## Main checkout findings` section shows the supervisor's own read of each main checkout (`inspectMainCheckout` and `ownerFindings` in `src/mainCheckout.ts`): an operation in progress (for example `CHERRY_PICK_HEAD`), ahead or diverged against origin, uncommitted files, and files in the git dir with the wrong owner (root only), one line for each finding. A `WARNING: owner checks unavailable` line means that the loaded module is too old for the owner read. The script repairs nothing. The supervisor tick repairs the safe cases and shows the other cases as board notices (docs/specs/main-checkout-guard.md).
+
 A project whose main checkout has uncommitted files is a finding on its own: the board banner warns that a pull or a stash on the main checkout can collide with commits from tasks. The files are usually scratch that an earlier turn left in the main checkout, or the user's own edits. Never delete or move them yourself: name the files, and ask the user.
 
 A main checkout that is `ahead` of origin while no merge turn of that project runs is a stop for the whole project: a server push failed, and each later merge lands only on the local `main` (2026-11-04: ottr `main` went to 12 ahead and 1 behind). In host mode, fetch with a token and compare with `git log --oneline origin/main..main` and `main..origin/main`; `git cherry origin/main main` marks duplicates with `-`. Go to step 4, row "local main diverged".
+
+Then read the `## Host faults` section. Each line is one finding of the supervisor's host checks (docs/specs/turn-resource-limits.md): `- <host> <kind>: <text>`. The text names the fault, the cause, and the repair or the operator action. A line that ends with `(repaired)` shows a repair that a host check did in the last 24 hours. It needs no action. Do the operator action for each other line, or name it in the report. `none` means that no check found a fault. `unknown (the board sends no hostFaults)` means that the board server is older than the host checks.
 
 ## 3. Sort each card
 
@@ -83,9 +87,10 @@ The script sorted the cards with this table; the table is the rule.
 | `needs_you` with a resume reason: "Please resume … after `<date>`", "Please resume … when `<condition>`", or "Re-run this card's … after `<date>`" | Waits by design: it resumes on the condition in its reason. Not stuck. |
 | `needs_you` with any other reason | Stuck. Go to step 4. |
 | `running` or `preparing` | Stuck only when the log does not grow for 20 minutes, or when a check runs past its limit of 30 minutes (`maxTime` 1800 s). The board sweeps dead runs by itself, so wait one 60 s tick before you act. |
-| `queued` | Find the hold: a board drain (`drainUntil` is set), a full cap (`maxTotal` or the `maxParallel` of the project), a `dependsOn` card that is not done, a merge that runs in the same project, an open release or review (`mergeHold` in `src/scheduler.ts`), or no rules file for a todo card. Stuck only when no hold explains the wait, or when the hold itself is stuck. |
+| `queued` | Find the hold: a board drain (`drainUntil` is set), a full cap (`maxTotal` or the `maxParallel` of the project), a `dependsOn` card that is not done, a merge that runs in the same project, an open release or review (`mergeHold` in `src/scheduler.ts`), a Needs validation lead waiting for its review's batch validation run (`leadValidationHold` in `src/scheduler.ts`), or no rules file for a todo card. Stuck only when no hold explains the wait, or when the hold itself is stuck. |
 | `merging/idle` with "waiting for the review's findings to be implemented" | A review or a release that waits for its finding cards (their `followUpOf` is its id). Stuck only when a finding card is stuck. |
-| Any other state, for example `in_progress/idle` | Stuck. |
+| `in_progress/idle` with the reason "Review posted; waits for the author or the merge." | A PR review card whose posted review waits for its pull request to merge or close. Not stuck. |
+| Any other state | Stuck. |
 
 The script's `verdict()` in `scripts/board-report.ts` implements this table from `GET /api/state`, the log mtimes, `mergeHold` and `git status`. A change to this table must change `scripts/board-report.ts` in the same commit. The script reads no turn list. The 20-minute log rule covers a `running` row. When a running card's log stays young but the card runs long, check the 30-minute limit with the turn list of `GET /api/projects/<project>/tasks/<id>`.
 

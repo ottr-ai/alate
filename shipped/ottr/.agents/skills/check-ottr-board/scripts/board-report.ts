@@ -2,7 +2,8 @@
 // the holds, the log ages, the asked questions and the main checkouts. Prints markdown.
 // Board mode: bun <skill-dir>/scripts/board-report.ts (inside ottr-server-1). Host mode:
 //   docker exec -i ottr-server-1 bun - < <skill-dir>/scripts/board-report.ts
-// Read-only: only GET requests, stat and git status. SKILL.md step 3 holds the verdict
+// Read-only: only GET requests, stat, git status and the read-only inspectMainCheckout
+// and ownerFindings (src/mainCheckout.ts). SKILL.md step 3 holds the verdict
 // table this file implements — change both in the same commit.
 import { existsSync, statSync } from "node:fs";
 
@@ -26,26 +27,83 @@ export type Card = {
 	holdUntil?: number | null;
 	cancelledAt?: number | null;
 	followUpOf?: string | null;
+	createdAt?: number;
+	/** Carried by real TaskCard rows (src/types.ts); a lead parked for its review's validation run. */
+	waitsValidation?: boolean;
 	updatedAt?: number;
 	/** Carried by real TaskCard rows (src/types.ts); mergeHold's isReview reads them. */
 	kind?: string;
 	releaseVersion?: string | null;
+	/** The lead fields leadValidationHold reads. Wire rows (GET /api/state)
+	 * stamp `sandboxLead` and ship no prompt; a store row reads the prompt tag. */
+	prompt?: string;
+	validatedAt?: number | null;
+	sandboxLead?: true;
 };
 
-export type Project = { name: string; path: string; gitless?: boolean };
+export type Project = {
+	name: string;
+	path: string;
+	gitless?: boolean;
+	/** The resolved integration target (src/types.ts ProjectView), e.g. "origin/main"; null = unresolved. */
+	target?: string | null;
+	/** The project's configured id handle (src/types.ts taskPrefix): the fact
+	 * the dependency resolver matches, never inferred from card ids. */
+	taskPrefix: string;
+};
+
+/** The compact card index the state ships next to tasks: every card
+ * of every project, done and cancelled included, with no Done window. The field
+ * list mirrors the frame's CardRef (src/types.ts), minus prOccurrence, which
+ * this report never reads. depsOpen resolves against it; the report's other
+ * reads stay on the windowed tasks. */
+export type CardRef = {
+	id: string;
+	project: string;
+	sessionTitle: string;
+	kind: string;
+	stage: string;
+	state: string;
+	releaseVersion?: string | null;
+	lead?: true;
+	leadAtDone?: boolean;
+	cancelledAt?: number | null;
+	createdAt: number;
+	updatedAt: number;
+	doneAt?: number | null;
+	followUpOf?: string | null;
+	followUpOfProject?: string | null;
+	asked?: Asked[] | null;
+	dependsOn?: string[];
+};
+
+/** One supervisor host-fault finding (src/types.ts HostFault), the fields the report prints. */
+export type HostFault = {
+	host: string;
+	kind: string;
+	text: string;
+	repaired: boolean;
+};
 
 /** The fields of GET /api/state the report reads; the real answer carries more. */
 export type BoardState = {
 	tasks: Card[];
+	/** Every card of every project, no Done window. */
+	allCards: CardRef[];
 	projects: Project[];
 	maxTotal: number | null;
 	drainUntil: number | null;
+	/** The supervisor's host-fault findings; absent on an older server. */
+	hostFaults?: HostFault[];
 };
 
 export type Facts = {
 	now: number;
 	logAgeS: number | null;
 	hold: string | null;
+	/** leadValidationHold's text for this card, computed in report(); null
+	 * when the card is no queued pending sandbox lead (or the scheduler import failed). */
+	leadHold: string | null;
 	depsOpen: string[];
 	drain: boolean;
 	capFull: boolean;
@@ -68,6 +126,8 @@ const WAITS = [
 	/^Re-run this card's .* after /,
 ];
 const FINDINGS = /waiting for the review's findings/;
+// A posted PR review parks its card at in_progress/idle while the pull request stays open.
+const PR_POSTED = /^Review posted; /;
 const AHEAD = /ahead \d+/;
 
 // Skill step 4 "Sign -> Cause -> Fix" as data: the first match gives the hint.
@@ -108,69 +168,108 @@ const SIGNS: [RegExp, string][] = [
 	[/^Prompt gate:/, "prompt gate: collect the questions for the user"],
 ];
 
-export function verdict(c: Card, f: Facts): { verdict: string; note: string } {
-	const r = c.needsReason ?? "";
-	if (c.state === "needs_you") {
-		if ((c.asked?.length ?? 0) > 0) return { verdict: "question", note: "" };
-		if (APPROVAL.some((re) => re.test(r)))
-			return { verdict: "decision", note: "" };
-		if (WAITS.some((re) => re.test(r)))
-			return {
-				verdict: "waits",
-				note: "resumes on the condition in its reason",
-			};
+/** A verdict table cell: the verdict word and its note. */
+type Verdict = { verdict: string; note: string };
+
+/** True when t runs or prepares, the two live states of a turn. */
+const runsOrPrepares = (t: Card) =>
+	t.state === "running" || t.state === "preparing";
+
+/** The needs_you branch: question when the card asks, decision on the APPROVAL table,
+ * waits on the WAITS table, stuck with the first matching SIGNS hint otherwise. */
+function needsYouVerdict(c: Card, r: string): Verdict {
+	if ((c.asked?.length ?? 0) > 0) return { verdict: "question", note: "" };
+	if (APPROVAL.some((re) => re.test(r)))
+		return { verdict: "decision", note: "" };
+	if (WAITS.some((re) => re.test(r)))
+		return {
+			verdict: "waits",
+			note: "resumes on the condition in its reason",
+		};
+	return {
+		verdict: "stuck",
+		note: SIGNS.find(([re]) => re.test(r))?.[1] ?? "unknown sign: diagnose",
+	};
+}
+
+/** The running/preparing branch: stuck when the log is idle past the limit. */
+function runningVerdict(logAgeS: number | null): Verdict {
+	if (logAgeS !== null && logAgeS > IDLE_LIMIT_S)
 		return {
 			verdict: "stuck",
-			note: SIGNS.find(([re]) => re.test(r))?.[1] ?? "unknown sign: diagnose",
+			note: `log idle ${Math.round(logAgeS / 60)} min`,
 		};
-	}
-	if (c.state === "running" || c.state === "preparing") {
-		if (f.logAgeS !== null && f.logAgeS > IDLE_LIMIT_S)
-			return {
-				verdict: "stuck",
-				note: `log idle ${Math.round(f.logAgeS / 60)} min`,
-			};
+	return {
+		verdict: "OK",
+		note: logAgeS === null ? "no log yet" : `log ${logAgeS}s old`,
+	};
+}
+
+/** True when t is another merge turn of c's project that runs or prepares. */
+function otherRunningMerge(c: Card, t: Card): boolean {
+	return (
+		t.id !== c.id &&
+		t.cancelledAt === null &&
+		t.project === c.project &&
+		t.stage === "merging" &&
+		runsOrPrepares(t)
+	);
+}
+
+/** Every hold that keeps the queued card waiting, in note order. An empty list
+ * means no hold explains the wait. */
+function queuedHolds(c: Card, f: Facts): string[] {
+	const hu = c.holdUntil;
+	// The scheduler runs one merge per project (mergeSlot returns null while a
+	// merge turn runs), so a queued merge waits for it by design.
+	const runsMerge =
+		c.stage === "merging"
+			? f.cards.find((t) => otherRunningMerge(c, t))
+			: undefined;
+	return [
+		f.drain && "drain",
+		f.capFull && "cap full",
+		f.depsOpen.length > 0 && `waits for ${f.depsOpen.join(",")}`,
+		hu !== null &&
+			hu !== undefined &&
+			hu > f.now &&
+			`holdUntil ${new Date(hu).toISOString()}`,
+		f.hold,
+		f.leadHold,
+		runsMerge && `a merge runs: ${runsMerge.id}`,
+	].filter((h): h is string => Boolean(h));
+}
+
+/** The queued branch: OK with the hold notes when a hold explains the wait, check
+ * when none does. */
+function queuedVerdict(c: Card, f: Facts): Verdict {
+	if (c.waitsValidation === true)
 		return {
-			verdict: "OK",
-			note: f.logAgeS === null ? "no log yet" : `log ${f.logAgeS}s old`,
+			verdict: "waits",
+			note: `waits for validation (review #${c.followUpOf ?? "?"})`,
 		};
-	}
-	if (c.state === "queued") {
-		const hu = c.holdUntil;
-		// The scheduler runs one merge per project (mergeSlot returns null while a
-		// merge turn runs), so a queued merge waits for it by design.
-		const runsMerge =
-			c.stage === "merging"
-				? f.cards.find(
-						(t) =>
-							t.id !== c.id &&
-							t.cancelledAt === null &&
-							t.project === c.project &&
-							t.stage === "merging" &&
-							(t.state === "running" || t.state === "preparing"),
-					)
-				: undefined;
-		const holds = [
-			f.drain && "drain",
-			f.capFull && "cap full",
-			f.depsOpen.length > 0 && `waits for ${f.depsOpen.join(",")}`,
-			hu !== null &&
-				hu !== undefined &&
-				hu > f.now &&
-				`holdUntil ${new Date(hu).toISOString()}`,
-			f.hold,
-			runsMerge && `a merge runs: ${runsMerge.id}`,
-		].filter(Boolean);
-		return holds.length > 0
-			? { verdict: "OK", note: holds.join("; ") }
-			: { verdict: "check", note: "queued with no hold found" };
-	}
+	const holds = queuedHolds(c, f);
+	return holds.length > 0
+		? { verdict: "OK", note: holds.join("; ") }
+		: { verdict: "check", note: "queued with no hold found" };
+}
+
+export function verdict(c: Card, f: Facts): { verdict: string; note: string } {
+	const r = c.needsReason ?? "";
+	if (c.state === "needs_you") return needsYouVerdict(c, r);
+	if (runsOrPrepares(c)) return runningVerdict(f.logAgeS);
+	if (c.state === "queued") return queuedVerdict(c, f);
 	if (
 		c.stage === "merging" &&
 		c.state === "idle" &&
 		FINDINGS.test(r + (f.hold ?? ""))
 	)
 		return { verdict: "OK", note: "release waits for its findings" };
+	if (c.stage === "in_progress" && c.state === "idle" && PR_POSTED.test(r))
+		return {
+			verdict: "waits",
+			note: "posted PR review; waits for the pull request to merge or close",
+		};
 	if (c.stage === "backlog" && c.state === "idle")
 		return { verdict: "OK", note: "backlog" };
 	return { verdict: "stuck", note: `state ${c.stage}/${c.state}` };
@@ -185,6 +284,53 @@ export const SCHEDULER_CANDIDATES: string[] = [
 	new URL("../../../../src/scheduler.ts", import.meta.url).href,
 ];
 
+/** Same layouts as SCHEDULER_CANDIDATES, for the main checkout findings; the
+ * import is dynamic for the same reason: the specifier is runtime-selected. */
+export const MAIN_CHECKOUT_CANDIDATES: string[] = [
+	"/app/src/mainCheckout.ts",
+	new URL("../../../../src/mainCheckout.ts", import.meta.url).href,
+];
+
+/** inspectMainCheckout's, ownerFindings' and describeFinding's shapes (src/mainCheckout.ts);
+ * the findings stay opaque here: only describeFinding reads them. `owners` is null when the
+ * module predates ownerFindings. */
+type MainCheckout = {
+	inspect: (mainPath: string, branch: string) => Promise<unknown[]>;
+	owners: ((project: string, mainPath: string) => unknown[]) | null;
+	describe: (project: string, f: unknown) => string;
+};
+
+/** Loads the main checkout reads from the first candidate that exports both; the
+ * collected errors when none does. */
+async function resolveMainCheckout(
+	candidates: readonly string[],
+): Promise<MainCheckout | { error: string }> {
+	const errors: string[] = [];
+	for (const c of candidates) {
+		try {
+			const mod = (await import(c)) as Record<string, unknown>;
+			if (
+				typeof mod.inspectMainCheckout !== "function" ||
+				typeof mod.describeFinding !== "function"
+			) {
+				errors.push(`${c}: no inspectMainCheckout/describeFinding export`);
+				continue;
+			}
+			return {
+				inspect: mod.inspectMainCheckout as MainCheckout["inspect"],
+				owners:
+					typeof mod.ownerFindings === "function"
+						? (mod.ownerFindings as NonNullable<MainCheckout["owners"]>)
+						: null,
+				describe: mod.describeFinding as MainCheckout["describe"],
+			};
+		} catch (e) {
+			errors.push(`${c}: ${String(e).slice(0, 120)}`);
+		}
+	}
+	return { error: errors.join("; ") };
+}
+
 /** mergeHold's shape (src/scheduler.ts); the cards here are the report's loose Card view. */
 export type MergeHold = (
 	tasks: Card[],
@@ -195,25 +341,78 @@ export type MergeHold = (
 		pushRetries?: number;
 		pendingBy?: string | null;
 	},
+	o?: { now?: number },
 ) => string | null;
 
-/** Loads mergeHold from the first candidate that imports; null with the collected errors
- * when none does — report() prints the errors and renders the rest without merge holds. */
-export async function resolveMergeHold(
-	candidates: readonly string[],
-): Promise<{ mergeHold: MergeHold | null; error: string }> {
+/** leadValidationHold's shape (src/scheduler.ts) over the same loose view. */
+export type LeadHold = (lead: Card) => string | null;
+
+/** One review hold as reviewHoldsFor returns it (src/scheduler.ts, docs/specs/review-hold-throughput.md). */
+export type ReviewHoldDetail = {
+	reviewId: string;
+	hold: string;
+	since: number;
+	capAt: number | null;
+};
+
+/** reviewHoldsFor's shape; null when the loaded scheduler predates the review-hold cap — the report
+ * then falls back to the bare mergeHold strings. */
+export type ReviewHoldsFor = (
+	tasks: Card[],
+	merge: { id: string },
+	now?: number,
+) => ReviewHoldDetail[];
+
+/** Loads mergeHold, leadValidationHold and reviewHoldsFor from the first candidate that
+ * imports; nulls with the collected errors when none does — report() prints the errors
+ * and renders the rest without the scheduler holds. */
+export async function resolveMergeHold(candidates: readonly string[]): Promise<{
+	mergeHold: MergeHold | null;
+	leadHold: LeadHold | null;
+	reviewHoldsFor: ReviewHoldsFor | null;
+	error: string;
+}> {
 	const errors: string[] = [];
 	for (const c of candidates) {
 		try {
-			const mod = (await import(c)) as { mergeHold?: unknown };
-			if (typeof mod.mergeHold === "function")
-				return { mergeHold: mod.mergeHold as MergeHold, error: "" };
-			errors.push(`${c}: no mergeHold export`);
+			const mod = (await import(c)) as Record<string, unknown>;
+			if (typeof mod.mergeHold !== "function") {
+				errors.push(`${c}: no mergeHold export`);
+				continue;
+			}
+			return {
+				mergeHold: mod.mergeHold as MergeHold,
+				leadHold:
+					typeof mod.leadValidationHold === "function"
+						? (mod.leadValidationHold as LeadHold)
+						: null,
+				reviewHoldsFor:
+					typeof mod.reviewHoldsFor === "function"
+						? (mod.reviewHoldsFor as ReviewHoldsFor)
+						: null,
+				error: "",
+			};
 		} catch (e) {
 			errors.push(`${c}: ${String(e).slice(0, 120)}`);
 		}
 	}
-	return { mergeHold: null, error: errors.join("; ") };
+	return {
+		mergeHold: null,
+		leadHold: null,
+		reviewHoldsFor: null,
+		error: errors.join("; "),
+	};
+}
+
+/** A hold duration as one short token: Xm below an hour, one-decimal hours below the
+ * 48 h cap, one-decimal days past it. Non-finite input (a card without createdAt) gives null. */
+export function holdDuration(ms: number): string | null {
+	if (!Number.isFinite(ms) || ms < 0) return null;
+	const m = Math.round(ms / 60_000);
+	if (m < 60) return `${m}m`;
+	const h = ms / 3_600_000;
+	if (h < 48) return `${h.toFixed(1)}h`;
+	return `${(ms / 86_400_000).toFixed(1)}d`;
 }
 
 const ORDER: Record<string, number> = {
@@ -228,16 +427,246 @@ const ORDER: Record<string, number> = {
 const cell = (x: string) =>
 	x.replaceAll("|", "/").replaceAll("\n", " ").slice(0, 140);
 
+/** One report table row before rendering: the card and its verdict. */
+type Row = { c: Card; v: Verdict };
+
+/** The table's sort: verdict order (ORDER, unknown verdicts as OK), then card id. */
+const byVerdictThenId = (a: Row, b: Row) =>
+	(ORDER[a.v.verdict] ?? 5) - (ORDER[b.v.verdict] ?? 5) ||
+	a.c.id.localeCompare(b.c.id);
+
+/** The card's log age in seconds, null when the card has no log file yet. */
+function logAgeSeconds(c: Card, now: number): number | null {
+	const log = `/data/${c.project}/logs/${c.id}.log`;
+	return existsSync(log)
+		? Math.round((now - statSync(log).mtimeMs) / 1000)
+		: null;
+}
+/** One queued merge's hold note: the hold string mergeHold returns, enriched with the
+ * holding review, the held time and the cap when the loaded scheduler exposes
+ * reviewHoldsFor (the review-hold cap). Records the hold for the Open reviews section.
+ * Null for other cards than merging ones or when no scheduler loaded. */
+function holdNote(
+	c: Card,
+	sameProject: Card[],
+	now: number,
+	mergeHold: MergeHold,
+	reviewHoldsFor: ReviewHoldsFor | null,
+	holdByReview: Map<
+		string,
+		{ count: number; d: ReviewHoldDetail; project: string }
+	>,
+): string | null {
+	try {
+		const hold = mergeHold(sameProject, c, { now });
+		const d = (reviewHoldsFor?.(sameProject, c, now) ?? [])[0];
+		if (d === undefined) return hold;
+		const dur = holdDuration(now - d.since);
+		const note =
+			d.hold +
+			(dur !== null
+				? ` (review ${d.reviewId}, held ${dur}${
+						d.capAt !== null
+							? `, cap frees at ${new Date(d.capAt).toISOString()}`
+							: ", no cap"
+					})`
+				: "");
+		if (c.state === "queued") {
+			const seen = holdByReview.get(d.reviewId);
+			holdByReview.set(d.reviewId, {
+				count: (seen?.count ?? 0) + 1,
+				d,
+				project: c.project,
+			});
+		}
+		return note;
+	} catch (e) {
+		return `hold unknown: ${String(e).slice(0, 80)}`;
+	}
+}
+
+/** leadValidationHold's hold for the card c, null when the loader
+ * found no scheduler, an error note in place of the hold when it throws. */
+function leadHoldFor(c: Card, leadHold: LeadHold | null): string | null {
+	if (leadHold === null) return null;
+	try {
+		return leadHold(c);
+	} catch (e) {
+		return `lead hold unknown: ${String(e).slice(0, 80)}`;
+	}
+}
+
+/** The card's dependencies that are neither done nor cancelled, unknown ids included,
+ * resolved against allCards project-qualified: ids are unique per project, so a same-id
+ * card in another project never
+ * answers a local dependency, and a done dep outside the windowed tasks never reads
+ * as open. A miss falls to the configured id-handle walk, so a foreign done
+ * dependency counts as done. */
+function openDeps(
+	c: Card,
+	byId: Map<string, CardRef>,
+	prefixOf: Map<string, string>,
+): string[] {
+	return (c.dependsOn ?? []).filter((d) => {
+		let t = byId.get(`${c.project}\u0000${d}`);
+		if (t === undefined) {
+			const m = /^([A-Z0-9]{1,8})-(\d+)$/.exec(d);
+			const prefix = m === null ? undefined : m[1];
+			if (prefix !== undefined) {
+				const foreign = [...prefixOf].find(
+					([name, pfx]) => pfx === prefix && name !== c.project,
+				);
+				if (foreign !== undefined) t = byId.get(`${foreign[0]}\u0000${d}`);
+			}
+		}
+		return t === undefined || (t.stage !== "done" && t.cancelledAt === null);
+	});
+}
+
+/** One numbered asked question, options rendered as [a | b] with the recommended
+ * one starred. */
+function askedLine(q: Asked, i: number): string {
+	const options = q.options?.length
+		? ` [${q.options
+				.map((o, j) => (j === q.recommended ? "*" : "") + (o.label ?? ""))
+				.join(" | ")}]`
+		: "";
+	return `${i + 1}. ${q.question}${options}`;
+}
+
+/** The checkout line for one project: gitless note, git failure, or branch status. */
+function checkoutLine(p: Project): string {
+	if (p.gitless) return `- ${p.name}: gitless`;
+	const r = Bun.spawnSync([
+		"git",
+		"-C",
+		p.path,
+		"status",
+		"--porcelain",
+		"--branch",
+	]);
+	if (r.exitCode !== 0)
+		return `- ${p.name}: git status failed: ${r.stderr.toString().trim().slice(0, 120)}`;
+	const [head, ...files] = r.stdout.toString().trim().split("\n");
+	if (head === undefined) return `- ${p.name}: clean`;
+	const flag = AHEAD.test(head)
+		? " **ahead: check for a failed server push (skill step 4)**"
+		: "";
+	return `- ${p.name}: ${head}${files.length > 0 ? ` DIRTY: ${files.join(" ; ")}` : " clean"}${flag}`;
+}
+
+/** The branch the findings read: the board's resolved origin/<branch> target; a state
+ * without the field falls back to the checked-out branch. Null = no origin target. */
+function findingBranch(p: Project): string | null {
+	if (p.target !== undefined) {
+		const t = p.target ?? "";
+		return t.startsWith("origin/") ? t.slice("origin/".length) : null;
+	}
+	const r = Bun.spawnSync([
+		"git",
+		"-C",
+		p.path,
+		"symbolic-ref",
+		"--short",
+		"HEAD",
+	]);
+	return r.exitCode === 0 ? r.stdout.toString().trim() : null;
+}
+
+/** The "Main checkout findings" section: the supervisor's own reads of each git
+ * project's main checkout (inspectMainCheckout, then the owner read), one line per
+ * finding. It repairs nothing. */
+async function mainFindingsSection(projects: Project[]): Promise<string[]> {
+	const out = ["", "## Main checkout findings"];
+	const mc = await resolveMainCheckout(MAIN_CHECKOUT_CANDIDATES);
+	if ("error" in mc) {
+		out.push(
+			`WARNING: main checkout findings unknown (mainCheckout import failed: ${mc.error.slice(0, 120)})`,
+		);
+		return out;
+	}
+	if (mc.owners === null)
+		out.push(
+			"WARNING: owner checks unavailable (the mainCheckout module has no ownerFindings export)",
+		);
+	for (const p of projects) {
+		if (p.gitless) continue;
+		const branch = findingBranch(p);
+		const findings: unknown[] = [
+			...(branch === null ? [] : await mc.inspect(p.path, branch)),
+			...(mc.owners?.(p.name, p.path) ?? []),
+		];
+		if (branch === null)
+			out.push(`- ${p.name}: no origin target, not inspected`);
+		else if (findings.length === 0) out.push(`- ${p.name}: no findings`);
+		for (const f of findings) out.push(`- ${mc.describe(p.name, f)}`);
+	}
+	return out;
+}
+
+/** The "Open reviews holding merges" section: per holding review, the count of queued
+ * merges it gates, its hold string, how long it has held, and when the cap frees the
+ * merges (the review-hold cap). Empty while no queued merge names a holding review. */
+function openReviewsSection(
+	holdByReview: Map<
+		string,
+		{ count: number; d: ReviewHoldDetail; project: string }
+	>,
+	now: number,
+): string[] {
+	if (holdByReview.size === 0) return [];
+	const out: string[] = ["", "## Open reviews holding merges"];
+	const held = [...holdByReview.entries()].sort(
+		(a, b) => b[1].count - a[1].count,
+	);
+	for (const [id, h] of held) {
+		const cap =
+			h.d.capAt !== null ? new Date(h.d.capAt).toISOString() : "no cap";
+		const frees = h.d.capAt !== null && h.d.capAt <= now;
+		out.push(
+			`- ${h.project}/${id}: holds ${h.count} queued merge${h.count === 1 ? "" : "s"} — "${h.d.hold}" held ${holdDuration(now - h.d.since) ?? "unknown time"} (cap: ${cap}${frees ? ", EXPIRED — the next merge slot ignores it" : ""}).`,
+		);
+	}
+	return out;
+}
+
+/** The "Host faults" section: one line per finding, "none" for an empty list, and
+ * "unknown" when an older board sends no hostFaults field. */
+function hostFaultsSection(faults: HostFault[] | undefined): string[] {
+	const out = ["", "## Host faults"];
+	if (faults === undefined) out.push("unknown (the board sends no hostFaults)");
+	else if (faults.length === 0) out.push("none");
+	for (const f of faults ?? [])
+		out.push(
+			`- ${f.host} ${f.kind}: ${f.text}${f.repaired ? " (repaired)" : ""}`,
+		);
+	return out;
+}
+
 export async function report(s: BoardState, now: number): Promise<string> {
 	const open = s.tasks.filter(
 		(t) =>
 			t.cancelledAt === null && t.stage !== "done" && t.stage !== "backlog",
 	);
-	const byId = new Map(s.tasks.map((t) => [t.id, t]));
-	const { mergeHold, error } = await resolveMergeHold(SCHEDULER_CANDIDATES);
-	const running = open.filter(
-		(t) => t.state === "running" || t.state === "preparing",
-	).length;
+	// Dependency ids resolve against allCards, project-qualified: ids are
+	// unique per project, so a same-id card in another project must never answer a
+	// local dependency, and a done dep outside the windowed tasks must not read as open.
+	const byId = new Map(s.allCards.map((t) => [`${t.project}\u0000${t.id}`, t]));
+	// The prefix walk matches each project's CONFIGURED id handle (taskPrefix
+	// on s.projects, the same facts the UI's resolver reads): a project's
+	// older card ids never redefine its handle.
+	const prefixOf = new Map<string, string>();
+	for (const p of s.projects) {
+		if (p.taskPrefix !== undefined && !prefixOf.has(p.name))
+			prefixOf.set(p.name, p.taskPrefix);
+	}
+	const {
+		mergeHold,
+		leadHold: leadHoldOf,
+		reviewHoldsFor,
+		error,
+	} = await resolveMergeHold(SCHEDULER_CANDIDATES);
+	const running = open.filter(runsOrPrepares).length;
 	const drain = s.drainUntil !== null && s.drainUntil > now;
 	const out: string[] = [];
 	out.push(
@@ -245,7 +674,7 @@ export async function report(s: BoardState, now: number): Promise<string> {
 	);
 	if (mergeHold === null)
 		out.push(
-			`WARNING: merge holds unknown (scheduler import failed: ${error.slice(0, 120)})`,
+			`WARNING: scheduler holds unknown (scheduler import failed: ${error.slice(0, 120)})`,
 		);
 	out.push(
 		"",
@@ -253,32 +682,47 @@ export async function report(s: BoardState, now: number): Promise<string> {
 		"|---|---|---|---|---|",
 	);
 	const questions: string[] = [];
+	/** The active review holds per holding review, for the Open reviews section. */
+	const holdByReview = new Map<
+		string,
+		{ count: number; d: ReviewHoldDetail; project: string }
+	>();
 	const rows = open
 		.map((c) => {
-			const log = `/data/${c.project}/logs/${c.id}.log`;
-			const logAgeS = existsSync(log)
-				? Math.round((now - statSync(log).mtimeMs) / 1000)
-				: null;
-			const sameProject = s.tasks.filter((t) => t.project === c.project);
-			let hold: string | null = null;
-			if (mergeHold !== null && c.stage === "merging") {
-				try {
-					hold = mergeHold(sameProject, c);
-				} catch (e) {
-					hold = `hold unknown: ${String(e).slice(0, 80)}`;
-				}
-			}
-			const depsOpen = (c.dependsOn ?? []).filter((d) => {
-				const t = byId.get(d);
-				return (
-					t === undefined || (t.stage !== "done" && t.cancelledAt === null)
-				);
-			});
+			// The complete project set from allCards, shaped for
+			// mergeHold's review reads: a done release or finding outside the
+			// window neither holds nor frees by accident, and leadAtDone rides
+			// real (a promoted lead holds nothing after its review finished). The
+			// loaded rows come first and win, so open cards keep their wide fields.
+			const loaded = s.tasks.filter((t) => t.project === c.project);
+			const loadedIds = new Set(loaded.map((t) => t.id));
+			const sameProject: Card[] = [
+				...loaded,
+				...s.allCards
+					.filter((t) => t.project === c.project && !loadedIds.has(t.id))
+					.map((t) => ({
+						...t,
+						title: t.sessionTitle,
+						leadAtDone: t.leadAtDone ?? false,
+					})),
+			];
+			const hold =
+				mergeHold !== null && c.stage === "merging"
+					? holdNote(
+							c,
+							sameProject,
+							now,
+							mergeHold,
+							reviewHoldsFor,
+							holdByReview,
+						)
+					: null;
 			const v = verdict(c, {
 				now,
-				logAgeS,
+				logAgeS: logAgeSeconds(c, now),
 				hold,
-				depsOpen,
+				leadHold: leadHoldFor(c, leadHoldOf),
+				depsOpen: openDeps(c, byId, prefixOf),
 				drain,
 				capFull: s.maxTotal !== null && running >= s.maxTotal,
 				cards: s.tasks,
@@ -286,54 +730,20 @@ export async function report(s: BoardState, now: number): Promise<string> {
 			if (v.verdict === "question")
 				questions.push(
 					`### ${c.project}/${c.id}: ${(c.title ?? "").slice(0, 90)}`,
-					...(c.asked ?? []).map(
-						(q, i) =>
-							`${i + 1}. ${q.question}${q.options?.length ? ` [${q.options.map((o, j) => (j === q.recommended ? "*" : "") + (o.label ?? "")).join(" | ")}]` : ""}`,
-					),
+					...(c.asked ?? []).map(askedLine),
 				);
 			return { c, v };
 		})
-		.sort(
-			(a, b) =>
-				(ORDER[a.v.verdict] ?? 5) - (ORDER[b.v.verdict] ?? 5) ||
-				a.c.id.localeCompare(b.c.id),
-		);
+		.sort(byVerdictThenId);
 	for (const { c, v } of rows)
 		out.push(
 			`| ${c.project}/${c.id} ${cell((c.title ?? "").slice(0, 50))} | ${c.stage}/${c.state} | ${v.verdict} | ${cell(v.note)} | ${cell(c.needsReason ?? "")} |`,
 		);
+	if (holdByReview.size > 0) out.push(...openReviewsSection(holdByReview, now));
 	out.push("", "## Main checkouts");
-	for (const p of s.projects) {
-		if (p.gitless) {
-			out.push(`- ${p.name}: gitless`);
-			continue;
-		}
-		const r = Bun.spawnSync([
-			"git",
-			"-C",
-			p.path,
-			"status",
-			"--porcelain",
-			"--branch",
-		]);
-		if (r.exitCode !== 0) {
-			out.push(
-				`- ${p.name}: git status failed: ${r.stderr.toString().trim().slice(0, 120)}`,
-			);
-			continue;
-		}
-		const [head, ...files] = r.stdout.toString().trim().split("\n");
-		if (head === undefined) {
-			out.push(`- ${p.name}: clean`);
-			continue;
-		}
-		const flag = AHEAD.test(head)
-			? " **ahead: check for a failed server push (skill step 4)**"
-			: "";
-		out.push(
-			`- ${p.name}: ${head}${files.length > 0 ? " DIRTY: " + files.join(" ; ") : " clean"}${flag}`,
-		);
-	}
+	for (const p of s.projects) out.push(checkoutLine(p));
+	out.push(...(await mainFindingsSection(s.projects)));
+	out.push(...hostFaultsSection(s.hostFaults));
 	if (questions.length > 0) out.push("", "## Questions", ...questions);
 	return out.join("\n");
 }
