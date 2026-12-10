@@ -9463,12 +9463,11 @@ exit 0
     // probeHealthWhile against a real fixture server, a child process with its own event
     // loop. `/slow-after` makes every later /health answer take 500 ms and holds its own
     // answer for 7 s, so the load climbs during the op and stays for the second control
-    // window. The floor checks below compare against 450, not 500: libuv schedules each
-    // timer against its cached loop time, so a true window lands up to a few
-    // milliseconds under the nominal delay (a 450 ms timer measured 449.6 ms), and the
-    // checks need that headroom to stay deterministic. `/stall` blocks the fixture's
-    // event loop for 1.5 s, the shape of an op that runs on the main loop instead of the
-    // worker.
+    // window. The floor checks below compare against 450, not 500: a backward
+    // wall-clock step between a probe's start and end reads turns a true 450 ms
+    // window into a 449 ms reading, and the checks need headroom against that to stay
+    // deterministic. `/stall` blocks the fixture's event loop for 1.5 s, the shape of
+    // an op that runs on the main loop instead of the worker.
     const fixtureSrc = `
       const http = require('node:http');
       let healthDelay = 0;
