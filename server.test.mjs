@@ -9489,6 +9489,7 @@ exit 0
       child.on('exit', code => reject(new Error(`probe fixture exited early (${code})`)));
     });
     const fixture = await startFixture();
+    let loadedWindow = null;
     try {
       // The stall runs first: `/slow-after` leaves /health slow for the rest of the fixture.
       const stalled = await probeHealthWhile(fixture.base, () => fetch(new URL('/stall', fixture.base)));
@@ -9502,8 +9503,9 @@ exit 0
       assert.ok(Math.min(...loaded.controlAfter) >= 450, `the second control window ran after the op and saw its load (best: ${Math.min(...loaded.controlAfter)} ms)`);
       assert.ok(Math.max(...loaded.times) >= 450, 'the op window saw the climbed load');
       assertFastProbes(loaded, 'the fixture op whose load stays after it');
+      loadedWindow = { min: Math.min(...loaded.controlAfter), max: Math.max(...loaded.controlAfter), worst: Math.max(...loaded.times) };
     } finally { fixture.child.kill(); }
-    console.log('ok - probeHealthWhile samples the second control window after the op, and a real stall fails the probe checks');
+    console.log(`ok - probeHealthWhile samples the second control window after the op, and a real stall fails the probe checks (loaded second-control window min/max: ${loadedWindow.min}/${loadedWindow.max} ms, op worst: ${loadedWindow.worst} ms)`);
   }
 
   {
