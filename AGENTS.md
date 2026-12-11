@@ -136,6 +136,7 @@ release.
 - When the card names a set of inputs by a rule about what a consumer reads or walks (dependency specs, workspace globs, remapped paths), enumerate that consumer's full resolution semantics and give each derived input class a fail-before test in the first commit; a rule-named set is not a closed set. A counter or diff that the card defines over a previous record (lost or kept skills, changed files, removed entries) is a rule-named set. Derive its identities from every source that the previous record can hold, never by extending a prefix list. Give each timing point where the count can be taken, including every failure exit, a fail-before test in the first commit.
 - A gate that prints diagnostics about content it scans validates that content first, and its regression test asserts value secrecy: quote only the key and the offending lines, never the value.
 - A gate that hunts a pattern in raw bytes runs before every normalizing transform (for example toStoredForm) in every caller path, with a fail-before test per path.
+- A ready report that cites timing or window values from a flake-prone test (min and max, durations, delays) cites values that the test itself prints at the assertion point (its ok-line or a harness EVIDENCE line), and a value that the turn computes after the run is not evidence (ALAT-286's post-hoc control-window timing claims drew a send-back, fix turn 1174.72 s).
 
 ## Merging changes
 
