@@ -5,8 +5,8 @@
       "skill": "user/agents/skills/check-ottr-board",
       "rule": "AE1",
       "file": "SKILL.md",
-      "key": "sha256:567131e635691d2821a7827b5ee8c69d0c7d2aea6a7a5cd84cf0164ba9cc098a",
-      "reason": "Reviewed 2026-11-19 (ALAT-193): both AE1 findings share this key; each is the static_parse_limit coverage note for scripts/board-report.ts reported at a SKILL.md reference. The script is a read-only reporter (GET /api/state, stat, git status); the analyzer flagged its own parse limit, not a misuse. Key recomputed 2026-11-20 (ALAT-199) for the vendored 137cad33 bytes; the script keeps its single GET /api/state call and gains no write. Key recomputed 2026-12-09 (ALAT-287) for the vendored e15b920 bytes; the script keeps its single GET /api/state call and gains no write. The TM1 entry from ALAT-142 is dropped: TM1 fires no more on these bytes under the pinned v2.13.6 in either scan context."
+      "key": "sha256:07967acfcdae5ae1d6d366216818e24ec23a436342125ffcc4532412ae8cf62f",
+      "reason": "Reviewed 2026-11-19 (ALAT-193): both AE1 findings share this key; each is the static_parse_limit coverage note for scripts/board-report.ts reported at a SKILL.md reference. The script is a read-only reporter (GET /api/state, stat, git status); the analyzer flagged its own parse limit, not a misuse. Key recomputed 2026-11-20 (ALAT-199) for the vendored 137cad33 bytes; the script keeps its single GET /api/state call and gains no write. Key recomputed 2026-12-09 (ALAT-287) for the vendored e15b920 bytes; the script keeps its single GET /api/state call and gains no write. The TM1 entry from ALAT-142 is dropped: TM1 fires no more on these bytes under the pinned v2.13.6 in either scan context. Key recomputed 2026-12-11 (ALAT-290) for the vendored 96ed996 bytes; the script keeps its single GET /api/state call and gains no write."
     }
   ]
 }
