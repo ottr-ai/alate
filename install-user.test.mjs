@@ -24,6 +24,13 @@ const home = join(tmp, 'home');
 // missing-data refusals into surprise installs.
 const childHome = join(tmp, 'child-home');
 mkdirSync(childHome);
+// The container image exports SKILLSPECTOR_BIN (Dockerfile ENV), and a host harness may let
+// it through. This file manages scanner resolution per sub-case, so the inherited value is
+// dropped here the same way the worker harness scrubs it: every env that wants a scanner
+// provides one (SKILLSPECTOR_BIN, SKILLSPECTOR_VENV, or PATH), and run() neutralizes the
+// default env for the rest. The real-scanner sections discover a pinned build through
+// SKILLSPECTOR_VENV or PATH instead.
+delete process.env.SKILLSPECTOR_BIN;
 const sandbox = (env = process.env) => {
   // A caller HOME that differs from this process's own home is an explicit fixture
   // decision (the scanner tests couple the venv location to it); every other child, and
@@ -82,9 +89,11 @@ const put = (rel, text) => { mkdirSync(join(data, 'user', rel, '..'), { recursiv
 const skillText = (name, body = `# ${name}\n`) => `---\nname: ${name}\ndescription: Test skill.\n---\n${body}`;
 const run = (extra, h = home, env, cwd) => {
   // Neutralize an inherited SKILLSPECTOR_BIN (the container image sets it) unless this call
-  // provides one: the tests below manage scanner resolution explicitly.
+  // provides one: the tests below manage scanner resolution explicitly. The check keys on
+  // the caller-provided env, not on resolved — the default env spreads process.env, so a
+  // check on resolved would never fire when the process itself carries the variable.
   const resolved = scanned || env ? (env ?? { ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv') }) : undefined;
-  if (resolved && !('SKILLSPECTOR_BIN' in resolved)) resolved.SKILLSPECTOR_BIN = '';
+  if (resolved && !('SKILLSPECTOR_BIN' in (env ?? {}))) resolved.SKILLSPECTOR_BIN = '';
   return spawnSync(process.execPath, [join(scriptDir, 'install-user.mjs'), '--home', h, ...extra], {
     encoding: 'utf8',
     cwd,
@@ -217,6 +226,42 @@ try {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /No user\/ snapshot/);
   assert.ok(r.stderr.includes(data), r.stderr);
+
+  // Regression (ALAT-296): an inherited SKILLSPECTOR_BIN never reaches a default-env child.
+  // run() used to test the RESOLVED env for the key, and the default env spreads process.env,
+  // so a test process carrying the variable (the container image sets it) kept it alive in
+  // every default-env child, which then scanned with the inherited scanner instead of the
+  // PATH stub. The check keys on the caller-provided env. The variable is set only inside
+  // this synchronous window: spawnSync blocks the event loop, and the file's only awaits sit
+  // in the gated layer section far below, so no sibling child can observe the mutation.
+  if (scanned) {
+    const leakBin = join(tmp, 'leak-bin');
+    const leakCalls = join(leakBin, 'calls.log');
+    mkdirSync(leakBin, { recursive: true });
+    writeFileSync(join(leakBin, 'skillspector'), [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> '${leakCalls}'`,
+      `if [ "$1" = "--version" ]; then echo 'SkillSpector v2.13.6'; exit 0; fi`,
+      shPrint(REJECT_REPORT),
+      'exit 1',
+      '',
+    ].join('\n'));
+    chmodSync(join(leakBin, 'skillspector'), 0o755);
+    const leakData = join(tmp, 'bin-leak-data');
+    mkdirSync(join(leakData, 'user/omp/agent/skills/leak-clean'), { recursive: true });
+    writeFileSync(join(leakData, 'user/omp/agent/skills/leak-clean/SKILL.md'), skillText('leak-clean'));
+    const prevBin = process.env.SKILLSPECTOR_BIN;
+    try {
+      process.env.SKILLSPECTOR_BIN = join(leakBin, 'skillspector');
+      const leakResult = run(['--data', leakData, '--skip-plugins'], join(tmp, 'bin-leak-home'));
+      assert.equal(leakResult.status, 0, `a default-env child never runs an inherited SKILLSPECTOR_BIN (${join(leakBin, 'skillspector')}): ${leakResult.stderr}`);
+      assert.ok(!existsSync(leakCalls), 'the inherited scanner binary never executed');
+      assert.ok(readFileSync(callsLog, 'utf8').includes('leak-clean'), 'the child scanned with the PATH stub');
+    } finally {
+      if (prevBin === undefined) delete process.env.SKILLSPECTOR_BIN;
+      else process.env.SKILLSPECTOR_BIN = prevBin;
+    }
+  }
 
   // The structure gate checks source bytes before scans, writes, deletions, or layer creation.
   if (scanned) {
