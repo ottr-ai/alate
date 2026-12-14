@@ -9438,11 +9438,13 @@ exit 0
   // it, and the two merge-push failures in this family measured their worst sample at
   // 410-421 ms against a 311-347 ms ceiling while both control windows stayed fast (the
   // number of probes over the ceiling was not logged), so a bounded number of outliers
-  // passes. Two hard caps keep real stalls visible: any sample at or over twice the
-  // ceiling fails, calibrated between the measured 410-421 ms jitter and the 750-1000 ms
-  // stalls the call sites name for a synchronous copy or import, and three or more
-  // samples at or over the ceiling fail, because repeated stalls stretch repeated
-  // probes.
+  // passes. Two hard caps keep real stalls visible. The stall cap is absolute, 600 ms:
+  // it must not scale with control noise, because a noisy control window lifts the
+  // control-relative ceiling (210 ms of idle noise lifts it to 510 ms) and a cap derived
+  // from that ceiling admitted a lone 1000 ms probe at the snapshot-copy site and 750 ms
+  // probes at the bulk-import and file-edit sites, the synchronous-copy and -import
+  // stalls those sites exist to catch. And three or more samples at or over the ceiling
+  // fail, because repeated stalls stretch repeated probes.
   const assertFastProbes = (probeRun, label, bound = 300) => {
     const { times, at, runEnd, control, controlAfter } = probeRun;
     assert.ok(times.length >= 10, `at least 10 probes ran while ${label} held the worker (${times.length})`);
@@ -9451,8 +9453,8 @@ exit 0
     const worst = Math.max(...times);
     const controlWorst = Math.max(...control, ...controlAfter);
     const ceiling = Math.max(bound, controlWorst + bound);
-    const stallCap = 2 * ceiling;
-    assert.ok(worst < stallCap, `every health probe stayed under ${Math.round(stallCap)} ms during ${label} (worst: ${Math.round(worst)} ms, idle control worst: ${Math.round(controlWorst)} ms)`);
+    const stallCap = 600;
+    assert.ok(worst < stallCap, `every health probe stayed under ${stallCap} ms during ${label} (worst: ${Math.round(worst)} ms, idle control worst: ${Math.round(controlWorst)} ms)`);
     const over = times.filter(t => t >= ceiling);
     assert.ok(over.length <= 2, `${over.length} health probes ran at or over ${Math.round(ceiling)} ms while ${label} held the worker (worst: ${Math.round(worst)} ms, over: ${over.map(t => Math.round(t)).join('/')} ms, idle control worst: ${Math.round(controlWorst)} ms)`);
   };
@@ -9464,16 +9466,25 @@ exit 0
     assertFastProbes({ ...op, control: [26], controlAfter: [180] }, 'the synthetic loaded op');
     // The merge-push failure shape (run 48776116808), injected into the real helper:
     // control windows at 47 ms, worst sample 410 ms, label and numbers as CI printed
-    // them. The worst sample sits between the measured 410-421 ms jitter and twice the
-    // ceiling (694 ms), and the over-ceiling count was not logged, so the run passes
+    // them. The worst sample sits between the measured 410-421 ms jitter and the
+    // 600 ms stall cap, and the over-ceiling count was not logged, so the run passes
     // with one outlier inside both caps.
     assertFastProbes({ ...op, times: [...Array(12).fill(20), 410], control: [47], controlAfter: [47] }, 'the bulk import');
-    // One long stall must still fail: a synchronous snapshot copy stalls /health for
-    // about a second, far over twice the ceiling.
+    // One long stall must still fail, at any level of control noise: a synchronous
+    // snapshot copy stalls /health for about a second, far over the absolute cap.
     assert.throws(() => assertFastProbes({ times: [...Array(40).fill(20), 1000], at: [...Array(41).fill(50)], runEnd: 100, control: [11], controlAfter: [11] }, 'the 384 MB snapshot copy'),
-      /every health probe stayed under 622 ms .*worst: 1000 ms, idle control worst: 11 ms/, 'a lone 1 s stall fails twice the ceiling');
+      /every health probe stayed under 600 ms .*worst: 1000 ms, idle control worst: 11 ms/, 'a lone 1 s stall fails the absolute cap');
     assert.throws(() => assertFastProbes({ times: [...Array(40).fill(20), 5000, 5000], at: [...Array(42).fill(50)], runEnd: 100, control: [11], controlAfter: [11] }, 'the 384 MB snapshot copy'),
-      /every health probe stayed under 622 ms .*worst: 5000 ms, idle control worst: 11 ms/, 'two 5 s stalls fail twice the ceiling');
+      /every health probe stayed under 600 ms .*worst: 5000 ms, idle control worst: 11 ms/, 'two 5 s stalls fail the absolute cap');
+    // Regression pins for the noisy-control shapes the control-scaled cap missed: with
+    // 210 ms of idle noise the old cap sat at 1020 ms and admitted the 1 s stall, and
+    // with 80 ms it sat at 760 ms and admitted 750 ms stalls.
+    assert.throws(() => assertFastProbes({ times: [...Array(40).fill(20), 1000], at: [...Array(41).fill(50)], runEnd: 100, control: [210], controlAfter: [210] }, 'the 384 MB snapshot copy'),
+      /every health probe stayed under 600 ms .*worst: 1000 ms, idle control worst: 210 ms/, 'a lone 1 s stall fails the absolute cap at 210 ms of control noise');
+    assert.throws(() => assertFastProbes({ times: [...Array(40).fill(20), 750], at: [...Array(41).fill(50)], runEnd: 100, control: [80], controlAfter: [80] }, 'the bulk import'),
+      /every health probe stayed under 600 ms .*worst: 750 ms, idle control worst: 80 ms/, 'a 750 ms stall fails the absolute cap at 80 ms of control noise');
+    assert.throws(() => assertFastProbes({ times: [...Array(42).fill(20), 750], at: [...Array(43).keys()].map(k => 30 * (k + 1)), runEnd: 1500, control: [80], controlAfter: [80] }, 'the file edit'),
+      /every health probe stayed under 600 ms .*worst: 750 ms, idle control worst: 80 ms/, 'a 750 ms stall fails the absolute cap with plenty of served probes');
     // Two back-to-back moderate bursts stretch two probes; that stays inside the count
     // allowance and under the cap.
     assertFastProbes({ ...op, times: [...Array(12).fill(20), 415, 415], at: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], control: [26], controlAfter: [20] }, 'the synthetic two-outlier op');
@@ -9488,7 +9499,7 @@ exit 0
     // worst sample.
     assert.throws(() => assertFastProbes({ times: Array(12).fill(20), at: [50, ...Array(11).fill(200)], runEnd: 100, control: [900], controlAfter: [900] }, 'the synthetic stalled op'),
       /answered 1 probes while the synthetic stalled op held the worker/, 'a stalled main loop fails the served-during-op check');
-    console.log('ok - assertFastProbes keeps a hard stall cap (lone 1000 ms sample over a 311 ms ceiling fails at 622 ms; worst 410 ms over a 347 ms ceiling passes) and tolerates at most two at-or-over-ceiling outliers (415/415/326 ms over 326 ms fails)');
+    console.log('ok - assertFastProbes keeps an absolute 600 ms stall cap (lone 1000 ms and 750 ms samples fail it at 11, 80 and 210 ms of control noise; worst 410 ms over a 347 ms ceiling passes) and tolerates at most two at-or-over-ceiling outliers (415/415/326 ms over 326 ms fails)');
   }
   {
     // probeHealthWhile against a real fixture server, a child process with its own event
