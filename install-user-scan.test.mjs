@@ -106,7 +106,11 @@ try {
         ALATE_DATA: join(tmp, 'no-aldata'),
         SKILLSPECTOR_BIN: '',
         SKILLSPECTOR_VENV: join(t.root, 'no-venv'),
-        PATH: opts.noStub ? '/usr/bin:/bin' : `${t.stub}${delimiter}${process.env.PATH ?? ''}`,
+        // Hermetic PATH: the stub is the only skillspector a child can resolve. A real
+        // pinned scanner later on PATH (the image ships /usr/local/bin/skillspector)
+        // otherwise serves a scan spawn after a self-deleting stub, and the run succeeds
+        // with a scanner the candidate chain never probed.
+        PATH: opts.noStub ? '/usr/bin:/bin' : `${t.stub}${delimiter}/usr/bin${delimiter}/bin`,
         ...(opts.env ?? {}),
       };
       for (const key of opts.drop ?? []) delete env[key];

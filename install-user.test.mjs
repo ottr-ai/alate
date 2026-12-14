@@ -2059,10 +2059,38 @@ try {
       // keeps another trusted scanner from rescuing the run — the shim's verdict is the
       // one under test.
       const shimInterpreter = readFileSync(scannerBin, 'utf8').split('\n', 1)[0]?.replace(/^#!\s*/, '').trim() ?? '';
-      writeFileSync(join(shimDir, 'bin', 'skillspector'), `#!/bin/sh\nexec '${shimInterpreter}' '${shadowPy}' "$@"\n`);
-      chmodSync(join(shimDir, 'bin', 'skillspector'), 0o755);
+      const shimBin = join(shimDir, 'bin', 'skillspector');
+      writeFileSync(shimBin, `#!/bin/sh\nexec '${shimInterpreter}' '${shadowPy}' "$@"\n`);
+      chmodSync(shimBin, 0o755);
+      // A non-root test process cannot chown the shim to root, and the candidate chain
+      // serves only a root-owned venv scanner. The preload hook reports uid 0 for the shim
+      // path inside this one child (the swap-hook injection pattern above): the run
+      // executes the real accept path — probe, shadowed scan, refusal — instead of the
+      // skip branch. The hook rides NODE_OPTIONS, so no other child sees it.
+      const uidHook = join(tmp, 'shim-uid-hook.mjs');
+      writeFileSync(uidHook, [
+        "import fs from 'node:fs';",
+        "import { syncBuiltinESMExports } from 'node:module';",
+        "import { resolve } from 'node:path';",
+        `const shimBin = ${JSON.stringify(shimBin)};`,
+        "for (const name of ['statSync', 'lstatSync']) {",
+        '  const real = fs[name];',
+        '  fs[name] = (p, ...rest) => {',
+        '    const st = real(p, ...rest);',
+        "    if (st && typeof p === 'string' && resolve(p) === shimBin) st.uid = 0;",
+        '    return st;',
+        '  };',
+        '}',
+        'syncBuiltinESMExports();',
+        '',
+      ].join('\n'));
       r = run(['--data', data, '--skip-plugins'], join(tmp, 'diverge-home'),
-        { ...process.env, SKILLSPECTOR_VENV: shimDir, PATH: '/usr/bin:/bin' });
+        {
+          ...process.env,
+          SKILLSPECTOR_VENV: shimDir,
+          PATH: '/usr/bin:/bin',
+          NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${pathToFileURL(uidHook).href}`].filter(Boolean).join(' '),
+        });
       assert.equal(r.status, 1, 'a build that diverges from the pin refuses the run');
       assert.match(r.stdout, /SkillSpector rejected/);
       assert.match(r.stdout, /break-ui/);
