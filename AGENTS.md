@@ -137,6 +137,7 @@ release.
 - A gate that prints diagnostics about content it scans validates that content first, and its regression test asserts value secrecy: quote only the key and the offending lines, never the value.
 - A gate that hunts a pattern in raw bytes runs before every normalizing transform (for example toStoredForm) in every caller path, with a fail-before test per path.
 - A ready report that cites timing or window values from a flake-prone test (min and max, durations, delays) cites values that the test itself prints at the assertion point (its ok-line or a harness EVIDENCE line), and a value that the turn computes after the run is not evidence (ALAT-286's post-hoc control-window timing claims drew a send-back, fix turn 1174.72 s).
+- A change that adds a tolerance, outlier allowance, or retry window to a flaky timing check states in its first commit every failure shape that the tolerance must still reject, and the quantity that separates each shape from the tolerated noise. When no single threshold separates the shapes from the noise, the check keys on the separating quantity (an absolute stall floor, a control-derived jitter bound), never on one flat cutoff, and pins each shape with a red-before test. ALAT-289 tuned one outlier threshold through three pre-merge send-backs (about 65 minutes of fix turns) before the two-piece stall ceiling max(controlWorst + bound, 500 ms) replaced it.
 
 ## Merging changes
 
