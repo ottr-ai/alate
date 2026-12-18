@@ -9389,20 +9389,83 @@ exit 0
   // and once right after the op, so the worst-probe bound can follow the host's measured
   // noise: on a loaded machine a single wall-clock sample cannot tell host jitter from a
   // real stall, and load that climbs during the op shows in the second window.
-  const probeHealthWhile = async (base, run) => {
+  // Evidence for one probe window, computed from the sampler's stream: the cpu
+  // integral across the window (bracketed within 60 ms of the edges; valid across
+  // sampling gaps because ticks integrate) and whether the thread sat in
+  // uninterruptible io anywhere inside it. A coverage hole wider than 150 ms marks
+  // the io evidence unknown; null evidence refuses the re-measure, so the gate
+  // stays fail-safe.
+  const mainThreadEvidence = (samples, started, finished) => {
+    const idx = [];
+    for (let i = 0; i < samples.length; i++) if (samples[i].t >= started && samples[i].t <= finished) idx.push(i);
+    if (!idx.length) return { cpu: null, ioWait: null };
+    const a = idx[0] > 0 ? samples[idx[0] - 1] : samples[0];
+    const b = idx[idx.length - 1] < samples.length - 1 ? samples[idx[idx.length - 1] + 1] : samples[samples.length - 1];
+    // The brackets must hug both edges: a bracket sitting inside the window leaves
+    // the head or tail segment out of the integral, and work hidden in just that
+    // segment could slip under the epsilon below.
+    if (a.cpu === null || b.cpu === null || a.t < started - 60 || a.t > started + 15 || b.t > finished + 60 || b.t < finished - 15) return { cpu: null, ioWait: null };
+    const cpu = b.cpu - a.cpu;
+    const span = [a, ...idx.map(i => samples[i]), b];
+    if (span.some((s, i) => i > 0 && s.t - span[i - 1].t > 150)) return { cpu, ioWait: null };
+    if (span.some(s => s.state === null)) return { cpu, ioWait: null };
+    return { cpu, ioWait: span.some(s => s.state === 'D') };
+  };
+  const probeHealthWhile = async (base, run, watchMain) => {
     const times = [];
     const at = [];
     const control = [];
     const controlAfter = [];
+    // With an evidence source, a dedicated sampler polls the server's MAIN thread
+    // every ~3 ms through the run — cpu ticks (utime+stime) and the thread state.
+    // The source is a pid (read from procfs) or an injected read function, so the
+    // pipeline and its refusal diagnostics stay testable without procfs. Per
+    // op-window probe the run records the cpu integral across that probe's whole
+    // window and whether the thread sat in uninterruptible io anywhere inside it.
+    // The boundary-instant reads of the earlier round missed work and io waits that
+    // sit between two reads, and a half-window ratio discounted real blocks, so a
+    // clean retry could hide a strict failure; the integral with the fail-safe
+    // epsilon below closes both. A long sample with sustained main-thread cpu or
+    // an io wait is the signature of an op running on the loop; a long sample with
+    // a measured-idle thread can only come from the environment, because leaving
+    // uninterruptible io needs cpu and a starved machine denies it, so an io wait
+    // that spans a sampling gap is still seen when polling resumes.
+    const cpu = watchMain ? [] : null;
+    const ioWait = watchMain ? [] : null;
+    const samples = watchMain ? [] : null;
     let done = false;
     let failure = null;
+    const readMain = typeof watchMain === 'function' ? watchMain
+      : typeof watchMain === 'number' ? () => {
+          try {
+            const stat = readFileSync(`/proc/${watchMain}/task/${watchMain}/stat`, 'utf8');
+            const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+            return { cpu: Number(fields[11]) + Number(fields[12]), state: fields[0] };
+          } catch { return null; }
+        } : null;
+    if (readMain) {
+      (async () => {
+        while (!done) {
+          const t = Date.now();
+          const read = readMain();
+          samples.push({ t, cpu: read?.cpu ?? null, state: read?.state ?? null });
+          await new Promise(resolve => setTimeout(resolve, 3));
+        }
+      })();
+    }
     const probe = async into => {
+      const started = into === times ? Date.now() : null;
       const t0 = Date.now();
       try {
         const r = await fetch(new URL('/health', base));
         if (r.status !== 200) failure ??= `health probe answered ${r.status}`;
       } catch (err) { failure ??= `health probe failed: ${err.message}`; }
       into.push(Date.now() - t0);
+      if (into === times && samples) {
+        const ev = mainThreadEvidence(samples, started, Date.now());
+        cpu.push(ev.cpu);
+        ioWait.push(ev.ioWait);
+      }
       return Date.now();
     };
     const sampleControl = async into => {
@@ -9426,7 +9489,7 @@ exit 0
     await loop;
     await sampleControl(controlAfter);
     assert.equal(failure, null, failure ?? 'probes ok');
-    return { result, times, at, runEnd, control, controlAfter, elapsed: runEnd - startedAt };
+    return { result, times, at, runEnd, control, controlAfter, elapsed: runEnd - startedAt, cpu, ioWait };
   };
   // Worker isolation is the property under test: while the op holds the worker, the
   // main event loop keeps serving /health. A loop blocked by the op cannot answer any
@@ -9463,6 +9526,59 @@ exit 0
     assert.ok(worst < stallCeiling, `every health probe stayed under ${Math.round(stallCeiling)} ms during ${label} (worst: ${Math.round(worst)} ms, idle control worst: ${Math.round(controlWorst)} ms)`);
     const over = times.filter(t => t >= ceiling);
     assert.ok(over.length <= 2, `${over.length} health probes ran at or over ${Math.round(ceiling)} ms while ${label} held the worker (worst: ${Math.round(worst)} ms, over: ${over.map(t => Math.round(t)).join('/')} ms, idle control worst: ${Math.round(controlWorst)} ms)`);
+  };
+  // One long sample cannot tell a throttled healthy loop from a partially stalled
+  // one: the probe loop is serialized, so a main-loop stall records as exactly one
+  // long sample from the racing request while every count check passes, and a shared
+  // CI host's cgroup CPU or disk-writeback throttling while the op holds the disk
+  // records the same shape before either idle control window samples it. No widened
+  // band is fail-safe, and no sample shape separates the two, so the re-measure is
+  // gated on measured main-thread evidence: with the server pid passed to
+  // probeHealthWhile, a continuous sampler records the main thread's cpu integral
+  // and its uninterruptible-io waits across every op-window probe. A rejected pass
+  // only re-measures when the main thread was measured idle across every rejected
+  // sample — cpu within serving noise and no io wait anywhere in the window — the
+  // one state a main-loop-blocking defect cannot produce, because blocking the loop
+  // means running user code or blocking kernel io on that thread. A rejected pass
+  // whose probe or served counts already fail, whose rejected samples show sustained
+  // cpu or any io wait, whose evidence carries a coverage hole, or that carries no
+  // usable evidence at all, stands without a re-measure.
+  const stallShapedRejection = (probeRun, bound) => {
+    const { times, at, runEnd, control, controlAfter, cpu, ioWait } = probeRun;
+    if (times.length < 10 || at.filter(t => t < runEnd).length < 3) return 'the loop answered too few probes during the op';
+    const ceiling = Math.max(bound, Math.max(...control, ...controlAfter) + bound);
+    if (!Array.isArray(cpu) || !Array.isArray(ioWait) || cpu.length !== times.length || ioWait.length !== times.length) return 'the run carries no main-thread evidence';
+    for (let i = 0; i < times.length; i++) {
+      if (times[i] < ceiling) continue;
+      if (cpu[i] === null || ioWait[i] === null) return 'the run carries no main-thread evidence';
+      // Serving noise epsilon: a healthy loop answers a probe in microseconds, so
+      // more than 30 ms of cpu inside one long window is sustained loop work — the
+      // guarded class — however the thread spent the rest of the window. The
+      // earlier half-window ratio discounted exactly such blocks: 50 ticks of real
+      // work inside a 1183 ms window counted as idle and a clean retry hid the
+      // strict failure.
+      if (cpu[i] * 10 > 30) return `the main thread burned ${cpu[i] * 10} ms cpu during a ${Math.round(times[i])} ms sample`;
+      if (ioWait[i]) return 'the main thread sat in uninterruptible io during a rejected sample';
+    }
+    return null;
+  };
+  const assertFastProbesRetried = async (measure, label, bound = 300) => {
+    const first = await measure();
+    try {
+      assertFastProbes(first, label, bound);
+      return first;
+    } catch (firstErr) {
+      const stall = stallShapedRejection(first, bound);
+      if (stall) throw new Error(`${label}: refusing to re-measure a stall-shaped rejection (${stall}): ${firstErr.message}`);
+      const retried = await measure();
+      try {
+        assertFastProbes(retried, label, bound);
+      } catch (retryErr) {
+        throw new Error(`${label}: the strict re-measure on a fresh fixture also failed: ${retryErr.message}`, { cause: firstErr });
+      }
+      console.log(`ok - ${label} passed the strict re-measure on a fresh fixture (first pass rejected: ${firstErr.message})`);
+      return retried;
+    }
   };
   {
     // assertFastProbes on synthetic runs. The ALAT-217 shape: a quiet first control
@@ -9511,6 +9627,108 @@ exit 0
     console.log('ok - assertFastProbes keeps the stall ceiling at max(controlWorst + bound, 500 ms) (610 ms at 502 ms of control noise passes; 550 ms probes at 210 and 80 ms of control noise and 1000/5000 ms stalls fail) and tolerates at most two at-or-over-ceiling outliers (415/415/326 ms over 326 ms fails)');
   }
   {
+    // assertFastProbesRetried on top of the merged tolerance stack. The CI shapes
+    // the stack already absorbs outright: the merge-run jitter shape (one 421 ms
+    // sample over a 311 ms control ceiling) and a 496 ms stall both sit under the
+    // 500 ms stall floor, so assertFastProbes passes them without any re-measure.
+    // The re-measure exists for the rejections the stack still emits: a sample at
+    // or over the stall floor, or three or more over the control-relative ceiling.
+    // The stall shapes there carry measured main-thread work (a loop block runs on
+    // the main thread), so they refuse; a rejected sample with measured-idle cpu
+    // and no io wait settles on one strict re-measure, whose pass must hold the
+    // same strict checks.
+    const idle = { cpu: Array(13).fill(0), ioWait: Array(13).fill(false) };
+    const jitterPass = { times: [...Array(12).fill(20), 421], at: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], runEnd: 100, control: [11], controlAfter: [11], ...idle };
+    const stallHeavy = { times: [1492, ...Array(114).fill(15)], at: [1492, ...Array.from({ length: 114 }, (_, i) => 1505 + 25 * i)], runEnd: 2700, control: [3], controlAfter: [3], cpu: [80, ...Array(114).fill(0)], ioWait: [false, ...Array(114).fill(false)] };
+    const stallQuick = { times: [550, ...Array(114).fill(15)], at: [550, ...Array.from({ length: 114 }, (_, i) => 563 + 25 * i)], runEnd: 1700, control: [3], controlAfter: [3], cpu: [30, ...Array(114).fill(0)], ioWait: [false, ...Array(114).fill(false)] };
+    const freshPass = { times: Array(12).fill(20), at: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], runEnd: 100, control: [11], controlAfter: [11], ...idle };
+    // The tolerance stack absorbs the one-off jitter shape outright: the worst
+    // sample sits under the 500 ms stall floor and the over-ceiling count is one,
+    // so assertFastProbes passes it with no re-measure at all.
+    let jitterRuns = 0;
+    await assertFastProbesRetried(() => { jitterRuns++; return jitterPass; }, 'the synthetic jitter op');
+    assert.equal(jitterRuns, 1, 'the jitter shape passes outright with no re-measure');
+    // Both stall shapes refuse without a re-measure: the rejected sample shows the
+    // main thread working, the signature of an op on the loop.
+    let heavyRuns = 0;
+    await assert.rejects(() => assertFastProbesRetried(() => { heavyRuns++; return stallHeavy; }, 'the synthetic heavy stall'),
+      /refusing to re-measure a stall-shaped rejection \(the main thread burned 800 ms cpu during a 1492 ms sample\): every health probe stayed under 500 ms during the synthetic heavy stall \(worst: 1492 ms, idle control worst: 3 ms\)/,
+      'the 1.5 s stall shape refuses on its cpu evidence');
+    assert.equal(heavyRuns, 1, 'a stall-shaped rejection stands without a re-measure');
+    let quickRuns = 0;
+    await assert.rejects(() => assertFastProbesRetried(() => { quickRuns++; return stallQuick; }, 'the synthetic quick stall'),
+      /refusing to re-measure a stall-shaped rejection \(the main thread burned 300 ms cpu during a 550 ms sample\): every health probe stayed under 500 ms during the synthetic quick stall \(worst: 550 ms, idle control worst: 3 ms\)/,
+      'the 550 ms stall shape refuses on its cpu evidence');
+    assert.equal(quickRuns, 1, 'the 550 ms stall shape spends none of the re-measure budget');
+    // A rejected run without evidence refuses too: the gate is fail-safe by
+    // construction, and one clean fresh pass alone forgives nothing.
+    let bareRuns = 0;
+    const bareStall = { times: stallHeavy.times, at: stallHeavy.at, runEnd: stallHeavy.runEnd, control: stallHeavy.control, controlAfter: stallHeavy.controlAfter };
+    await assert.rejects(() => assertFastProbesRetried(() => { bareRuns++; return bareRuns === 1 ? bareStall : freshPass; }, 'the synthetic bare stall'),
+      /refusing to re-measure a stall-shaped rejection \(the run carries no main-thread evidence\): every health probe stayed under 500 ms during the synthetic bare stall \(worst: 1492 ms, idle control worst: 3 ms\)/,
+      'a rejected run without main-thread evidence refuses the re-measure');
+    assert.equal(bareRuns, 1, 'the fail-safe refusal keeps the first rejection standing with one measurement');
+    // Measured idleness that persists into the fresh pass rejects: the re-measure
+    // never accepts a rejection, its pass must hold the strict checks.
+    const idleTail = { times: [513, ...Array(114).fill(15)], at: [513, ...Array.from({ length: 114 }, (_, i) => 530 + 25 * i)], runEnd: 1500, control: [11], controlAfter: [11], cpu: [0, ...Array(114).fill(0)], ioWait: [false, ...Array(114).fill(false)] };
+    let lastingRuns = 0;
+    await assert.rejects(() => assertFastProbesRetried(() => { lastingRuns++; return idleTail; }, 'the synthetic idle-tail throttle'),
+      /the strict re-measure on a fresh fixture also failed: every health probe stayed under 500 ms during the synthetic idle-tail throttle \(worst: 513 ms, idle control worst: 11 ms\)/,
+      'a throttle that persists into the fresh pass fails both passes');
+    assert.equal(lastingRuns, 2, 'the re-measure budget stays at one when the fresh pass rejects too');
+    let cleanRuns = 0;
+    await assertFastProbesRetried(() => { cleanRuns++; return freshPass; }, 'the synthetic clean op');
+    assert.equal(cleanRuns, 1, 'a passing first pass runs no re-measure');
+    let brokenRuns = 0;
+    await assert.rejects(() => assertFastProbesRetried(() => { brokenRuns++; throw new Error('fixture setup failed'); }, 'the synthetic broken op'),
+      /fixture setup failed/, 'a measurement error fails without a re-measure');
+    assert.equal(brokenRuns, 1, 'only a strict rejection with a measured-idle main thread runs the re-measure');
+    // The injected-D slice (check round 3, blocker on the boundary reads): a D
+    // state strictly between the window edges of a 513 ms probe with zero cpu —
+    // the boundary-instant reads recorded ioWait=false there and a clean retry hid
+    // the strict failure. The window-covering sampler must see it.
+    const injected = Array.from({ length: 172 }, (_, i) => ({ t: i * 3, cpu: 0, state: i === 100 ? 'D' : 'S' }));
+    const midWindow = mainThreadEvidence(injected, 0, 513);
+    assert.equal(midWindow.ioWait, true, 'the sampler sees a D state between the window edges');
+    assert.equal(midWindow.cpu, 0, 'the io wait contributed no cpu');
+    // A sampling gap wider than the slack marks the io evidence unknown; the gate
+    // then refuses instead of guessing.
+    const gapped = [{ t: 0, cpu: 0, state: 'S' }, { t: 3, cpu: 0, state: 'S' }, { t: 400, cpu: 0, state: 'S' }, { t: 403, cpu: 0, state: 'S' }];
+    assert.deepEqual(mainThreadEvidence(gapped, 0, 403), { cpu: 0, ioWait: null }, 'a coverage hole marks the io evidence unknown');
+    // The round-3 injected shape for the cpu evidence: 50 ticks of real work inside
+    // a 1183 ms window — below the earlier half-window ratio, far above the serving
+    // noise of a healthy loop. The epsilon refuses it.
+    const stallPaused = { times: [1183, ...Array(114).fill(15)], at: [1183, ...Array.from({ length: 114 }, (_, i) => 1200 + 25 * i)], runEnd: 2200, control: [3], controlAfter: [3], cpu: [50, ...Array(114).fill(0)], ioWait: [false, ...Array(114).fill(false)] };
+    let pausedRuns = 0;
+    await assert.rejects(() => assertFastProbesRetried(() => { pausedRuns++; return pausedRuns === 1 ? stallPaused : freshPass; }, 'the synthetic paused stall'),
+      /refusing to re-measure a stall-shaped rejection \(the main thread burned 500 ms cpu during a 1183 ms sample\): every health probe stayed under 500 ms during the synthetic paused stall \(worst: 1183 ms, idle control worst: 3 ms\)/,
+      'a partial cpu block refuses on its integral evidence');
+    assert.equal(pausedRuns, 1, 'the paused block spends none of the re-measure budget');
+    // The classifier's guard branches, each pinned at the wrapper level so their
+    // removal fails a test: check round 4 removed the io-wait guard and the
+    // unknown-evidence guard and both committed blocks stayed green.
+    const ioStall = { times: [513, ...Array(114).fill(15)], at: [513, ...Array.from({ length: 114 }, (_, i) => 530 + 25 * i)], runEnd: 1500, control: [3], controlAfter: [3], cpu: [0, ...Array(114).fill(0)], ioWait: [true, ...Array(114).fill(false)] };
+    let ioRuns = 0;
+    await assert.rejects(() => assertFastProbesRetried(() => { ioRuns++; return ioRuns === 1 ? ioStall : freshPass; }, 'the synthetic io-blocked op'),
+      /refusing to re-measure a stall-shaped rejection \(the main thread sat in uninterruptible io during a rejected sample\): every health probe stayed under 500 ms during the synthetic io-blocked op \(worst: 513 ms, idle control worst: 3 ms\)/,
+      'an io wait on a rejected sample refuses the re-measure');
+    assert.equal(ioRuns, 1, 'the io-blocked run spends none of the re-measure budget');
+    const unknownEvidence = { times: [513, ...Array(114).fill(15)], at: [513, ...Array.from({ length: 114 }, (_, i) => 530 + 25 * i)], runEnd: 1500, control: [3], controlAfter: [3], cpu: [null, ...Array(114).fill(0)], ioWait: [null, ...Array(114).fill(false)] };
+    let unknownRuns = 0;
+    await assert.rejects(() => assertFastProbesRetried(() => { unknownRuns++; return unknownRuns === 1 ? unknownEvidence : freshPass; }, 'the synthetic unknown-evidence op'),
+      /refusing to re-measure a stall-shaped rejection \(the run carries no main-thread evidence\): every health probe stayed under 500 ms during the synthetic unknown-evidence op \(worst: 513 ms, idle control worst: 3 ms\)/,
+      'a rejected sample with unknown evidence refuses the re-measure');
+    assert.equal(unknownRuns, 1, 'the unknown-evidence run spends none of the re-measure budget');
+    // The cpu integral requires brackets that hug both window edges: work at the
+    // head or tail of a window whose brackets sit inside it must not escape the
+    // integral (the round-4 edge under-count).
+    const headHeavy = [{ t: 25, cpu: 5, state: 'S' }, { t: 28, cpu: 5, state: 'S' }];
+    assert.deepEqual(mainThreadEvidence(headHeavy, 0, 28), { cpu: null, ioWait: null }, 'a start bracket that does not hug the window refuses evidence');
+    const tailHeavy = [{ t: 0, cpu: 0, state: 'S' }, { t: 3, cpu: 0, state: 'S' }, { t: 490, cpu: 3, state: 'S' }];
+    assert.deepEqual(mainThreadEvidence(tailHeavy, 0, 518), { cpu: null, ioWait: null }, 'an end bracket that does not hug the window refuses evidence');
+    console.log('ok - assertFastProbesRetried unlocks the re-measure only on measured main-thread idleness, refuses sustained cpu above serving noise and any io wait, and never accepts a rejection');
+  }
+  {
     // probeHealthWhile against a real fixture server, a child process with its own event
     // loop. `/slow-after` makes every later /health answer take 500 ms and holds its own
     // answer for 7 s, so the load climbs during the op and stays for the second control
@@ -9526,6 +9744,7 @@ exit 0
         if (req.url === '/health') return setTimeout(() => res.end('ok'), healthDelay);
         if (req.url === '/slow-after') { healthDelay = 500; return setTimeout(() => res.end('done'), 7000); }
         if (req.url === '/stall') { const end = Date.now() + 1500; while (Date.now() < end); return res.end('stalled'); }
+        if (req.url === '/halfstall') { const end = Date.now() + 1500; while (Date.now() < end); setTimeout(() => res.end('half'), 683); return; }
         res.statusCode = 404; res.end();
       }).listen(0, '127.0.0.1', function () { console.log(this.address().port); });`;
     const startFixture = () => new Promise((resolve, reject) => {
@@ -9549,6 +9768,50 @@ exit 0
       assert.throws(() => assertFastProbes(stalled, 'the stalled fixture op'),
         /at least 10 probes ran while the stalled fixture op held the worker \([0-3]\)/, 'a real stalled loop fails assertFastProbes');
       assert.ok(stalled.at.filter(t => t < stalled.runEnd).length < 3, 'a real stalled loop answers fewer than 3 probes during the op');
+      // The blocked-loop check, with a real blocked loop: `/stall` blocks the
+      // fixture's event loop for 1.5 s on every call, and the measured pass carries
+      // main-thread evidence. The strict pass rejects and the refusal fires without
+      // spending the re-measure: an op on the loop gets no forgiveness.
+      let stallRetries = 0;
+      await assert.rejects(() => assertFastProbesRetried(() => { stallRetries++; return probeHealthWhile(fixture.base, () => fetch(new URL('/stall', fixture.base)), fixture.child.pid); }, 'the re-measured stalled fixture op'),
+        /refusing to re-measure a stall-shaped rejection \(the loop answered too few probes during the op\): at least 10 probes ran while the re-measured stalled fixture op held the worker \(\d+\)/,
+        'a real loop-blocking op is refused without a re-measure');
+      assert.equal(stallRetries, 1, 'the real stall spends none of the re-measure budget');
+      // The partial cpu block, end to end: `/halfstall` burns ~1.5 s of
+      // main-thread cpu and then idles while the response timer pends, so the
+      // racing probe's window carries a cpu integral from sustained loop work far
+      // above any realistic idle-control ceiling (an injected 421 ms control probe
+      // lifted the earlier 500 ms variant's ceiling past its stall and the check
+      // went green). The strict pass rejects and the refusal fires without a
+      // re-measure; without procfs the refusal carries the no-evidence diagnostic
+      // instead of the cpu one — either way the first rejection stands.
+      let halfRuns = 0;
+      const halfMeasure = () => { halfRuns++; return halfRuns === 1
+        ? probeHealthWhile(fixture.base, () => fetch(new URL('/halfstall', fixture.base)), fixture.child.pid)
+        : probeHealthWhile(fixture.base, () => fetch(new URL('/health', fixture.base)), fixture.child.pid); };
+      await assert.rejects(() => assertFastProbesRetried(halfMeasure, 'the half-stalled fixture op'),
+        /refusing to re-measure a stall-shaped rejection \((?:the main thread burned [0-9]+ ms cpu during a [0-9]+ ms sample|the run carries no main-thread evidence)\): every health probe stayed under [0-9]+ ms during the half-stalled fixture op/,
+        'a partial cpu block is refused without a re-measure, on and off procfs');
+      assert.equal(halfRuns, 1, 'the partial block spends none of the re-measure budget');
+      // Procfs absence, injected: a reader that always returns null makes every
+      // sample's evidence unknown, and the refusal carries the no-evidence
+      // diagnostic — the injected-ENOENT case, platform-free and deterministic.
+      let nullRuns = 0;
+      const nullMeasure = () => { nullRuns++; return probeHealthWhile(fixture.base, () => fetch(new URL('/halfstall', fixture.base)), () => null); };
+      await assert.rejects(() => assertFastProbesRetried(nullMeasure, 'the evidence-less half-stall op'),
+        /refusing to re-measure a stall-shaped rejection \(the run carries no main-thread evidence\): every health probe stayed under [0-9]+ ms during the evidence-less half-stall op/,
+        'an evidence-less run refuses with the no-evidence diagnostic');
+      assert.equal(nullRuns, 1, 'the evidence-less run spends none of the re-measure budget');
+      // The full pipeline without procfs: an injected reader synthesizes the cpu
+      // integral from wall-clock time, so the busy window produces a real-shaped
+      // integral through sampler, evidence, classifier and refusal — the cpu
+      // diagnostic the evidence-less case cannot name — on any platform.
+      let synthRuns = 0;
+      const synthMeasure = () => { synthRuns++; return probeHealthWhile(fixture.base, () => fetch(new URL('/halfstall', fixture.base)), () => ({ cpu: Math.round(Date.now() / 10), state: 'R' })); };
+      await assert.rejects(() => assertFastProbesRetried(synthMeasure, 'the synthesized half-stall op'),
+        /refusing to re-measure a stall-shaped rejection \(the main thread burned [0-9]+ ms cpu during a [0-9]{3,} ms sample\): every health probe stayed under [0-9]+ ms during the synthesized half-stall op/,
+        'the pipeline produces the cpu diagnostic without procfs');
+      assert.equal(synthRuns, 1, 'the synthesized run spends none of the re-measure budget');
       const loaded = await probeHealthWhile(fixture.base, () => fetch(new URL('/slow-after', fixture.base)));
       assert.equal(loaded.controlAfter.length, 30, 'probeHealthWhile samples a 30-probe control window after the op');
       assert.ok(Math.min(...loaded.controlAfter) >= 450, `the second control window ran after the op and saw its load (best: ${Math.min(...loaded.controlAfter)} ms)`);
@@ -9616,43 +9879,55 @@ exit 0
     // Snapshot isolation: provision copies every stored byte (384 MB here) into a temp
     // snapshot dir before the child scripts start. That copy used to run synchronously
     // on the event loop; now it runs in the worker, and the dir is gone afterwards.
-    const snapDb = join(tmp, 'state-snap.db');
     const tinySource = join(tmp, 'tiny-source');
     mkdirSync(tinySource, { recursive: true });
     writeFileSync(join(tinySource, 'rule.md'), '---\ndescription: tiny\n---\n\nBody\n');
-    const seeded = new DatabaseSync(snapDb);
-    try {
-      seeded.exec('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, content BLOB NOT NULL);');
-      const blob = Buffer.alloc(96 * 1024, 0xa5);
-      const ins = seeded.prepare('INSERT INTO files (path, content) VALUES (?, ?)');
-      seeded.exec('BEGIN');
-      for (let i = 0; i < 4000; i++) ins.run(`bulk/blob-${String(i).padStart(4, '0')}.bin`, blob);
-      seeded.exec('COMMIT');
-      // Minimal state row for a path source, so loadState boots cleanly.
-      seeded.prepare('INSERT OR REPLACE INTO state (id, value) VALUES (1, ?)').run(JSON.stringify({
-        source: { kind: 'path', spec: tinySource, name: tinySource, ref: '', importedSha: '', importedAt: '2026-01-01T00:00:00Z' },
-        inventory: null, previous: null, changes: null,
-      }));
-    } finally { seeded.close(); }
-    const snapCfg = join(tmp, 'server-config-snap.json');
-    writeFileSync(snapCfg, JSON.stringify({ apiKey: null }));
-    const snapSrv = spawnServer(['--port', '0', '--config', snapCfg, '--db', snapDb], testServerEnv);
-    try {
-      const { apiKey: snapKey, base: snapBase } = await awaitStartup(snapSrv);
-      const started = Date.now();
-      const freshSnapshots = () => readdirSync(serverTmp)
-        .filter(n => n.startsWith('alate-snapshot-') && statSync(join(serverTmp, n)).mtimeMs >= started);
-      const { result: provRes, times, at, runEnd, control, controlAfter } = await probeHealthWhile(snapBase, () =>
-        fetch(new URL('/provision', snapBase), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${snapKey}` }, body: '{}' }));
-      assert.equal(provRes.status, 200);
-      const provBody = await provRes.json();
-      assert.equal(typeof provBody.ok, 'boolean', 'provision responded with its result shape');
-      // The defect class this test catches is a synchronous snapshot copy: it stalls
-      // /health for the whole copy, about a second at this fixture size. 300 ms keeps
-      // that failure visible and still clears the measured worst probe with margin.
-      assertFastProbes({ times, at, runEnd, control, controlAfter }, 'the 384 MB snapshot copy');
-      assert.deepEqual(freshSnapshots(), [], 'the temp snapshot dir is gone after provision responds');
-    } finally { await stopServer(snapSrv); }
+    // Each measured pass seeds its own db and starts its own server, so a retry pass
+    // sees the same fresh fixture as the pass it re-checks, never that pass's state.
+    let snapSeq = 0;
+    const measureProvision = async () => {
+      const snapDb = join(tmp, `state-snap-${++snapSeq}.db`);
+      const seeded = new DatabaseSync(snapDb);
+      try {
+        seeded.exec('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, content BLOB NOT NULL);');
+        const blob = Buffer.alloc(96 * 1024, 0xa5);
+        const ins = seeded.prepare('INSERT INTO files (path, content) VALUES (?, ?)');
+        seeded.exec('BEGIN');
+        for (let i = 0; i < 4000; i++) ins.run(`bulk/blob-${String(i).padStart(4, '0')}.bin`, blob);
+        seeded.exec('COMMIT');
+        // Minimal state row for a path source, so loadState boots cleanly.
+        seeded.prepare('INSERT OR REPLACE INTO state (id, value) VALUES (1, ?)').run(JSON.stringify({
+          source: { kind: 'path', spec: tinySource, name: tinySource, ref: '', importedSha: '', importedAt: '2026-01-01T00:00:00Z' },
+          inventory: null, previous: null, changes: null,
+        }));
+      } finally { seeded.close(); }
+      const snapCfg = join(tmp, `server-config-snap-${snapSeq}.json`);
+      writeFileSync(snapCfg, JSON.stringify({ apiKey: null }));
+      const snapSrv = spawnServer(['--port', '0', '--config', snapCfg, '--db', snapDb], testServerEnv);
+      try {
+        const { apiKey: snapKey, base: snapBase } = await awaitStartup(snapSrv);
+        const started = Date.now();
+        const probeRun = await probeHealthWhile(snapBase, () =>
+          fetch(new URL('/provision', snapBase), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${snapKey}` }, body: '{}' }), snapSrv.pid);
+        assert.equal(probeRun.result.status, 200);
+        const provBody = await probeRun.result.json();
+        assert.equal(typeof provBody.ok, 'boolean', 'provision responded with its result shape');
+        const leftovers = readdirSync(serverTmp)
+          .filter(n => n.startsWith('alate-snapshot-') && statSync(join(serverTmp, n)).mtimeMs >= started);
+        assert.deepEqual(leftovers, [], 'the temp snapshot dir is gone after provision responds');
+        return probeRun;
+      } finally { await stopServer(snapSrv); }
+    };
+    // The defect class this test catches is a synchronous snapshot copy: it stalls
+    // /health for the whole copy, about a second at this fixture size, and 300 ms
+    // keeps that failure visible on every pass. One isolated rejection during this
+    // op is the CI throttling shape (the 8183cd4 merge run measured 421 ms against
+    // a 311 ms ceiling with both idle controls quiet and the served count green):
+    // cgroup CPU or disk-writeback throttling while the worker holds the disk. The
+    // measured pass records the server main thread's cpu and io state per probe, so
+    // the re-measure unlocks only on a measured-idle main thread, and a
+    // loop-blocking copy refuses instead.
+    await assertFastProbesRetried(measureProvision, 'the 384 MB snapshot copy');
   }
 
   {
