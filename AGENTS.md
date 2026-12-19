@@ -144,11 +144,14 @@ release.
 
 Integration keeps linear history; never a merge commit.
 
-1. `git fetch origin`, then rebase the branch onto `origin/main`.
+1. In the card worktree, run `git fetch origin`, then rebase the branch onto
+   `origin/main`.
 2. Resolve conflicts keeping both intents. If the two intents genuinely cannot
    coexist, stop and ask which wins.
 3. Re-run the full verified chain from Commands on the rebased branch; it must pass.
-4. Integrate with `git merge --ff-only <branch>`. If it fails because `main`
-   moved meanwhile, redo step 1 and retry.
+4. Report integrated. Do not run git in the main checkout: after you report
+   integrated, the board server fast-forwards `main` to the card branch with its
+   own git and pushes it. If the fast-forward fails because `main` moved
+   meanwhile, redo step 1 and retry.
 5. Never force-push. If a push keeps failing after one rebase-and-retry, stop
    and ask the user.
