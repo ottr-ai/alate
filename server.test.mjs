@@ -10419,6 +10419,9 @@ exit 0
     git(['-C', ownSource, 'config', 'user.name', 't']);
     git(['-C', ownSource, 'config', 'user.email', 't@t']);
     let ownEnv = testServerEnv;
+    // The shim logs every argv, so the restart case below can show that no git child
+    // carried safe.directory (root runs the real refusal and writes no log).
+    const ownShimLog = join(tmp, 'git-own-shim.log');
     if (process.platform !== 'win32') {
       if (process.getuid?.() === 0) {
         assert.equal(spawnSync('chown', ['-R', '65534', ownSource]).status, 0);
@@ -10436,6 +10439,7 @@ exit 0
           `guarded='${ownSource}'`,
           `guarded2='${realpathSync(ownSource)}'`,
           `real='${realGit}'`,
+          `printf '%s\\n' "$*" >> '${ownShimLog}'`,
           "target=''",
           "prev=''",
           'for arg in "$@"; do',
@@ -10513,6 +10517,66 @@ exit 0
         assert.equal(er.status, 200, JSON.stringify(edit));
         assert.equal(edit.commit, '', 'a runtime-imported foreign-owned source never commits');
       } finally { await stopServer(runSrv); }
+
+      // A restart keeps that runtime choice inert (ALAT-305): the persisted database row and
+      // the config path both name the folder now, yet neither is operator trust, so no git
+      // child may carry safe.directory for it and the repo's own hook never runs. The fresh
+      // database case covers the config fallback alone; the --data flag is the control
+      // that the operator can still grant the trust at boot.
+      const hookMarker = join(tmp, 'own-edit-hook-ran');
+      writeFileSync(join(ownSource, '.git', 'hooks', 'pre-commit'), `#!/bin/sh\ntouch '${hookMarker}'\n`, { mode: 0o755 });
+      const restart = async (cfg, dbName, extra = []) => {
+        const srv = spawnServer(['--port', '0', '--config', cfg, '--db', join(tmp, dbName), ...extra], ownEnv);
+        const base = await new Promise((resolve, reject) => {
+          let buf = '';
+          srv.stdout.on('data', chunk => { buf += chunk; const l = /alate server on (http:\/\/127\.0\.0\.1:\d+)\n/.exec(buf); if (l) resolve(l[1]); });
+          srv.once('exit', code => reject(new Error(`restarted server exited early (${code}): ${buf.slice(-300)}`)));
+          setTimeout(() => reject(new Error(`restarted server did not start: ${buf.slice(-300)}`)), 30_000).unref();
+        });
+        const key = JSON.parse(readFileSync(cfg, 'utf8')).apiKey;
+        const auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
+        const health = async () => (await fetch(new URL('/health', base), { headers: auth })).json();
+        await waitFor(async () => (await health()).git !== null, 20_000);
+        const notes = await (await fetch(new URL('/api/file?path=notes.md', base), { headers: auth })).json();
+        const er = await fetch(new URL('/api/file', base), { method: 'PUT', headers: auth, body: JSON.stringify({ path: 'notes.md', content: `${notes.content}after restart\n`, base: notes.hash, message: 'test: restart edit' }) });
+        const edit = await er.json();
+        assert.equal(er.status, 200, JSON.stringify(edit));
+        return { srv, health: await health(), edit };
+      };
+      // POST /config is the other route that stores a path source: its own config and
+      // database, set just before the restart so the snapshot matches the work tree.
+      const cfgRoute = join(tmp, 'server-config-own-edit-route.json');
+      writeFileSync(cfgRoute, JSON.stringify({ apiKey: null }));
+      for (const [cfg, dbName] of [[runCfg, 'state-own-edit-runtime.db'], [runCfg, 'state-own-edit-runtime-fresh.db'], [cfgRoute, 'state-own-edit-route.db']]) {
+        if (cfg === cfgRoute) {
+          const setSrv = spawnServer(['--port', '0', '--config', cfgRoute, '--db', join(tmp, dbName)], ownEnv);
+          try {
+            const { apiKey: setKey, base: setBase } = await awaitStartup(setSrv);
+            const cr = await fetch(new URL('/config', setBase), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${setKey}` }, body: JSON.stringify({ path: ownSource }) });
+            assert.equal(cr.status, 200, JSON.stringify(await cr.json()));
+          } finally { await stopServer(setSrv); }
+        }
+        const logStart = existsSync(ownShimLog) ? readFileSync(ownShimLog, 'utf8').length : 0;
+        const { srv, health, edit } = await restart(cfg, dbName);
+        try {
+          assert.equal(health.git, false, `${dbName}: a restart grants no trust to the runtime-imported source`);
+          assert.equal(edit.commit, '', `${dbName}: a restart keeps the runtime-imported source from committing`);
+          assert.equal(existsSync(hookMarker), false, `${dbName}: the foreign repo hook never ran after the restart`);
+          if (existsSync(ownShimLog)) {
+            const calls = readFileSync(ownShimLog, 'utf8').slice(logStart).split('\n').filter(Boolean);
+            assert.ok(calls.some(c => c.includes(ownSource) || c.includes(realpathSync(ownSource))), `${dbName}: the restart ran git in the source`);
+            assert.deepEqual(calls.filter(c => c.includes('safe.directory')), [], `${dbName}: no git child carried safe.directory`);
+          }
+        } finally { await stopServer(srv); }
+      }
+      // The route database holds the newest snapshot row (the older rows predate the
+      // uncommitted edits), so this boot takes the database branch with the flag.
+      const ctl = await restart(cfgRoute, 'state-own-edit-route.db', ['--data', ownSource]);
+      try {
+        assert.equal(ctl.health.git, true, 'the --data flag grants the trust at boot to the persisted source');
+        assert.ok(ctl.edit.commit, 'the flag-trusted source commits');
+        assert.equal(existsSync(hookMarker), true, 'the repo hook runs only once the operator granted the trust');
+      } finally { await stopServer(ctl.srv); }
     }
   }
 

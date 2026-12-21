@@ -2,7 +2,7 @@
 // Run directly: node server.ts (Node type stripping, no build step).
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -90,6 +90,10 @@ interface Config {
   apiKey: string | null
   repo: string | null
   path: string | null
+  // The path source that a request (POST /config, POST /api/import) stored, null when the
+  // last path source came from the operator (flag, hand-edited config). A boot never
+  // grants safe.directory trust to this path (ALAT-305).
+  requestPath: string | null
   token: string | null
   // A repo import named this host: the stored token is presumed to belong to it, so the
   // update checker never sends the token to github.com. Sticky by design; see noteTokenHost.
@@ -119,10 +123,11 @@ function loadConfig(): Config {
     cfg.securityFastPath ??= true
     cfg.tokenHost ??= null
     cfg.projectsRoot ??= null
+    cfg.requestPath ??= null
     cfg.update ??= { lastChecked: null, remoteSha: '', provisionedSha: '' }
     return cfg
   } catch {
-    const cfg: Config = { apiKey: null, repo: null, path: null, token: null, tokenHost: null, autoUpdate: false, securityFastPath: true, projectsRoot: null, update: { lastChecked: null, remoteSha: '', provisionedSha: '' } }
+    const cfg: Config = { apiKey: null, repo: null, path: null, requestPath: null, token: null, tokenHost: null, autoUpdate: false, securityFastPath: true, projectsRoot: null, update: { lastChecked: null, remoteSha: '', provisionedSha: '' } }
     saveConfig(cfg)
     return cfg
   }
@@ -724,7 +729,9 @@ function runDeferredCheck(): void {
   void updateCheckAfterChange()
 }
 
-async function selectSource(spec: string, kind?: string, token = dashToken()): Promise<boolean> {
+// fromRequest records a path source as request-stored (config.requestPath), so the next
+// boot keeps git's ownership check on there; only the boot import passes false.
+async function selectSource(spec: string, kind?: string, token = dashToken(), fromRequest = true): Promise<boolean> {
   noteTokenHost(spec, kind)
   opsQueued++
   const run = importChain.then(async () => {
@@ -737,6 +744,7 @@ async function selectSource(spec: string, kind?: string, token = dashToken()): P
       const isRepo = next.source.kind === 'repo'
       config.repo = isRepo ? next.source.spec : null
       config.path = isRepo ? null : next.source.name
+      if (fromRequest) config.requestPath = isRepo ? null : next.source.name
       config.update = {
         lastChecked: isRepo ? next.source.importedAt : null,
         remoteSha: next.source.importedSha ?? '',
@@ -1081,11 +1089,22 @@ const updateIntervalSec = +(flagValue('--update-interval') ?? 86400)
 const updateTimer = setInterval(updateCheck, updateIntervalSec * 1000)
 updateTimer.unref()
 
+// Operator trust for a path source (ALAT-305): the --data flag, or a config path that no
+// request stored (a hand-edited config). A path that POST /config or POST /api/import
+// stored never gains safe.directory at boot, through the database row or the config.
+const operatorPath = flagValue('--data') ?? (config.path !== null && config.path !== config.requestPath ? config.path : null)
+const sameDir = (a: string, b: string): boolean => {
+  try { return realpathSync(a) === realpathSync(b) } catch { return false }
+}
 // A persisted database is the source of truth and also permits offline startup.
 if (dashState.source) {
   // The git children of the boot source may cross a uid boundary (a compose /data bind
   // mount owned by another user): mark it before any request can switch the source.
-  if (dashState.source.kind === 'path') setTrustedPathSource(dashState.source.name)
+  if (dashState.source.kind === 'path') {
+    const trusted = operatorPath !== null && sameDir(dashState.source.name, operatorPath)
+    if (trusted) setTrustedPathSource(dashState.source.name)
+    config.requestPath = trusted ? null : dashState.source.name
+  }
   config.repo = dashState.source.kind === 'repo' ? dashState.source.spec : null
   config.path = dashState.source.kind === 'path' ? dashState.source.name : null
   saveConfig(config)
@@ -1093,8 +1112,12 @@ if (dashState.source) {
   const repoBoot = flagValue('--repo') || config.repo
   const source = flagValue('--repo') ?? config.repo ?? flagValue('--data') ?? config.path
   if (source) {
-    if (!repoBoot) setTrustedPathSource(source)
-    await selectSource(source, repoBoot ? 'repo' : undefined)
+    // Without a repo, source is flag --data ?? config.path, so a non-null operatorPath is source.
+    if (!repoBoot && operatorPath !== null) {
+      setTrustedPathSource(source)
+      config.requestPath = null
+    }
+    await selectSource(source, repoBoot ? 'repo' : undefined, dashToken(), false)
   }
 }
 dashCheck().catch(err => console.error(`dashboard check failed: ${redactSecrets((err as Error).message, dashToken())}`))

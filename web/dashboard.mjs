@@ -966,13 +966,13 @@ function applyToTree(dir, rel, base, bytes) {
 }
 
 // The one directory whose git children may cross a uid boundary: the operator-configured
-// path source, marked once at startup from the source the server boots with (server.ts
-// passes the flag, the persisted config, or the persisted database row). Dashboard
-// requests can switch the source at runtime (POST /config, POST /api/import), so a
-// runtime-chosen directory never gains this trust: git keeps refusing a foreign-owned
-// repo there, and its hooks can never run with the server's privileges. The operator
-// restarts the server to move the trust to a new source. The worker thread receives the
-// directory with each edit op (one worker, one op at a time, so no call can race it).
+// path source, marked once at startup (server.ts passes the --data flag, or a config or
+// database path that no request stored). Dashboard requests can switch the source at
+// runtime (POST /config, POST /api/import), so a runtime-chosen directory never gains
+// this trust, not even after a restart: git keeps refusing a foreign-owned repo there,
+// and its hooks can never run with the server's privileges. To move the trust, the
+// operator restarts the server with --data or a hand-edited config. The worker thread
+// receives the directory with each edit op (one worker, one op at a time, so no call can race it).
 /** @type {string | null} */
 let trustedSourceDir = null;
 /** @param {string | null} dir @returns {void} */
