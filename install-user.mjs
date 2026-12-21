@@ -2644,7 +2644,12 @@ try {
             const copied = [];
             /** @param {string} src @param {string} dest @param {string} sub @returns {void} */
             const copyLive = (src, dest, sub) => {
-              mkdirSync(dest, { recursive: true });
+              // The restore writes under the same containment rule as every later layer
+              // write (specs/agent-layer-switch.md step 3): each mkdir refuses a planted
+              // symlink below the home, and each file write re-checks the layer pin and
+              // opens O_NOFOLLOW, so a directory or file link a turn plants mid-copy
+              // cannot move the restored bytes outside the layer.
+              makeDirInside(layerHome, dest);
               for (const entry of readdirSync(src, { withFileTypes: true })) {
                 const child = join(src, entry.name);
                 const childSub = sub ? `${sub}/${entry.name}` : entry.name;
@@ -2654,7 +2659,7 @@ try {
                   // A null read means the live file vanished mid-run: the previous
                   // install status cannot be proven, so refuse instead of half-restoring.
                   if (bytes === null) throw new Error(`${child} vanished; the inconclusive skill's previous install status cannot be restored, refusing the run`);
-                  writeFileSync(join(dest, entry.name), bytes, { mode: 0o644 });
+                  writeFileInside(layerHome, join(dest, entry.name), bytes, false, layerPin, 0o644);
                   copied.push([childSub, bytes]);
                 }
               }

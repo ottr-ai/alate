@@ -284,6 +284,10 @@ These rules assume that the runner records every live lease. Stale leases cost d
   layer refuses the run before any write, keeps the old current, and never copies the
   target's bytes into the new layer. The same is true for a symlink that replaces the file
   after the check and before the read.
+- An inconclusive restore copies the live bytes back through the same guarded writes
+  (specs step 3): a restored subdirectory or file a turn swaps for a symlink mid-copy, or
+  a fresh layer a turn replaces mid-copy, refuses the run, and no restored byte lands
+  outside the layer.
 - `current` as a real directory refuses the run before any write.
 - A symlink planted at `layers/nogit-9007199254740992` does not receive the layer: the run
   switches to `layers/nogit-9007199254740993`. A symlinked `.alate/layers` refuses the run,

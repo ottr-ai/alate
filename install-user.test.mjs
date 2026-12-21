@@ -3783,6 +3783,148 @@ exit 0
     findSwapLeaks(swapHome);
     assert.deepEqual(swapLeaks, [], 'no kept bytes of the swapped-in target land in any layer');
 
+    // The inconclusive restore (ALAT-203) copies the live skill's bytes back into the fresh
+    // layer. specs/agent-layer-switch.md step 3 pins the containment rule for every later
+    // layer write: the layer root must still hold its recorded identity and the path from
+    // the home to the file must hold no symlink. A turn can write the shared home volume
+    // while a provision runs (OTTR-1466), and three runtime_limit scan results route a
+    // skill into this restore, so a link a turn plants mid-copy must refuse the run and
+    // write nothing outside the layer. Three attack moves break that pinned property in
+    // different ways, each with its own fixture home and injected hook (the preload hook
+    // stands in for the turn; the stub scanner serves the runtime_limit ledger on all
+    // three passes): a restored subdirectory swapped for a symlink, a restored file
+    // swapped for one, and the fresh layer replaced by a fresh directory. The live bytes
+    // carry a marker; after every case no marker byte may sit outside the live layer.
+    const restoreHook = join(tmpReal, 'restore-hook.mjs');
+    writeFileSync(restoreHook, [
+      "import fs from 'node:fs';",
+      "import { syncBuiltinESMExports } from 'node:module';",
+      "import { dirname, resolve } from 'node:path';",
+      'const { ALATE_TEST_HOOK_MODE: mode, ALATE_TEST_HOOK_SRC: src, ALATE_TEST_HOOK_PLANT: plant, ALATE_TEST_HOOK_DEST: dest, ALATE_TEST_HOOK_PRE: pre } = process.env;',
+      'if (mode && src && plant && dest) {',
+      '  const readdirSync = fs.readdirSync;',
+      '  let fired = false;',
+      '  fs.readdirSync = (p, ...rest) => {',
+      '    const out = readdirSync(p, ...rest);',
+      "    if (!fired && typeof p === 'string' && resolve(p) === resolve(src)) {",
+      // copyLive is the only walker that readdirs the live dir once the fresh copy sits
+      // empty (post-rmSync); the replace move has no such marker, its layer dir exists
+      // from the plan writes on, so the first readdir of the live dir is the restore's.
+      "      const watch = mode === 'leaf' ? dirname(plant) : plant;",
+      '      const st = fs.lstatSync(watch, { throwIfNoEntry: false });',
+      "      const ready = st && st.isDirectory() && (mode === 'replace' || fs.readdirSync(watch).length === 0);",
+      '      if (ready) {',
+      '        fired = true;',
+      "        if (mode === 'dir') {",
+      '          fs.rmSync(plant, { recursive: true, force: true });',
+      '          fs.symlinkSync(dest, plant);',
+      "        } else if (mode === 'leaf') {",
+      '          fs.symlinkSync(dest, plant);',
+      '        } else {',
+      // replace: a fresh directory takes the layer path, and the restored tree's own
+      // prefix is pre-created so both readdir orders of the live dir write into it.
+      '          fs.renameSync(plant, dest);',
+      '          fs.mkdirSync(plant, { recursive: true });',
+      '          if (pre) fs.mkdirSync(pre, { recursive: true });',
+      '        }',
+      '      }',
+      '    }',
+      '    return out;',
+      '  };',
+      '  syncBuiltinESMExports();',
+      '}',
+      '',
+    ].join('\n'));
+    const restoreLiveBytes = 'nested live body\n';
+    // The degraded report the pinned gate produces for a scan that stays runtime-limit-
+    // limited on all three passes; three such results make the skill inconclusive (ALAT-203).
+    const restoreDegraded = scanReport([], [], { analysis_completeness: { ledger_exceptions: [{ reason_code: 'runtime_limit', phase: 'static' }] } });
+    let restoreCaseNumber = 0;
+    const restoreChecks = [];
+    const restoreCheck = (name, check) => {
+      try {
+        check();
+        console.log(`restore race PASS: ${name}`);
+      } catch (error) {
+        restoreChecks.push(name);
+        console.log(`restore race FAIL: ${name}: ${error.message}`);
+      }
+    };
+    const runRestoreMove = (mode, expect) => {
+      const n = ++restoreCaseNumber;
+      const rdata = join(tmpReal, `data-restore-${n}`);
+      const rhome = join(tmpReal, `restore-home-${n}`);
+      const outside = join(tmpReal, `restore-outside-${n}`);
+      mkdirSync(join(rdata, 'user', 'omp', 'agent', 'skills', 'deep', 'sub'), { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(rdata, 'user', 'omp', 'agent', 'config.yml'), lconfig);
+      writeFileSync(join(rdata, 'user', 'omp', 'agent', 'skills', 'deep', 'SKILL.md'), skillText('deep'));
+      writeFileSync(join(rdata, 'user', 'omp', 'agent', 'skills', 'deep', 'sub', 'nested.md'), restoreLiveBytes);
+      const base = join(rhome, '.alate');
+      const layers = join(base, 'layers');
+      const current = join(base, 'current');
+      const runR = env => run(['--data', rdata, '--skip-plugins', '--layer'], rhome, env);
+      // Provision once: the live layer (nogit-1) holds the skill whose bytes the restore copies.
+      let r = runR();
+      assert.equal(r.status, 0, `restore ${mode}: the first provision installs: ${r.stderr}`);
+      const live = realpathSync(current);
+      const freshLayer = join(layers, 'nogit-2');
+      // The snapshot moves on, so the fresh bytes differ from the live ones the restore copies back.
+      writeFileSync(join(rdata, 'user', 'omp', 'agent', 'skills', 'deep', 'SKILL.md'), skillText('deep', '# deep v2\n'));
+      mkdirSync(reportsDir, { recursive: true });
+      writeFileSync(join(reportsDir, 'deep.json'), restoreDegraded);
+      writeFileSync(join(reportsDir, 'deep.exit'), '0');
+      const freshDeep = join(freshLayer, '.omp', 'agent', 'skills', 'deep');
+      r = runR({
+        ...process.env,
+        PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`,
+        SKILLSPECTOR_VENV: join(tmp, 'no-venv'),
+        NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${pathToFileURL(restoreHook).href}`].filter(Boolean).join(' '),
+        ALATE_TEST_HOOK_MODE: mode,
+        ALATE_TEST_HOOK_SRC: join(live, '.omp', 'agent', 'skills', mode === 'replace' ? 'deep' : join('deep', 'sub')),
+        ALATE_TEST_HOOK_PLANT: mode === 'replace' ? freshLayer : join(freshDeep, mode === 'leaf' ? join('sub', 'nested.md') : 'sub'),
+        ALATE_TEST_HOOK_DEST: mode === 'replace' ? join(tmpReal, `restore-moved-${n}`) : (mode === 'dir' ? outside : join(outside, 'nested.md')),
+        ...(mode === 'replace' ? { ALATE_TEST_HOOK_PRE: freshDeep } : {}),
+      });
+      rmSync(join(reportsDir, 'deep.json'), { force: true });
+      rmSync(join(reportsDir, 'deep.exit'), { force: true });
+      // The live marker must never leave the live layer: walk the fixture home and, for
+      // the link moves, the plant target. The moved layer in the replace move holds the
+      // provisioner's own fresh bytes renamed by the hook, not a leak.
+      const leaks = [];
+      const findLeaks = dir => {
+        for (const e of readdirSync(dir, { withFileTypes: true })) {
+          const p = join(dir, e.name);
+          if (e.isDirectory()) findLeaks(p);
+          else if (e.isFile() && readFileSync(p, 'utf8').includes(restoreLiveBytes)) leaks.push(p);
+        }
+      };
+      findLeaks(rhome);
+      if (mode !== 'replace') findLeaks(outside);
+      assert.deepEqual(leaks.filter(p => !p.startsWith(`${live}${sep}`)), [],
+        `restore ${mode}: live bytes landed outside the live layer`);
+      assert.equal(r.status, 1, `restore ${mode}: the run fails: ${r.stdout}${r.stderr}`);
+      assert.match(r.stderr, expect, `restore ${mode}: the refusal names the guard`);
+      assert.ok(!r.stdout.includes('— inconclusive:'), `restore ${mode}: the run died before the item report: ${r.stdout}`);
+      assert.ok(!r.stdout.includes('Failed items:'), `restore ${mode}: the run died before the item report: ${r.stdout}`);
+      assert.ok(!r.stdout.includes('switched '), `restore ${mode}: the run died before the switch: ${r.stdout}`);
+      assert.equal(realpathSync(current), live, `restore ${mode}: current keeps the live layer`);
+      if (mode === 'replace') {
+        assert.ok(lstatSync(freshLayer).isDirectory(), `restore ${mode}: the failure path leaves a replaced layer in place`);
+      } else {
+        assert.ok(!existsSync(freshLayer), `restore ${mode}: the refused layer is deleted`);
+      }
+    };
+    restoreCheck('a restored subdirectory swapped for a symlink refuses and writes nothing outside the layer',
+      () => runRestoreMove('dir', /is a symbolic link below the chosen root/));
+    restoreCheck('a restored file swapped for a symlink refuses and writes nothing outside the layer',
+      () => runRestoreMove('leaf', /exists and is not a regular file/));
+    restoreCheck('a fresh layer replaced mid-restore refuses the restore writes',
+      () => runRestoreMove('replace', /was replaced during the install/));
+    // The stub state this section found: no per-name report files, the default clean report.
+    rmSync(reportsDir, { recursive: true, force: true });
+    assert.deepEqual(restoreChecks, [], 'every inconclusive-restore containment check must pass');
+
     // Migration: the first layer over an existing in-place home reads the machine part of
     // config.yml from the home, so the deployment blocks and other machine edits survive the
     // switch (compose turns ALATE_LAYER=1 on over exactly such a home).
