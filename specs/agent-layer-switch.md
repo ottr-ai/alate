@@ -110,7 +110,11 @@ Rules for the links:
    restore never touch a path through a swapped `.omp`. The install
    runs with `--ignore-scripts` unless the data repo ships a `plugins-allow-scripts` marker
    at its root, and the spawn environment is an explicit allowlist, so server secrets never
-   reach bun or a lifecycle script. The copyfile backend and the hoisted linker keep every
+   reach bun or a lifecycle script. Bun gets an empty private `HOME` and `XDG_CONFIG_HOME`,
+   an empty user `.npmrc`, and `--config` with the snapshot's `omp/plugins/bunfig.toml` or
+   an empty private file. Thus a bunfig that a turn writes into the home or the plugins dir
+   never loads: its `[install.security]` scanner module runs even with `--ignore-scripts`
+   (Bun 1.4.2). The copyfile backend and the hoisted linker keep every
    snapshot file single-linked (bun's isolated linker, the default for a manifest with
    workspaces, hardlinks `file:` deps whatever the backend), so the alias guards on machine reads never refuse a link the provisioner
    created itself. A failure deletes the layer folder and leaves `current` unchanged.

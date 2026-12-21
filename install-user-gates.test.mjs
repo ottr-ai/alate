@@ -254,13 +254,15 @@ try {
   // bun env allowlist: the stub bun dumped its args and env.
   {
     const log = readFileSync(bunlog, 'utf8');
-    assert.match(log, /args: install --frozen-lockfile --backend copyfile --linker hoisted --ignore-scripts/, 'bun must run frozen with scripts off');
+    assert.match(log, /args: install --config=\S+ --frozen-lockfile --backend copyfile --linker hoisted --ignore-scripts/, 'bun must run frozen with scripts off');
     for (const [key, value] of [
-      ['PATH', `${stubDir}${delimiter}`], ['HOME', homeAB], ['TMPDIR', scanTmpDir],
-      ['LANG', 'GATELANG'], ['LC_ALL', 'GATELC'], ['XDG_CACHE_HOME', join(tmp, 'xdg-cache')],
+      ['PATH', `${stubDir}${delimiter}`], ['TMPDIR', scanTmpDir],
+      ['LANG', 'GATELANG'], ['LC_ALL', 'GATELC'],
       ['HTTP_PROXY', 'http://gate-http-proxy:1'], ['HTTPS_PROXY', 'http://gate-https-proxy:2'], ['NO_PROXY', 'gate-no-proxy'],
       ['http_proxy', 'http://gate-http-proxy-lower:3'], ['https_proxy', 'http://gate-https-proxy-lower:4'], ['no_proxy', 'gate-no-proxy-lower'],
     ]) assert.ok(log.includes(`${key}=${value}`), `bun env must pass ${key} (BUN_ENV_KEYS mutant)`);
+    // HOME and the caller's XDG_CACHE_HOME sit in the turn-writable home: bun gets a private HOME instead.
+    assert.ok(!log.includes(`HOME=${homeAB}`) && !log.includes(`XDG_CACHE_HOME=${join(tmp, 'xdg-cache')}`), 'bun env must never carry the caller home');
     assert.ok(!log.includes('GATE-SECRET-CANARY'), 'bun env must never carry the server canary');
   }
   // SKIP_DIRS: snapshot junk under the skipped names never installs (65-68).

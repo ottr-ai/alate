@@ -111,7 +111,7 @@ const toolRoot = dirname(fileURLToPath(import.meta.url));
 // bun's --ignore-scripts off. The install environment is an allowlist either way, so the
 // server's secrets (ALATE_API_KEY, tokens) never reach bun or a script it runs.
 const allowPluginScripts = existsSync(join(data.dir, 'plugins-allow-scripts'));
-const BUN_ENV_KEYS = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'XDG_CACHE_HOME',
+const BUN_ENV_KEYS = ['PATH', 'TMPDIR', 'LANG', 'LC_ALL',
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy'];
 // Snapshot items the provisioner itself executes or feeds to its own bun install: the whole
 // plugins tree (manifest, lockfile, patches, file: dep sources, lifecycle script bodies) is
@@ -2703,7 +2703,20 @@ try {
       // bytes without checking them against bun.lock's integrity (measured on 1.4.4), and the
       // shared ~/.bun cache is turn-writable (each layer links .bun back to the home). The
       // env var wins over any bunfig.toml cache dir, so a planted bunfig cannot redirect it.
-      const bunCache = mkdtempSync(join(tmpdir(), 'alate-bun-cache-'));
+      // The config is provisioner-private too: bun loads a global bunfig from $XDG_CONFIG_HOME
+      // or $HOME and a local one from the install dir, all turn-writable, and a bunfig's
+      // [install.security] scanner module runs even under --ignore-scripts (measured on
+      // 1.4.2). So HOME and XDG_CONFIG_HOME point at an empty private dir, ~/.npmrc is off,
+      // and --config names the snapshot's own plugins bunfig.toml or an empty private one.
+      const bunRoot = mkdtempSync(join(tmpdir(), 'alate-bun-'));
+      const bunCache = join(bunRoot, 'cache');
+      const bunHome = join(bunRoot, 'home');
+      mkdirSync(bunCache);
+      mkdirSync(bunHome);
+      const emptyConfig = join(bunRoot, 'empty.toml');
+      writeFileSync(emptyConfig, '');
+      const snapBunfig = join(userRoot, 'omp', 'plugins', 'bunfig.toml');
+      const bunConfig = existsSync(snapBunfig) ? snapBunfig : emptyConfig;
       let bun;
       try {
         assertOmp();
@@ -2713,15 +2726,18 @@ try {
         // the next provision. Planted aliases still refuse; the provisioner creates none.
         // The hoisted linker too: a manifest with workspaces defaults to bun's isolated
         // linker, which hardlinks file: deps whatever the backend (Bun 1.4.2 and 1.4.4).
-        const bunArgs = ['install', '--frozen-lockfile', '--backend', 'copyfile', '--linker', 'hoisted'];
+        const bunArgs = ['install', `--config=${bunConfig}`, '--frozen-lockfile', '--backend', 'copyfile', '--linker', 'hoisted'];
         if (!allowPluginScripts) bunArgs.push('--ignore-scripts');
         bun = spawnSync('bun', bunArgs, {
           cwd: pluginsDir,
           stdio: 'inherit',
-          env: { ...Object.fromEntries(BUN_ENV_KEYS.filter(k => process.env[k] !== undefined).map(k => [k, process.env[k]])), BUN_INSTALL_CACHE_DIR: bunCache },
+          env: {
+            ...Object.fromEntries(BUN_ENV_KEYS.filter(k => process.env[k] !== undefined).map(k => [k, process.env[k]])),
+            HOME: bunHome, XDG_CONFIG_HOME: bunHome, NPM_CONFIG_USERCONFIG: emptyConfig, BUN_INSTALL_CACHE_DIR: bunCache,
+          },
         });
       } finally {
-        rmSync(bunCache, { recursive: true, force: true });
+        rmSync(bunRoot, { recursive: true, force: true });
         // The refusal precedes both path ops: rmSync(barrier) and the aside restore must
         // never resolve through a swapped .omp.
         assertOmp();

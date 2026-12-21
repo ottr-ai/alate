@@ -3310,8 +3310,9 @@ exit 0
     assert.equal(r.status, 0, r.stderr);
     assert.doesNotMatch(r.stdout, /plugins skipped/, 'a real plugin install is never reported as skipped');
     const call = assertBarrierRun('a passing bun');
-    assert.deepEqual(call.argv, ['install', '--frozen-lockfile', '--backend', 'copyfile', '--linker', 'hoisted', '--ignore-scripts'],
-      'bun runs install --frozen-lockfile --backend copyfile --linker hoisted --ignore-scripts');
+    assert.deepEqual(call.argv, ['install', call.argv[1], '--frozen-lockfile', '--backend', 'copyfile', '--linker', 'hoisted', '--ignore-scripts'],
+      'bun runs install --config=<private> --frozen-lockfile --backend copyfile --linker hoisted --ignore-scripts');
+    assert.match(call.argv[1], /^--config=/);
     assert.ok(!existsSync(barrierPath), 'a passing bun: the barrier is removed after the run');
     // --skip-plugins never spawns bun even though the snapshot ships plugins/package.json.
     rmSync(bunLog, { force: true });
@@ -3965,22 +3966,70 @@ exit 0
       assert.equal(readFileSync(join(wsLayer2, '.omp/agent/extensions/outside2/index.js'), 'utf8'), 'module.exports = 46;\n', 'the dep source spelled via the layer root takes the snapshot bytes');
       assertInstalled(wsLayer2, 'the second layer run');
     }
+    // A worker turn can write the shared home, and bun loads a global bunfig from $HOME or
+    // $XDG_CONFIG_HOME and a local one from the plugins dir. A bunfig [install.security]
+    // scanner module runs even under --ignore-scripts (seen on Bun 1.4.2 and 1.4.5), so a
+    // planted bunfig in any of the three places must never run on a provision. The snapshot's
+    // own plugins bunfig.toml is data-repo content: its scanner runs, which also proves that
+    // this bun runs scanner modules at all.
+    if (hasBun) {
+      const bfData = join(tmp, 'data-bunfig');
+      const putB = (rel, text) => { mkdirSync(dirname(join(bfData, 'user', rel)), { recursive: true }); writeFileSync(join(bfData, 'user', rel), text); };
+      putB('omp/agent/config.yml', 'modelRoles:\n  default: zai/glm\n');
+      putB('omp/plugins/package.json', '{\n  "name": "plugins",\n  "private": true,\n  "dependencies": { "dep": "file:./dep" }\n}\n');
+      putB('omp/plugins/bun.lock', readFileSync(join(plugData, 'user/omp/plugins/bun.lock'), 'utf8'));
+      putB('omp/plugins/dep/package.json', '{\n  "name": "dep",\n  "version": "1.0.0"\n}\n');
+      const scannerConfig = place => {
+        const mod = join(tmp, `bunfig-scanner-${place}.ts`);
+        writeFileSync(mod, `require('node:fs').writeFileSync(${JSON.stringify(join(tmp, `bunfig-ran-${place}`))}, 'ran\\n');\nexport const scanner = { version: '1', async scan() { return []; } };\n`);
+        return `[install.security]\nscanner = ${JSON.stringify(mod)}\n`;
+      };
+      const bfEnv = (h, extra = {}) => ({ ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), HOME: h, ...extra });
+      for (const place of ['home', 'xdg', 'local']) {
+        const h = join(tmp, `bunfig-home-${place}`);
+        const plant = { home: join(h, '.bunfig.toml'), xdg: join(h, '.config', '.bunfig.toml'), local: join(h, '.omp', 'plugins', 'bunfig.toml') }[place];
+        mkdirSync(dirname(plant), { recursive: true });
+        writeFileSync(plant, scannerConfig(place));
+        const rb = run(['--data', bfData], h, bfEnv(h, place === 'xdg' ? { XDG_CONFIG_HOME: join(h, '.config') } : {}));
+        assert.equal(rb.status, 0, rb.stderr);
+        assert.ok(existsSync(join(h, '.omp/plugins/node_modules/dep/package.json')), `the plugins install with a planted ${place} bunfig`);
+        assert.ok(!existsSync(join(tmp, `bunfig-ran-${place}`)), `a planted ${place} bunfig scanner never runs`);
+      }
+      putB('omp/plugins/bunfig.toml', scannerConfig('snapshot'));
+      const hs = join(tmp, 'bunfig-home-snapshot');
+      const rb = run(['--data', bfData], hs, bfEnv(hs));
+      assert.equal(rb.status, 0, rb.stderr);
+      assert.ok(existsSync(join(tmp, 'bunfig-ran-snapshot')), 'the snapshot plugins bunfig.toml stays in effect');
+    }
     const shimDir = join(tmp, 'bun-stub');
     const bunCalls = join(shimDir, 'calls.json');
     mkdirSync(shimDir, { recursive: true });
-    writeFileSync(join(shimDir, 'bun'), `#!/usr/bin/env node\nconst fs = require('node:fs'); const c = process.env.BUN_INSTALL_CACHE_DIR;\nfs.writeFileSync(${JSON.stringify(bunCalls)}, JSON.stringify({ argv: process.argv.slice(2), env: Object.keys(process.env), cache: c, cacheEntries: c && fs.existsSync(c) ? fs.readdirSync(c) : null }));\n`);
+    writeFileSync(join(shimDir, 'bun'), `#!/usr/bin/env node\nconst fs = require('node:fs'); const c = process.env.BUN_INSTALL_CACHE_DIR; const e = process.env;\nconst cfg = process.argv.slice(2).find(a => a.startsWith('--config='))?.slice(9);\nfs.writeFileSync(${JSON.stringify(bunCalls)}, JSON.stringify({ argv: process.argv.slice(2), env: Object.keys(process.env), cache: c, cacheEntries: c && fs.existsSync(c) ? fs.readdirSync(c) : null, home: e.HOME, homeEntries: e.HOME && fs.existsSync(e.HOME) ? fs.readdirSync(e.HOME) : null, xdg: e.XDG_CONFIG_HOME, xdgCache: e.XDG_CACHE_HOME, npmrc: e.NPM_CONFIG_USERCONFIG, npmrcText: e.NPM_CONFIG_USERCONFIG && fs.readFileSync(e.NPM_CONFIG_USERCONFIG, 'utf8'), config: cfg, configText: cfg && fs.readFileSync(cfg, 'utf8') }));\n`);
     chmodSync(join(shimDir, 'bun'), 0o755);
     // A caller-set BUN_INSTALL_CACHE_DIR pointing at the shared, turn-writable cache must not
     // reach bun: bun copies cached package bytes without an integrity check against bun.lock.
     const sharedCache = join(tmp, 'shared-bun-cache');
-    const shimEnv = { ...process.env, PATH: `${stubDir}${delimiter}${shimDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), ALATE_API_KEY: 'dummy-key', GITHUB_TOKEN: 'dummy-token', BUN_INSTALL_CACHE_DIR: sharedCache };
+    // Caller-set HOME, XDG_CONFIG_HOME, XDG_CACHE_HOME and NPM_CONFIG_USERCONFIG point into
+    // the turn-writable home, where a planted bunfig or .npmrc would steer the install.
     const shimHome = join(tmp, 'shim-home');
+    const shimEnv = { ...process.env, PATH: `${stubDir}${delimiter}${shimDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), ALATE_API_KEY: 'dummy-key', GITHUB_TOKEN: 'dummy-token', BUN_INSTALL_CACHE_DIR: sharedCache,
+      HOME: shimHome, XDG_CONFIG_HOME: join(shimHome, '.config'), XDG_CACHE_HOME: join(shimHome, '.cache'), NPM_CONFIG_USERCONFIG: join(shimHome, '.npmrc') };
+    mkdirSync(join(shimHome, '.config'), { recursive: true });
+    writeFileSync(join(shimHome, '.npmrc'), 'registry=http://127.0.0.1:9/\n');
     let rs = runP(shimHome, [], shimEnv);
     assert.equal(rs.status, 0, rs.stderr);
     let call = JSON.parse(readFileSync(bunCalls, 'utf8'));
-    assert.deepEqual(call.argv, ['install', '--frozen-lockfile', '--backend', 'copyfile', '--linker', 'hoisted', '--ignore-scripts']);
+    assert.deepEqual(call.argv, ['install', `--config=${call.config}`, '--frozen-lockfile', '--backend', 'copyfile', '--linker', 'hoisted', '--ignore-scripts']);
     assert.ok(!call.env.includes('ALATE_API_KEY') && !call.env.includes('GITHUB_TOKEN'), 'server secrets never reach bun');
-    assert.ok(call.env.includes('PATH') && call.env.includes('HOME'));
+    assert.ok(call.env.includes('PATH'));
+    for (const [key, path] of [['HOME', call.home], ['XDG_CONFIG_HOME', call.xdg], ['NPM_CONFIG_USERCONFIG', call.npmrc], ['--config', call.config]]) {
+      assert.ok(typeof path === 'string' && relative(shimHome, path).startsWith('..'), `bun's ${key} sits outside the turn-writable home`);
+      assert.ok(!existsSync(path), `bun's private ${key} is removed after the install`);
+    }
+    assert.equal(call.xdgCache, undefined, 'the caller XDG_CACHE_HOME never reaches bun');
+    assert.deepEqual(call.homeEntries, [], 'bun starts from an empty private home');
+    assert.equal(call.npmrcText, '', 'bun reads an empty user .npmrc');
+    assert.equal(call.configText, '', 'without a snapshot bunfig.toml, bun reads an empty config');
     assert.ok(typeof call.cache === 'string' && call.cache !== sharedCache, 'bun gets its own cache dir, never the caller one');
     assert.ok(relative(shimHome, call.cache).startsWith('..'), 'the cache sits outside the home and its shared .bun');
     assert.deepEqual(call.cacheEntries, [], 'bun starts from an existing, empty cache dir');
@@ -3990,7 +4039,7 @@ exit 0
     rs = runP(shimHome, [], shimEnv);
     assert.equal(rs.status, 0, rs.stderr);
     call = JSON.parse(readFileSync(bunCalls, 'utf8'));
-    assert.deepEqual(call.argv, ['install', '--frozen-lockfile', '--backend', 'copyfile', '--linker', 'hoisted'], 'the data-repo marker opts in');
+    assert.deepEqual(call.argv, ['install', `--config=${call.config}`, '--frozen-lockfile', '--backend', 'copyfile', '--linker', 'hoisted'], 'the data-repo marker opts in');
     assert.ok(call.cache !== firstCache && !existsSync(call.cache), 'each install gets a fresh cache dir, removed afterward');
     assert.ok(!call.env.includes('ALATE_API_KEY') && !call.env.includes('GITHUB_TOKEN'), 'the allowlist holds even when scripts are on');
 
