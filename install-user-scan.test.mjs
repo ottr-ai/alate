@@ -44,11 +44,15 @@ try {
     const skillMd = name => `---\nname: ${name}\ndescription: Test skill.\n---\nBody\n`;
     const report = (issues = [], suppressed = [], extra = {}) => JSON.stringify({ issues, suppressed, suppressed_count: suppressed.length, ...extra });
     // The gate's finding key, written from the spec formula; the fixture bytes are plain LF
-    // text, so the source bytes equal the staged bytes the gate hashes.
-    const findingKey = (f, dir) => `sha256:${createHash('sha256').update(JSON.stringify([
-      f.id ?? null, f.severity ?? null, f.location.file, f.match_fingerprint ?? null, f.explanation ?? null,
-      createHash('sha256').update(readFileSync(join(dir, f.location.file))).digest('hex'),
-    ])).digest('hex')}`;
+    // text, so the source bytes equal the staged bytes the gate hashes. A finding that names a
+    // referenced target (AE1) binds the target path and its bytes too.
+    const findingKey = (f, dir) => {
+      const hash = rel => createHash('sha256').update(readFileSync(join(dir, rel))).digest('hex');
+      const fields = [f.id ?? null, f.severity ?? null, f.location.file, f.match_fingerprint ?? null, f.explanation ?? null, hash(f.location.file)];
+      const target = f.evidence?.target_path;
+      if (target !== undefined || f.id === 'AE1') fields.push(target, hash(target));
+      return `sha256:${createHash('sha256').update(JSON.stringify(fields)).digest('hex')}`;
+    };
     const HIGH = (id, file = 'SKILL.md', line = 3) => ({ id, severity: 'HIGH', pattern: 'P', category: 'C', location: { file, start_line: line }, finding: 'x', explanation: 'e', match_fingerprint: `${id}-fp` });
 
     /**
@@ -243,6 +247,56 @@ try {
       assert.ok(r.out.includes('    Location: ?:?'), r.out);
       assert.ok(!installed(t, 'esc'), r.out);
     }]);
+
+    // Referenced target (ALAT-307): the pinned build flags AE1 at the referencing SKILL.md and
+    // emits the same fields after the target changes, so the stub serves one unchanged report
+    // for both target versions. A review keyed on the first target bytes covers only them. An
+    // AE1 without a target path, or with a target outside the folder, has no key, even when an
+    // entry carries the key without the target binding (sixKey).
+    const AE1 = (target, line = 3) => ({ ...HIGH('AE1', 'SKILL.md', line), explanation: 'Referenced artifact was not completely inspected', ...(target === undefined ? {} : { evidence: { target_path: target, target_disposition: 'partial' } }) });
+    const sixKey = (f, dir) => `sha256:${createHash('sha256').update(JSON.stringify([
+      f.id, f.severity, f.location.file, f.match_fingerprint, f.explanation,
+      createHash('sha256').update(readFileSync(join(dir, f.location.file))).digest('hex'),
+    ])).digest('hex')}`;
+    waves.push([
+      async () => {
+        const t = fixture('ae1', ['ref']);
+        const dir = join(t.data, 'user/omp/agent/skills/ref');
+        t.put(dir, 'scripts/run.ts', 'export const v = 1;\n');
+        const f = AE1('scripts/run.ts');
+        t.put(t.reports, 'ref.json', report([], [f]));
+        const reviewed = findingKey(f, dir);
+        assert.notEqual(reviewed, sixKey(f, dir), 'the AE1 key binds more than the flagged file');
+        t.put(t.data, 'skillspector-reviews.json', `${JSON.stringify({ version: 1, accepted: [{ skill: 'user/omp/agent/skills/ref', rule: 'AE1', file: 'SKILL.md', key: reviewed, reason: 'reviewed v1' }] })}\n`);
+        const r1 = await runInstall(t);
+        assert.equal(r1.status, 0, r1.out + r1.err);
+        assert.ok(r1.out.includes('0 LOW/MEDIUM, 1 reviewed, 0 unreviewed'), r1.out);
+        assert.ok(installed(t, 'ref'), r1.out);
+        // One changed byte in the target; SKILL.md, the report, and the review stay unchanged.
+        t.put(dir, 'scripts/run.ts', 'export const v = 2;\n');
+        const r2 = await runInstall(t);
+        assert.equal(r2.status, 1, `a changed target is not covered by the old review: ${r2.out}`);
+        assert.ok(r2.out.includes('user/omp/agent/skills/ref — rejected: unreviewed baseline acceptance at SKILL.md:3'), r2.out);
+        const fresh = findingKey(f, dir);
+        assert.notEqual(fresh, reviewed);
+        assert.ok(r2.out.includes(`    Review entry: ${JSON.stringify({ skill: 'user/omp/agent/skills/ref', rule: 'AE1', file: 'SKILL.md', key: fresh, reason: '<review note>' })}`), r2.out);
+        assert.equal(readFileSync(join(t.home, '.omp/agent/skills/ref/scripts/run.ts'), 'utf8'), 'export const v = 1;\n', 'the unreviewed target never installs');
+      },
+      async () => {
+        const t = fixture('ae1x', ['refx']);
+        const dir = join(t.data, 'user/omp/agent/skills/refx');
+        const noTarget = AE1(undefined, 3);
+        const outside = AE1('../outside.ts', 4);
+        t.put(t.reports, 'refx.json', report([], [noTarget, outside]));
+        t.put(t.data, 'skillspector-reviews.json', `${JSON.stringify({ version: 1, accepted: [{ skill: 'user/omp/agent/skills/refx', rule: 'AE1', file: 'SKILL.md', key: sixKey(noTarget, dir), reason: 'n' }] })}\n`);
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('0 LOW/MEDIUM, 0 reviewed, 2 unreviewed'), r.out);
+        assert.ok(r.out.includes('none possible (the flagged file SKILL.md or its target ? is not readable inside the skill folder)'), r.out);
+        assert.ok(r.out.includes('none possible (the flagged file SKILL.md or its target ../outside.ts is not readable inside the skill folder)'), r.out);
+        assert.ok(!installed(t, 'refx'), r.out);
+      },
+    ]);
 
     // Report shapes that prove nothing are scan errors: a null issue entry fails the
     // object check, and a null document fails the object check before the destructuring.

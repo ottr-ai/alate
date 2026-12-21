@@ -53,7 +53,7 @@ import { SHIPPED_SKILLS_DIR, SHIPPED_TREE, shippedSkills } from './lib/shipped.m
 /** @typedef {{ item: string, status: 'installed' | 'unchanged' | 'added' | 'updated' | 'rejected' | 'no-origin' | 'inconclusive', rule: string | null, at: string | null, report?: string }} ProvisionItem */
 /** @typedef {{ rule?: string, at?: string, report: string }} ScanRejection */
 /** @typedef {{ skill: string, rule: string, file: string, key: string, reason: string }} ReviewEntry */
-/** @typedef {{ id?: unknown, severity?: unknown, pattern?: unknown, category?: unknown, explanation?: unknown, match_fingerprint?: unknown, location?: { file?: unknown, start_line?: unknown } | null }} ScanFinding */
+/** @typedef {{ id?: unknown, severity?: unknown, pattern?: unknown, category?: unknown, explanation?: unknown, match_fingerprint?: unknown, location?: { file?: unknown, start_line?: unknown } | null, evidence?: { target_path?: unknown } | null }} ScanFinding */
 /** @typedef {{ name: string, url: string, sha256: string, unpack: string, bin?: string }} WorkerTool */
 /** @typedef {['unchanged', string, null, string, string | null, string | null] | ['installed', string, Buffer, string, string | null, string | null]} PlanEntry */
 // The sixth entry slot is repoRel: the source path in the data repo (forward slashes) whose
@@ -457,7 +457,10 @@ const scanCachePath = join(home, '.alate', 'skillspector-pass.json');
 // fmt-4: a pass an older alate recorded may come from a load-degraded scan (runtime_limit
 // ledger entries that a sequential re-scan would not produce), so every entry misses once
 // and rescans under the new degraded-then-re-run semantics.
-const SCAN_CACHE_FORMAT = 'skill-pass-fmt-4';
+// fmt-5: a pass an older alate recorded may rest on a review key that did not bind a
+// reference-coverage finding's target bytes (findingKey), so a changed target behind an
+// unchanged review file would stay cached; every entry misses once and rescans.
+const SCAN_CACHE_FORMAT = 'skill-pass-fmt-5';
 /** @param {string} dir @returns {string} */
 const hashSkillDir = dir => {
   const hash = createHash('sha256');
@@ -679,25 +682,39 @@ const loadReviews = path => {
 // whole bytes. The scanner's match fingerprint and explanation see only the matched phrase, so
 // without the file bytes a review of quoted example text would still cover the same phrase
 // rewritten as a direct instruction. Any change to the flagged file therefore needs a new
-// review; line numbers stay out of the key because the file hash already covers them. The spec
-// carries the Python twin. Returns null when the flagged file cannot be read inside the scanned
-// folder: such a finding has no key, so no entry can cover it.
-/** @param {ScanFinding} f @param {string} dir @returns {string | null} */
-const findingKey = (f, dir) => {
-  const file = f.location?.file;
+// review; line numbers stay out of the key because the file hash already covers them. A
+// reference-coverage finding (AE1, "referenced artifact was not completely inspected") is
+// flagged at the referencing file, but its review vouches for the target in
+// evidence.target_path, and the pinned build emits the same fields after any change to that
+// target. So a finding that names a target also binds the target path and its bytes, and an
+// AE1 without a target path has no key. The spec carries the Python twin. Returns null when
+// the flagged file or the target cannot be read inside the scanned folder: such a finding has
+// no key, so no entry can cover it.
+/** @param {string} dir @param {unknown} file @returns {string | null} */
+const hashInside = (dir, file) => {
   if (typeof file !== 'string' || file === '') return null;
   const path = resolve(dir, file);
   const rel = relative(dir, path);
   if (rel === '' || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return null;
-  let content;
   try {
-    content = createHash('sha256').update(readFileSync(path)).digest('hex');
+    return createHash('sha256').update(readFileSync(path)).digest('hex');
   } catch {
     return null;
   }
-  return `sha256:${createHash('sha256').update(JSON.stringify([
-    f.id ?? null, f.severity ?? null, file, f.match_fingerprint ?? null, f.explanation ?? null, content,
-  ])).digest('hex')}`;
+};
+/** @param {ScanFinding} f @param {string} dir @returns {string | null} */
+const findingKey = (f, dir) => {
+  const file = f.location?.file;
+  const content = hashInside(dir, file);
+  if (content === null) return null;
+  const fields = [f.id ?? null, f.severity ?? null, file, f.match_fingerprint ?? null, f.explanation ?? null, content];
+  const target = f.evidence?.target_path;
+  if (target !== undefined || f.id === 'AE1') {
+    const targetContent = hashInside(dir, target);
+    if (targetContent === null) return null;
+    fields.push(target, targetContent);
+  }
+  return `sha256:${createHash('sha256').update(JSON.stringify(fields)).digest('hex')}`;
 };
 
 // Scanner text is untrusted: one rendered field never spans lines or carries control bytes, so
@@ -808,7 +825,7 @@ const scanOne = (scanner, dir, total, display, skill, entries, extraEnv = {}) =>
         unreviewed.push(f);
         const [head, location] = findingLines(f);
         const entry = key === null
-          ? `none possible (the flagged file ${oneLine(f.location?.file)} is not readable inside the skill folder)`
+          ? `none possible (the flagged file ${oneLine(f.location?.file)}${f.evidence?.target_path !== undefined || f.id === 'AE1' ? ` or its target ${oneLine(f.evidence?.target_path)}` : ''} is not readable inside the skill folder)`
           : JSON.stringify({ skill, rule: f.id ?? null, file: f.location?.file ?? null, key, reason: '<review note>' });
         acceptances.push(`  Unreviewed baseline acceptance: ${head}`, location, `    Review entry: ${entry}`);
       }

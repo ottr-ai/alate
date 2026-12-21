@@ -346,7 +346,7 @@ try {
   assert.equal(Object.keys(passes).length, 1 + shippedCount, 'P1 must record one pass per skill');
   for (const [key, value] of Object.entries(passes)) {
     assert.equal(value, true, 'only true entries are recorded');
-    assert.ok(key.startsWith('skill-pass-fmt-4'), `cache key must carry the format token: ${key}`);
+    assert.ok(key.startsWith('skill-pass-fmt-5'), `cache key must carry the format token: ${key}`);
   }
   assert.ok(!existsSync(join(homeP1, '.agents', 'skills', 'cache-skill', 'node_modules')), 'node_modules junk must not install (67)');
   assert.ok(!existsSync(join(homeP1, '.omp', 'agent', '__pycache__')), '__pycache__ junk must not install (68)');

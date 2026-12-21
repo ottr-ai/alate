@@ -116,11 +116,15 @@ const REJECT_REPORT = scanReport([SC2_ISSUE]);
 const shPrint = report => `printf '%s\\n' '${report}'`;
 // The gate's finding key, written from the spec formula: the tests compute the review entry a
 // rejection must print instead of reading it back from the gate. `dir` is the skill folder whose
-// bytes the gate scans; the key binds the sha256 of the flagged file's whole bytes in it.
-const findingKey = (f, dir) => `sha256:${createHash('sha256').update(JSON.stringify([
-  f.id ?? null, f.severity ?? null, f.location.file, f.match_fingerprint ?? null, f.explanation ?? null,
-  createHash('sha256').update(readFileSync(join(dir, f.location.file))).digest('hex'),
-])).digest('hex')}`;
+// bytes the gate scans; the key binds the sha256 of the flagged file's whole bytes in it, and for
+// a finding that names a referenced target (AE1) the target path and its bytes too.
+const findingKey = (f, dir) => {
+  const hash = rel => createHash('sha256').update(readFileSync(join(dir, rel))).digest('hex');
+  const fields = [f.id ?? null, f.severity ?? null, f.location.file, f.match_fingerprint ?? null, f.explanation ?? null, hash(f.location.file)];
+  const target = f.evidence?.target_path;
+  if (target !== undefined || f.id === 'AE1') fields.push(target, hash(target));
+  return `sha256:${createHash('sha256').update(JSON.stringify(fields)).digest('hex')}`;
+};
 // The stub logs its scan argv and answers with a script-set verdict: 0 a clean report, 1 a
 // report with one HIGH SC2 issue. A --version probe is answered but not logged: install-user
 // probes the version once per run before it scans, and the log stays a scan-only record.
@@ -2142,6 +2146,47 @@ try {
       assert.ok(!existsSync(join(tmp, 'diverge-home', '.agents/skills/break-ui/SKILL.md')), 'the diverged verdict never installs');
       rmSync(join(data, 'user/agents/skills/break-ui'), { recursive: true, force: true });
       rmSync(join(data, 'skillspector-reviews.json'), { force: true });
+
+      // The referenced target on the real build (ALAT-307): AE1 is flagged at SKILL.md, but its
+      // review vouches for scripts/board-report.ts. A copy of the vendored check-ottr-board
+      // with its shipped baseline gets a review entry for each AE1 key and installs. Then one
+      // byte of the target changes, and SKILL.md, the baseline, and the review stay unchanged.
+      // The pinned build emits the same AE1 fields and the baseline still suppresses them,
+      // so only the target bytes in the key reject the changed skill.
+      const refData = join(tmp, 'ae1-ref-data');
+      const refHome = join(tmp, 'ae1-ref-home');
+      const refDir = join(refData, 'user/agents/skills/ae1-ref');
+      const refEnv = { ...process.env, SKILLSPECTOR_VENV: dirname(dirname(scannerBin)) };
+      const vendored = fileURLToPath(new URL('./shipped/ottr/.agents/skills/check-ottr-board/', import.meta.url));
+      mkdirSync(join(refDir, 'scripts'), { recursive: true });
+      mkdirSync(join(refData, 'user/omp/agent'), { recursive: true });
+      writeFileSync(join(refData, 'user/omp/agent/config.yml'), 'modelRoles:\n  default: zai/glm\n');
+      for (const rel of ['SKILL.md', 'scripts/board-report.ts', '.skillspector-baseline.yaml']) writeFileSync(join(refDir, rel), readFileSync(join(vendored, rel)));
+      const scanAe1 = () => {
+        const s = spawnSync(scannerBin, ['scan', refDir, ...SCAN_ARGV_TAIL.split(' ')], { encoding: 'utf8', env: { ...process.env, PYTHONNOUSERSITE: '1' } });
+        assert.equal(s.status, 0, `the shipped baseline suppresses every finding: ${s.stdout}${s.stderr}`);
+        const ae1 = JSON.parse(s.stdout).suppressed.filter(f => f.id === 'AE1');
+        assert.equal(ae1.length, 2, s.stdout);
+        return ae1;
+      };
+      const ae1Fields = f => ({ id: f.id, severity: f.severity, file: f.location.file, line: f.location.start_line, match_fingerprint: f.match_fingerprint, explanation: f.explanation, target: f.evidence?.target_path });
+      const reviewedAe1 = scanAe1();
+      assert.ok(reviewedAe1.every(f => f.evidence?.target_path === 'scripts/board-report.ts'), 'each AE1 names the script as its target');
+      const refKeys = [...new Set(reviewedAe1.map(f => findingKey(f, refDir)))];
+      writeFileSync(join(refData, 'skillspector-reviews.json'), JSON.stringify({ version: 1, accepted: refKeys.map(key => ({ skill: 'user/agents/skills/ae1-ref', rule: 'AE1', file: 'SKILL.md', key, reason: 'Reviewed the script bytes.' })) }));
+      r = run(['--data', refData, '--skip-plugins'], refHome, refEnv);
+      assert.equal(r.status, 0, `the reviewed AE1 acceptances install: ${r.stdout}${r.stderr}`);
+      const reviewedScript = readFileSync(join(refDir, 'scripts/board-report.ts'));
+      writeFileSync(join(refDir, 'scripts/board-report.ts'), Buffer.concat([reviewedScript, Buffer.from('\n')]));
+      const changedAe1 = scanAe1();
+      assert.deepEqual(changedAe1.map(ae1Fields), reviewedAe1.map(ae1Fields), 'the pinned build emits the same AE1 fields after the target changes');
+      r = run(['--data', refData, '--skip-plugins'], refHome, refEnv);
+      assert.equal(r.status, 1, `the old review does not cover the changed target: ${r.stdout}`);
+      assert.ok(r.stdout.includes(`user/agents/skills/ae1-ref — rejected: unreviewed baseline acceptance at SKILL.md:${changedAe1[0].location.start_line}`), r.stdout);
+      assert.ok(r.stdout.includes(`    Review entry: ${JSON.stringify({ skill: 'user/agents/skills/ae1-ref', rule: 'AE1', file: 'SKILL.md', key: findingKey(changedAe1[0], refDir), reason: '<review note>' })}`), r.stdout);
+      assert.deepEqual(readFileSync(join(refHome, '.agents/skills/ae1-ref/scripts/board-report.ts')), reviewedScript, 'the unreviewed script never installs');
+      rmSync(refData, { recursive: true, force: true });
+      rmSync(refHome, { recursive: true, force: true });
 
       // The severity cap on the real build: a glob baseline (`rules: [{id: "*"}]`) hides every
       // finding from v2.13.0, so the scan exits 0 with no issues, but its three HIGH findings

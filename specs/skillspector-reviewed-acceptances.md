@@ -88,22 +88,43 @@ When the flagged file is not a readable file inside the scanned skill folder (no
 that leaves the folder, a missing file), the finding has no key. No entry can cover it, so the
 skill is rejected.
 
+### Referenced target
+
+A reference-coverage finding (AE1, "Referenced artifact was not completely inspected") has
+`location.file` at the referencing file, for example `SKILL.md`. Its review vouches for the
+target in `evidence.target_path`, for example `scripts/board-report.ts`. The pinned build emits
+the same `id`, `severity`, `location.file`, `match_fingerprint`, and `explanation` after a change
+to the target. Proof (2026-12-21, v2.13.6, ALAT-307): one appended line in
+`scripts/board-report.ts` of `check-ottr-board` gives the same fields, and the shipped baseline
+still suppresses both AE1 findings.
+
+So when a finding has an `evidence.target_path` key, or its `id` is `AE1`, the key also binds
+the target path and the sha256 of the whole bytes of the target. A change to any byte of the
+target makes a new key. When the target is not a readable file inside the scanned skill folder
+(no `target_path` on an AE1, a path that leaves the folder, a missing file), the finding has no
+key. A finding without `evidence.target_path` and with another `id` keeps the six-element key.
+
 JavaScript (the gate; `dir` is the scanned skill folder):
 
 ```js
-const content = createHash('sha256').update(readFileSync(resolve(dir, f.location.file))).digest('hex');
-const key = `sha256:${createHash('sha256').update(JSON.stringify([
-  f.id ?? null, f.severity ?? null, f.location.file, f.match_fingerprint ?? null, f.explanation ?? null, content,
-])).digest('hex')}`;
+const hash = rel => createHash('sha256').update(readFileSync(resolve(dir, rel))).digest('hex');
+const fields = [f.id ?? null, f.severity ?? null, f.location.file, f.match_fingerprint ?? null, f.explanation ?? null, hash(f.location.file)];
+const target = f.evidence?.target_path;
+if (target !== undefined || f.id === 'AE1') fields.push(target, hash(target));
+const key = `sha256:${createHash('sha256').update(JSON.stringify(fields)).digest('hex')}`;
 ```
 
 Python (for tools that write review files; the same bytes as the gate):
 
 ```python
-content = hashlib.sha256(open(os.path.join(skill_dir, f['location']['file']), 'rb').read()).hexdigest()
+def file_hash(rel):
+    return hashlib.sha256(open(os.path.join(skill_dir, rel), 'rb').read()).hexdigest()
+fields = [f.get('id'), f.get('severity'), f['location']['file'], f.get('match_fingerprint'), f.get('explanation'), file_hash(f['location']['file'])]
+evidence = f.get('evidence') or {}
+if 'target_path' in evidence or f.get('id') == 'AE1':
+    fields += [evidence['target_path'], file_hash(evidence['target_path'])]
 key = 'sha256:' + hashlib.sha256(json.dumps(
-    [f.get('id'), f.get('severity'), f['location']['file'], f.get('match_fingerprint'), f.get('explanation'), content],
-    ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()
+    fields, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()
 ```
 
 `explanation` is part of the key because some findings carry no `match_fingerprint` (LP1 emits
@@ -112,6 +133,11 @@ one finding per undeclared capability, and only `explanation` tells them apart).
 Every entry written with the version of the key before the file hash (no `content` element)
 stops matching, so each review file needs its keys computed again. The bytes did not change, so
 the reviews stay valid: compute the new key of each reviewed finding on the same bytes.
+
+Every AE1 entry written before the target binding (ALAT-307) stops matching too. Before you
+compute the new key, review the current bytes of the target again: the old key did not bind them.
+The verdict cache format moves to `skill-pass-fmt-5`, so a pass recorded under the old key
+misses once and rescans.
 
 ## Scan contract
 
