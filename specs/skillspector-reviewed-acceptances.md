@@ -181,6 +181,19 @@ misses once and rescans.
 - Other partial-coverage reasons (`static_parse_limit`, `reference_missing`) occur in 64
   of the 85 skills of agent-data and drop no finding, so they do not reject. On
   2026-11-15 no skill of agent-data or of `shipped/` had an `output_limit` exception.
+- Any other ledger reason code (for example `excluded_executable_content`,
+  `referenced_uninspected`, `size_limit`, or a code that this gate does not know) rejects
+  the skill with rule `incomplete scan coverage` at the entry's `path`, never cached.
+- A `scope_exclusions` entry rejects the same way, except `binary_content`,
+  `baseline_file`, and a path inside a directory that the install skips (`.git`,
+  `node_modules`, `__pycache__`). Proof (2026-12-21, v2.13.6, ALAT-306): a skill with an
+  unreferenced `venv/notes.md` that holds an instruction override gets exit 0, no issues,
+  `is_complete: true`, and only the scope exclusion `excluded_directory` `venv/`. The same
+  file at the skill root gets four findings (three HIGH). The pinned build also excludes
+  `.venv/`, `.tox/`, and `.pytest_cache/`. The install writes these folders, so without
+  this rule the content installs unscanned. `is_complete` is not a usable signal:
+  `static_parse_limit` makes it false for benign shipped skills, so `--fail-on-incomplete`
+  stays off.
 - Verdict for one skill:
   - One or more `issues`: rejected. The status line carries the first issue's rule and
     `file:line`.
@@ -203,7 +216,7 @@ misses once and rescans.
 ## Verdict cache
 
 A pass now depends on the review entries too. The cache key gets the format token
-`skill-pass-fmt-3` (entries that an older alate wrote miss once and rescan) and binds the full
+`skill-pass-fmt-6` (entries that an older alate wrote miss once and rescan) and binds the full
 scan argument list plus the sorted (`rule`, `file`, `key`) triples of the entries for that skill
 item. A new, removed, or changed entry for one skill rescans only that skill. A changed `reason`
 does not rescan.
