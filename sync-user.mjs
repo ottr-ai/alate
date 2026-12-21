@@ -474,7 +474,7 @@ const statePath = join(home, '.alate', 'captured-user.json');
 let baselines;
 let stateUsable = true;
 try {
-  baselines = readBaselines(statePath);
+  baselines = readBaselines(home, '.alate/captured-user.json');
 } catch (err) {
   baselines = null;
   stateUsable = false;
@@ -558,7 +558,7 @@ try {
   console.log(`${added} added, ${updated} updated, ${unchanged} unchanged${kept ? `, ${kept} kept` : ''} from ${home}`);
   if (stateUsable && Object.keys(updates).length) {
     try {
-      writeBaselines(statePath, { ...baselines, ...updates });
+      writeBaselines(home, '.alate/captured-user.json', { ...baselines, ...updates });
     } catch (err) {
       console.log(`note: ${statePath}: could not write the capture baseline (${/** @type {Error} */ (err).message}); the next capture runs without one`);
     }

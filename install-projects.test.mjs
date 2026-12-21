@@ -1,7 +1,7 @@
 // Self-check for install-projects.mjs: node install-projects.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -75,6 +75,63 @@ try {
   assert.match(r.stdout, /replaced projects\/alpha\/AGENTS\.md into .+ \(no capture baseline exists/, r.stdout);
   assert.equal(readFileSync(statePath, 'utf8'), 'not json', 'a corrupt baseline file is left as-is');
   rmSync(statePath);
+
+  // Containment for the capture-baseline record: the workspace's .alate dir is turn-writable
+  // (the worker boot sweep hands /workspace/.alate to the worker uid), so a planted link must
+  // never turn the provision child into a reader and writer of a linked file. A server config
+  // (apiKey, token) read through a record link would ride the {...old, ...new} merge back into
+  // the workspace record; a linked .alate dir would move the write itself into the alate
+  // container's own state. The record helpers refuse links, so both moves fail closed.
+  const noSecretIn = dir => {
+    const walk = d => {
+      for (const name of readdirSync(d)) {
+        const p = join(d, name);
+        const st = lstatSync(p);
+        if (st.isSymbolicLink()) continue; // the sweep never follows a planted link
+        if (st.isDirectory()) walk(p);
+        else assert.ok(!readFileSync(p).includes('apiKey'), `${p} holds the secret`);
+      }
+    };
+    walk(dir);
+  };
+  // A symlink at the record path keeps the path: the read refuses it, the install still runs,
+  // the linked target keeps its bytes, and no file in the workspace ever holds the secret.
+  {
+    const container = join(tmp, 'container-state');
+    mkdirSync(container, { recursive: true });
+    const configBytes = '{"apiKey":"ALATEEXAMPLESECRETVALUE0001","token":"tok"}\n';
+    writeFileSync(join(container, 'server-config.json'), configBytes);
+    const wsM = join(tmp, 'ws-symlink');
+    mkdirSync(join(wsM, 'alpha'), { recursive: true });
+    put(wsM, 'alpha/AGENTS.md', '# alpha v2 local\n'); // a machine edit fires the baseline write
+    mkdirSync(join(wsM, '.alate'), { recursive: true });
+    symlinkSync(join(container, 'server-config.json'), join(wsM, '.alate', 'captured-projects.json'));
+    const rM = run(['--data', data, '--root', wsM]);
+    assert.equal(rM.status, 0, rM.stderr);
+    assert.match(rM.stdout, /is not a valid capture baseline/, `the linked record must refuse: ${rM.stdout}`);
+    assert.equal(readFileSync(join(container, 'server-config.json'), 'utf8'), configBytes, 'the linked target was rewritten');
+    assert.ok(lstatSync(join(wsM, '.alate', 'captured-projects.json')).isSymbolicLink(), 'the planted record link was replaced by a regular file');
+    assert.equal(readFileSync(join(wsM, 'alpha', 'AGENTS.md'), 'utf8'), '# alpha v2 board\n', 'the install itself still ran');
+    noSecretIn(wsM);
+  }
+  // A symlink at the .alate component keeps the path: the read refuses the linked component,
+  // and the write never resolves through it into the linked container dir.
+  {
+    const container = join(tmp, 'container-state-dir');
+    mkdirSync(container, { recursive: true });
+    const configBytes = '{"apiKey":"ALATEEXAMPLESECRETVALUE0002"}\n';
+    writeFileSync(join(container, 'server-config.json'), configBytes);
+    const wsN = join(tmp, 'ws-dirlink');
+    mkdirSync(join(wsN, 'alpha'), { recursive: true });
+    put(wsN, 'alpha/AGENTS.md', '# alpha v2 local\n');
+    symlinkSync(container, join(wsN, '.alate')); // the whole .alate dir is the planted link
+    const rN = run(['--data', data, '--root', wsN]);
+    assert.equal(rN.status, 0, rN.stderr);
+    assert.match(rN.stdout, /is not a valid capture baseline/, `the linked .alate dir must refuse: ${rN.stdout}`);
+    assert.deepEqual(readdirSync(container).sort(), ['server-config.json'], 'the linked container dir gained a file');
+    assert.equal(readFileSync(join(container, 'server-config.json'), 'utf8'), configBytes, 'a file was written through the dir link');
+    noSecretIn(wsN);
+  }
 
   // (d) Snapshot files missing from the checkout are created, nested parents included;
   // a name listed as context file and extra is installed once.

@@ -76,7 +76,7 @@ function install(root, manifestPath) {
   let baselines;
   let stateUsable = true;
   try {
-    baselines = readBaselines(statePath);
+    baselines = readBaselines(root, '.alate/captured-projects.json');
   } catch (err) {
     baselines = null;
     stateUsable = false;
@@ -205,7 +205,7 @@ function install(root, manifestPath) {
   console.log(`${added} added, ${updated} updated, ${unchanged} unchanged across ${touched.size} projects from ${root}`);
   if (stateUsable && Object.keys(updates).length) {
     try {
-      writeBaselines(statePath, { ...baselines, ...updates });
+      writeBaselines(root, '.alate/captured-projects.json', { ...baselines, ...updates });
     } catch (err) {
       console.log(`note: ${statePath}: could not write the capture baseline (${/** @type {Error} */ (err).message}); the next run judges without one`);
     }

@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fingerprint, forAll, keepTemp, safeRel, writeBaselines } from './lib/data.mjs';
+import { fingerprint, forAll, keepTemp, readBaselines, safeRel, writeBaselines } from './lib/data.mjs';
 
 const tmp = mkdtempSync(join(tmpdir(), 'alate-projects-'));
 const repo = join(tmp, 'repo');
@@ -417,21 +417,82 @@ try {
   ]);
   assert.match(r2.stdout, /0 added, 0 updated, 0 unchanged from /);
 
-  // writeBaselines writes through a same-dir temp file: a failed write (full disk, kill
-  // mid-write) must leave the previous record intact. Inject the failure as a directory
+  // The record helpers read and write no-follow through the guarded helpers (the workspace's
+  // .alate dir is turn-writable, so a planted link must not make the capture read a linked
+  // file and merge its keys — a server config holds apiKey — back into the record), and a
+  // write keeps only '<name>/<rel>' keys: a key outside the format can never be looked up
+  // by a reader, so foreign content a planted record carried is dropped, never persisted.
+  // writeBaselines writes through a same-dir exclusive temp file: a failed write (full disk,
+  // kill mid-write) must leave the previous record intact. Inject the failure as a directory
   // occupying the temp path; an in-place write would truncate the record instead.
   mkdirSync(join(tmp, 'wb', '.alate'), { recursive: true });
-  const wbState = join(tmp, 'wb', '.alate', 'captured-projects.json');
-  const oldRecord = { 'zeta/AGENTS.md': fingerprint('zeta/AGENTS.md', Buffer.from('z\n')), 'alpha/AGENTS.md': fingerprint('alpha/AGENTS.md', Buffer.from('a\n')) };
+  const wbRoot = join(tmp, 'wb');
+  const wbRel = '.alate/captured-projects.json';
+  const wbState = join(wbRoot, '.alate', 'captured-projects.json');
+  const zText = 'z\n';
+  const aText = 'a\n';
+  const a2Text = 'a2\n';
+  const oldRecord = { 'zeta/AGENTS.md': fingerprint('zeta/AGENTS.md', Buffer.from(zText)), 'alpha/AGENTS.md': fingerprint('alpha/AGENTS.md', Buffer.from(aText)) };
   const oldBytes = JSON.stringify(oldRecord, null, 2) + '\n';
   writeFileSync(wbState, oldBytes);
   mkdirSync(`${wbState}.${process.pid}.tmp`, { recursive: true });
-  assert.throws(() => writeBaselines(wbState, { 'alpha/AGENTS.md': fingerprint('alpha/AGENTS.md', Buffer.from('a2\n')) }));
+  assert.throws(() => writeBaselines(wbRoot, wbRel, { 'alpha/AGENTS.md': fingerprint('alpha/AGENTS.md', Buffer.from(a2Text)) }));
   assert.equal(readFileSync(wbState, 'utf8'), oldBytes, 'a failed write must keep the old record');
   rmSync(`${wbState}.${process.pid}.tmp`, { recursive: true });
-  writeBaselines(wbState, { 'b/AGENTS.md': 'bb', 'a/CLAUDE.md': 'aa' });
+  writeBaselines(wbRoot, wbRel, { apiKey: 'AKIAEXAMPLEKEYVALUE0000000000', beta: 'one', 'a/../b.md': 'up', 'a\\b.md': 'backslash', 'b/AGENTS.md': 'bb', 'a/CLAUDE.md': 'aa' });
   assert.deepEqual(JSON.parse(readFileSync(wbState, 'utf8')), { 'a/CLAUDE.md': 'aa', 'b/AGENTS.md': 'bb' });
   assert.ok(!existsSync(`${wbState}.${process.pid}.tmp`), 'a successful write leaves no temp residue');
+
+  // readBaselines reads a regular record, returns null for an absent one, and refuses a
+  // link at the record path without touching the linked target.
+  assert.deepEqual(readBaselines(wbRoot, wbRel), { 'a/CLAUDE.md': 'aa', 'b/AGENTS.md': 'bb' });
+  assert.equal(readBaselines(wbRoot, '.alate/absent.json'), null);
+  const wbLinked = join(tmp, 'wb-linked-target.json');
+  const wbLinkedBytes = '{"apiKey":"ALATEEXAMPLESECRETVALUE0003"}\n';
+  writeFileSync(wbLinked, wbLinkedBytes);
+  rmSync(wbState);
+  symlinkSync(wbLinked, wbState);
+  assert.throws(() => readBaselines(wbRoot, wbRel), /not a regular file/);
+  assert.equal(readFileSync(wbLinked, 'utf8'), wbLinkedBytes, 'the linked record target was read');
+  // A write over a planted record link replaces the link itself with the clean filtered
+  // record: rename never follows it, so the linked target keeps its bytes.
+  writeBaselines(wbRoot, wbRel, { 'c/AGENTS.md': 'cc' });
+  assert.equal(readFileSync(wbLinked, 'utf8'), wbLinkedBytes, 'the write went through the record link');
+  assert.deepEqual(JSON.parse(readFileSync(wbState, 'utf8')), { 'c/AGENTS.md': 'cc' });
+
+  // Property (fuzz tier via forAll): a record write round-trips exactly the keys in the
+  // '<name>/<rel>' format — at least one '/', no empty, '.', '..' or '\' segment — whatever
+  // foreign keys a planted record or a linked-in config carries: every read-back key is
+  // producer-shaped, and every producer-shaped input key survives with its value.
+  // Gate: 200 runs, fixed seed 42; PROP_RUNS=<n> re-seeds randomly for the review deep tier.
+  {
+    const propRoot = join(tmp, 'wb-prop');
+    const propRel = '.alate/captured-projects.json';
+    const validKey = k => {
+      const ps = k.split('/');
+      return ps.length >= 2 && ps.every(p => p !== '' && p !== '.' && p !== '..' && !p.includes('\\'));
+    };
+    const SEGS = ['a', 'bb.txt', 'proj', 'apiKey', 'token', '.', '', '..', "q'z", 'C:\\x'];
+    const keyOf = rand => {
+      let s = '';
+      const n = 1 + Math.floor(rand() * 3);
+      for (let i = 0; i < n; i++) s += (i ? '/' : '') + SEGS[Math.floor(rand() * SEGS.length)];
+      return s;
+    };
+    const vText = 'v\n';
+    const VALS = ['aa', 'bb', fingerprint('k', Buffer.from(vText))];
+    forAll(rand => {
+      const input = { apiKey: 'ALATEEXAMPLESECRETVALUE0004' };
+      const n = 1 + Math.floor(rand() * 5);
+      for (let i = 0; i < n; i++) input[keyOf(rand)] = VALS[Math.floor(rand() * VALS.length)];
+      return input;
+    }, input => {
+      writeBaselines(propRoot, propRel, input);
+      const expected = {};
+      for (const [k, v] of Object.entries(input)) if (validKey(k)) expected[k] = v;
+      assert.deepEqual(readBaselines(propRoot, propRel), expected, `the record keeps only '<name>/<rel>' keys: ${JSON.stringify(Object.keys(input))}`);
+    });
+  }
 
   console.log('sync-projects.mjs ok');
 } finally {
