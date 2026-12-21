@@ -2,10 +2,10 @@
 // Run directly: node server.ts (Node type stripping, no build step).
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { AddressInfo } from 'node:net'
@@ -1092,16 +1092,17 @@ updateTimer.unref()
 // Operator trust for a path source (ALAT-305): the --data flag, or a config path that no
 // request stored (a hand-edited config). A path that POST /config or POST /api/import
 // stored never gains safe.directory at boot, through the database row or the config.
-const operatorPath = flagValue('--data') ?? (config.path !== null && config.path !== config.requestPath ? config.path : null)
-const sameDir = (a: string, b: string): boolean => {
-  try { return realpathSync(a) === realpathSync(b) } catch { return false }
-}
+// A config written without a path key leaves config.path undefined: no operator path.
+const operatorPath = flagValue('--data') ?? (config.path && config.path !== config.requestPath ? config.path : null)
 // A persisted database is the source of truth and also permits offline startup.
 if (dashState.source) {
   // The git children of the boot source may cross a uid boundary (a compose /data bind
   // mount owned by another user): mark it before any request can switch the source.
   if (dashState.source.kind === 'path') {
-    const trusted = operatorPath !== null && sameDir(dashState.source.name, operatorPath)
+    // The stored name, not its symlink target: a request may store a symlink that resolves
+    // to the operator folder now and is retargeted later, and a matched name is saved
+    // back as operator trust (ALAT-305 review).
+    const trusted = operatorPath !== null && resolve(dashState.source.name) === resolve(operatorPath)
     if (trusted) setTrustedPathSource(dashState.source.name)
     config.requestPath = trusted ? null : dashState.source.name
   }

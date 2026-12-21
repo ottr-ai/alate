@@ -10422,6 +10422,7 @@ exit 0
     // The shim logs every argv, so the restart case below can show that no git child
     // carried safe.directory (root runs the real refusal and writes no log).
     const ownShimLog = join(tmp, 'git-own-shim.log');
+    const ownLink = join(tmp, 'own-edit-link-parent', 'source');
     if (process.platform !== 'win32') {
       if (process.getuid?.() === 0) {
         assert.equal(spawnSync('chown', ['-R', '65534', ownSource]).status, 0);
@@ -10439,6 +10440,8 @@ exit 0
           `guarded='${ownSource}'`,
           `guarded2='${realpathSync(ownSource)}'`,
           `real='${realGit}'`,
+          // A symlink to the folder is the same repo for real git (it resolves the owner).
+          `guarded3='${ownLink}'`,
           `printf '%s\\n' "$*" >> '${ownShimLog}'`,
           "target=''",
           "prev=''",
@@ -10446,7 +10449,7 @@ exit 0
           '  if [ "$prev" = "-C" ]; then target="$arg"; fi',
           '  prev="$arg"',
           'done',
-          'if [ "$target" = "$guarded" ] || [ "$target" = "$guarded2" ]; then',
+          'if [ "$target" = "$guarded" ] || [ "$target" = "$guarded2" ] || [ "$target" = "$guarded3" ]; then',
           '  target=refuse',
           '  for arg in "$@"; do',
           '    if [ "$arg" = "safe.directory=$guarded" ] || [ "$arg" = "safe.directory=$guarded2" ]; then target=pass; fi',
@@ -10577,6 +10580,35 @@ exit 0
         assert.ok(ctl.edit.commit, 'the flag-trusted source commits');
         assert.equal(existsSync(hookMarker), true, 'the repo hook runs only once the operator granted the trust');
       } finally { await stopServer(ctl.srv); }
+
+      // A request-stored symlink that resolves to the operator folder stays request-stored
+      // (ALAT-305 review): the boot with --data compares the stored name, so the symlink
+      // never turns into a hand-edited config path that a later boot without the flag
+      // would trust at whatever target the link names then.
+      mkdirSync(dirname(ownLink));
+      const link = ownLink;
+      symlinkSync(ownSource, link, 'dir');
+      const cfgLink = join(tmp, 'server-config-own-edit-link.json');
+      writeFileSync(cfgLink, JSON.stringify({ apiKey: null }));
+      const linkSrv = spawnServer(['--port', '0', '--config', cfgLink, '--db', join(tmp, 'state-own-edit-link.db')], ownEnv);
+      try {
+        const { apiKey: linkKey, base: linkBase } = await awaitStartup(linkSrv);
+        const lr = await fetch(new URL(`${linkBase}/api/import`), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${linkKey}` }, body: JSON.stringify({ source: link, kind: 'path' }) });
+        assert.equal(lr.status, 200, JSON.stringify(await lr.json()));
+      } finally { await stopServer(linkSrv); }
+      for (const extra of [['--data', ownSource], []]) {
+        const logStart = existsSync(ownShimLog) ? readFileSync(ownShimLog, 'utf8').length : 0;
+        const { srv, health, edit } = await restart(cfgLink, 'state-own-edit-link.db', extra);
+        try {
+          assert.equal(health.git, false, `symlink boot ${extra.join(' ') || 'without flags'}: the request-stored symlink gains no trust`);
+          assert.equal(edit.commit, '', `symlink boot ${extra.join(' ') || 'without flags'}: no commit`);
+          assert.equal(JSON.parse(readFileSync(cfgLink, 'utf8')).requestPath, link, 'the symlink stays recorded as request-stored');
+          if (existsSync(ownShimLog)) {
+            const calls = readFileSync(ownShimLog, 'utf8').slice(logStart).split('\n').filter(Boolean);
+            assert.deepEqual(calls.filter(c => c.includes('safe.directory')), [], 'no git child carried safe.directory for the symlink source');
+          }
+        } finally { await stopServer(srv); }
+      }
     }
   }
 
