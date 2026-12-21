@@ -369,6 +369,163 @@ import { makeServerFixture } from './lib/server-fixture.mjs';
 }
 // ALAT-191 digest regressions end
 
+// ALAT-240 folder digest budget start
+{
+  // Same public seam as the ALAT-191 block above. The fixture never materializes a tree's
+  // byte total: tree SHAs are index-derived, and each blob GET generates its payload on
+  // demand and drops it after the response, so the only place a visited byte total can
+  // pile up is the code under test.
+  const savedEnv = new Map(['ALATE_TEST_GITHUB_API_BASE', 'ALATE_TEST_FOLDER_FILE_BUDGET', 'ALATE_TEST_FOLDER_BYTE_BUDGET']
+    .map(key => [key, process.env[key]]));
+  const commit = 'a'.repeat(40);
+  const requests = [];
+  const repositories = new Map();
+  const gh = createServer((req, res) => {
+    const url = new URL(req.url, 'http://fixture');
+    requests.push(url.pathname);
+    res.setHeader('content-type', 'application/json');
+    const match = /^\/repos\/fake\/([^/]+)(.*)$/.exec(url.pathname);
+    const repo = match && repositories.get(match[1]);
+    const send = body => res.end(JSON.stringify(body));
+    if (repo) {
+      const path = match[2];
+      if (path === '/releases') return send([]);
+      if (path === '') return send({ archived: false });
+      if (path === '/commits') return send([{ sha: commit, html_url: `https://github.com/fake/x/commit/${commit}` }]);
+      if (path.startsWith('/git/trees/')) {
+        const tree = repo.trees.get(decodeURIComponent(path.slice('/git/trees/'.length)));
+        if (tree) return send({ tree, truncated: false });
+      }
+      if (path.startsWith('/git/blobs/')) {
+        const index = repo.blobs.get(path.slice('/git/blobs/'.length));
+        if (index !== undefined) {
+          const content = Buffer.alloc(repo.blobSize, index % 256);
+          return send({ encoding: 'base64', content: content.toString('base64'), size: repo.blobSize });
+        }
+      }
+    }
+    res.statusCode = 404;
+    send({ message: 'fixture route not found' });
+  });
+  await new Promise(resolve => gh.listen(0, '127.0.0.1', resolve));
+  try {
+    process.env.ALATE_TEST_GITHUB_API_BASE = `http://127.0.0.1:${gh.address().port}`;
+    const makeDb = skills => {
+      const db = new DatabaseSync(':memory:');
+      db.exec('CREATE TABLE files (path TEXT PRIMARY KEY, content BLOB NOT NULL)');
+      initUpdates(db);
+      db.prepare('INSERT INTO files (path, content) VALUES (?, ?)').run('user/agents/.skill-lock.json', JSON.stringify({ skills }));
+      return db;
+    };
+    const lock = (name, repoName) => ({
+      sourceUrl: `https://github.com/fake/${repoName}`, skillPath: 'skills/k/SKILL.md',
+      skillFolderHash: createHash('sha256').update(name).digest('hex'), ref: commit,
+    });
+    const addBigRepo = (name, count, blobSize) => {
+      const entries = [{ path: 'skills/k', type: 'tree', mode: '040000', sha: 'b'.repeat(40) }];
+      const blobs = new Map();
+      for (let i = 0; i < count; i++) {
+        const sha = createHash('sha1').update(`${name}:${i}`).digest('hex');
+        blobs.set(sha, i);
+        entries.push({ path: `skills/k/file-${i}`, type: 'blob', mode: '100644', sha });
+      }
+      repositories.set(name, { trees: new Map([[commit, entries], ['HEAD', entries]]), blobs, blobSize });
+    };
+    const runRows = async db => {
+      await checkUpdates(db, { securityFastPath: false });
+      return new Map(loadUpdates(db).updates.map(row => [row.name, row]));
+    };
+    const blobGets = name => requests.filter(path => path.startsWith(`/repos/fake/${name}/git/blobs/`)).length;
+    const subCases = [];
+    const sub = (name, run) => subCases.push({ name, run });
+
+    sub('digest-byte-budget', async () => {
+      // The byte budget trips on the GET that crosses it: 8 MiB / 64 KiB = 128 whole
+      // blobs, so at most budget+1 blob GETs run before the row fails. The tree holds
+      // 1000 x 64 KiB = 64 MiB, and the run must never keep that byte total in memory.
+      requests.length = 0;
+      process.env.ALATE_TEST_FOLDER_FILE_BUDGET = '2000';
+      process.env.ALATE_TEST_FOLDER_BYTE_BUDGET = String(8 * 1024 * 1024);
+      addBigRepo('digest-byte-over', 1000, 64 * 1024);
+      addBigRepo('digest-byte-boundary', 128, 64 * 1024);
+      const db = makeDb({
+        'digest-byte-over': lock('digest-byte-over', 'digest-byte-over'),
+        'digest-byte-boundary': lock('digest-byte-boundary', 'digest-byte-boundary'),
+      });
+      try {
+        const baseline = process.memoryUsage().arrayBuffers;
+        const rows = await runRows(db);
+        const over = rows.get('digest-byte-over');
+        assert.match(over.error ?? '', /folder digest byte budget exceeded/, 'digest-byte-over: the byte budget fails the row with a clear error');
+        assert.ok((over.error ?? '').includes(String(8 * 1024 * 1024)), 'digest-byte-over: the error names the byte budget');
+        const gets = blobGets('digest-byte-over');
+        assert.ok(gets <= 129, `digest-byte-over: the run stops at budget+1 blob GETs (saw ${gets})`);
+        assert.equal(rows.get('digest-byte-boundary').error ?? null, null, 'digest-byte-boundary: a folder at exactly the byte budget still digests');
+        const treeTotal = 1000 * 64 * 1024;
+        assert.ok(process.memoryUsage().arrayBuffers - baseline < treeTotal,
+          `digest-byte-over: the run keeps less than the tree's byte total in memory (delta ${process.memoryUsage().arrayBuffers - baseline})`);
+        if (global.gc) {
+          global.gc();
+          global.gc();
+          assert.ok(process.memoryUsage().arrayBuffers - baseline < 8 * 1024 * 1024,
+            `digest-byte-over: released blobs stay released after GC (delta ${process.memoryUsage().arrayBuffers - baseline})`);
+        }
+      } finally {
+        db.close();
+      }
+    });
+
+    sub('digest-file-budget', async () => {
+      // The file list is complete before the first blob GET, so an oversized folder
+      // trips without spending any blob GET, and a folder at exactly the budget digests.
+      requests.length = 0;
+      process.env.ALATE_TEST_FOLDER_FILE_BUDGET = '500';
+      process.env.ALATE_TEST_FOLDER_BYTE_BUDGET = String(8 * 1024 * 1024);
+      addBigRepo('digest-count-over', 600, 1024);
+      addBigRepo('digest-count-boundary', 500, 1024);
+      const db = makeDb({
+        'digest-count-over': lock('digest-count-over', 'digest-count-over'),
+        'digest-count-boundary': lock('digest-count-boundary', 'digest-count-boundary'),
+      });
+      try {
+        const rows = await runRows(db);
+        const over = rows.get('digest-count-over');
+        assert.match(over.error ?? '', /folder digest file budget exceeded/, 'digest-count-over: the file budget fails the row with a clear error');
+        assert.ok((over.error ?? '').includes('600 files > 500'), 'digest-count-over: the error names the file count and the budget');
+        assert.equal(blobGets('digest-count-over'), 0, 'digest-count-over: an oversized folder spends no blob GET');
+        assert.equal(rows.get('digest-count-boundary').error ?? null, null, 'digest-count-boundary: a folder at exactly the file budget still digests');
+      } finally {
+        db.close();
+      }
+    });
+
+    sub('digest-shipped-budgets', async () => {
+      // No env override: the shipped budgets gate the same oversized tree on their own.
+      requests.length = 0;
+      delete process.env.ALATE_TEST_FOLDER_FILE_BUDGET;
+      delete process.env.ALATE_TEST_FOLDER_BYTE_BUDGET;
+      addBigRepo('digest-defaults-over', 1000, 64 * 1024);
+      const db = makeDb({ 'digest-defaults-over': lock('digest-defaults-over', 'digest-defaults-over') });
+      try {
+        const rows = await runRows(db);
+        assert.match(rows.get('digest-defaults-over').error ?? '', /folder digest file budget exceeded/, 'digest-defaults-over: the shipped file budget fails the row');
+        assert.equal(blobGets('digest-defaults-over'), 0, 'digest-defaults-over: the shipped budget spends no blob GET');
+      } finally {
+        db.close();
+      }
+    });
+
+    for (const { name, run } of subCases) await run();
+  } finally {
+    for (const [key, value] of savedEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await new Promise((resolve, reject) => gh.close(err => err ? reject(err) : resolve()));
+  }
+}
+// ALAT-240 folder digest budget end
+
 // Proof-mark diff: change, pure addition, pure deletion, and no change.
 assert.deepEqual(diffLines(['a', 'b', 'c'], ['a', 'B', 'c']), [{ start: 1, count: 1, old: ['b'] }]);
 assert.deepEqual(diffLines(['a', 'c'], ['a', 'b', 'c']), [{ start: 1, count: 1, old: [] }]);
