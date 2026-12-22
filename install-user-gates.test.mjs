@@ -20,12 +20,16 @@
 //   layer runs C/D (root manifest dep "file:.."): homeSegsToRel single-segment arm (79).
 //   cache probes: readPasses/recordPass (698, 705, 707, 710-715, 721-725, 730, 735-738,
 //     741-744, 747-752) plus scanner resolution with a missing SKILLSPECTOR_BIN (593, 596).
+//   gap probes: the reviewed-coverage gap path for the ALAT-311 reason codes (the gaps loop,
+//     coverageKey's reference_unresolved branch, the line-bound gap rendering) via the gap
+//     stub and the data-gap snapshot.
 //   config probes: gatedConfig/configProblems/lineKey (491, 498, 502, 504-506, 546, 515,
 //     514, 517-525, 527-528, 536-537, 540, 553, 556).
 //   home probes: --home through a mode-000 dir (34, 35, 36, 44) and under an existing
 //     file (42, 43).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -82,6 +86,23 @@ try {
     '',
   ].join('\n'));
   chmodSync(join(stubDir, 'skillspector'), 0o755);
+  // The ALAT-311 gap stub: the gap-skill snapshot gets the two-new-reason-code report (one
+  // JSON line), every other snapshot (the shipped ones) gets the clean report, so only
+  // gap-skill's verdict rides on the review entries.
+  const gapScanReport = JSON.stringify({ issues: [], suppressed: [], suppressed_count: 0, analysis_completeness: { is_complete: false, status: 'partial', ledger_exceptions: [
+    { outcome: 'partial', phase: 'reference_resolution', reason_code: 'reference_unresolved', path: 'SKILL.md', start_line: 3, end_line: 3 },
+    { outcome: 'partial', phase: 'static', reason_code: 'json_quote_ownership_limit', path: 'docs/big.json', source_start_offset: 0, source_end_offset: 12000, observed_characters: 12000, limit_characters: 10000 },
+  ], scope_exclusions: [] } });
+  const gapStub = join(stubDir, 'skillspector-gap');
+  writeFileSync(gapStub, [
+    '#!/bin/sh',
+    `if [ "$1" = "--version" ]; then printf '%s\\n' "SkillSpector ${pin}"; exit 0; fi`,
+    'name=$(basename "$2")',
+    `if [ "$name" = "gap-skill" ]; then printf '%s\\n' '${gapScanReport}'; else printf '%s\\n' '${scanReport}'; fi`,
+    'exit 0',
+    '',
+  ].join('\n'));
+  chmodSync(gapStub, 0o755);
   writeFileSync(join(stubDir, 'bun'), [
     '#!/bin/sh',
     `printf 'args: %s\\n' "$*" >> '${bunlog}'`,
@@ -413,6 +434,39 @@ try {
   const runP7 = runInstall({ home: homeP7, data: dataCache, env: { SKILLSPECTOR_BIN: join(tmp, 'no-such-bin', 'skillspector') } });
   assert.equal(runP7.status, 0, `a missing SKILLSPECTOR_BIN must fall through to PATH: ${runP7.stderr}`);
   assert.match(runP7.stdout, /Scanning \d+ of \d+ skill snapshot/, 'P7 must scan via the PATH stub');
+
+  // Gap probes: the ALAT-311 reviewed-coverage reason codes. Run 1 serves gap-skill the
+  // two-gap report with no review entries: the run rejects it, names the line-bound
+  // reference gap, and its cache holds only the shipped snapshots' passes. Run 2 adds the
+  // two entries (keys from the contract mirrors over the data snapshot) and installs into a
+  // fresh home: gap-skill passes and records one pass over that baseline.
+  const dataGap = join(tmp, 'data-gap');
+  put(dataGap, 'user/omp/agent/config.yml', 'modelRoles:\n  default: zai/glm\n');
+  put(dataGap, 'user/agents/skills/gap-skill/SKILL.md', '---\nname: gap-skill\ndescription: Test skill.\n---\nBody\n');
+  put(dataGap, 'user/agents/skills/gap-skill/docs/big.json', `{"note": "${'q'.repeat(12000)}"}\n`);
+  const homeGapOpen = freshHome('gap-open');
+  const runGap1 = runInstall({ home: homeGapOpen, data: dataGap, env: { SKILLSPECTOR_BIN: gapStub } });
+  assert.equal(runGap1.status, 1, `gap run 1 failed: ${runGap1.stderr}\n${runGap1.stdout}`);
+  assert.ok(runGap1.stdout.includes('user/agents/skills/gap-skill — rejected: incomplete scan coverage at SKILL.md'), `gap run 1 must reject at SKILL.md: ${runGap1.stdout}`);
+  assert.ok(runGap1.stdout.includes('  Unreviewed coverage gap: SKILL.md:3 (reference_unresolved)'), `gap run 1 must print the line-bound gap: ${runGap1.stdout}`);
+  const gapBaseline = Object.keys(JSON.parse(readFileSync(cachePathOf(homeGapOpen), 'utf8'))).length;
+  assert.equal(gapBaseline, shippedCount, 'a rejected gap skill records no pass');
+  // The contract mirrors: reference_unresolved binds the line span (line twice, null when
+  // absent); json_quote_ownership_limit is the plain ALAT-310 three-field key.
+  const gapSkillDir = join(dataGap, 'user/agents/skills/gap-skill');
+  const fileHash = (dir, rel) => createHash('sha256').update(readFileSync(join(dir, rel))).digest('hex');
+  const refKey = (code, rel, dir, line = null) => `sha256:${createHash('sha256').update(JSON.stringify([code, rel, fileHash(dir, rel), line, line])).digest('hex')}`;
+  const covKey = (code, rel, dir) => `sha256:${createHash('sha256').update(JSON.stringify([code, rel, fileHash(dir, rel)])).digest('hex')}`;
+  put(dataGap, 'skillspector-reviews.json', `${JSON.stringify({ version: 1, accepted: [
+    { skill: 'user/agents/skills/gap-skill', rule: 'reference_unresolved', file: 'SKILL.md', key: refKey('reference_unresolved', 'SKILL.md', gapSkillDir, 3), reason: 'reviewed' },
+    { skill: 'user/agents/skills/gap-skill', rule: 'json_quote_ownership_limit', file: 'docs/big.json', key: covKey('json_quote_ownership_limit', 'docs/big.json', gapSkillDir), reason: 'reviewed' },
+  ] })}\n`);
+  const homeGapClosed = freshHome('gap-closed');
+  const runGap2 = runInstall({ home: homeGapClosed, data: dataGap, env: { SKILLSPECTOR_BIN: gapStub } });
+  assert.equal(runGap2.status, 0, `gap run 2 failed: ${runGap2.stderr}\n${runGap2.stdout}`);
+  assert.ok(existsSync(join(homeGapClosed, '.agents', 'skills', 'gap-skill', 'SKILL.md')), 'the reviewed gap skill must install under the fresh home');
+  const gapPasses = JSON.parse(readFileSync(cachePathOf(homeGapClosed), 'utf8'));
+  assert.equal(Object.keys(gapPasses).length, gapBaseline + 1, 'the reviewed gap skill must record one pass over the baseline');
 
   // -------------------------------------------------------------------------
   // Config gate probes (configProblems/lineKey/gatedConfig)

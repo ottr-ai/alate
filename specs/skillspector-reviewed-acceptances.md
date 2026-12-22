@@ -194,8 +194,9 @@ misses once and rescans.
   this rule the content installs unscanned. `is_complete` is not a usable signal:
   `static_parse_limit` makes it false for benign shipped skills, so `--fail-on-incomplete`
   stays off.
-- Two of these reason codes take a review entry per file (next section):
-  `obfuscated_instruction_text` and `binary_text_projection`. A gap with such a code and a
+- Four of these reason codes take a review entry (next section): one entry per file for
+  `obfuscated_instruction_text`, `binary_text_projection`, and `json_quote_ownership_limit`;
+  one entry per unresolved reference for `reference_unresolved`. A gap with such a code and a
   matching entry does not reject. Every other code stays unreviewable.
 - Verdict for one skill:
   - One or more `issues`: rejected. The status line carries the first issue's rule and
@@ -233,6 +234,49 @@ skills of agent-data:
   referenced binary whose projection was cut also gets a `size_limit` or `opaque_content`
   ledger entry. That entry stays unreviewable.
 
+Extension (2026-12-22, card ALAT-311). Two more coverage gaps of the pinned v2.13.6 take a
+review entry:
+
+- `reference_unresolved` (ledger, phase `reference_resolution`): the scanner cannot resolve a
+  reference in a file, and it emits one event per unresolved reference, with the referencing
+  file and the reference's line span. No single resolved target exists, so the ambiguity is
+  the gap itself. A wording edit resolves some references: the agent-data skills
+  design-taste-frontend and ffmpeg-skill lost their reference gaps after wording edits. But a
+  reference that names a genuinely ambiguous bundle, or a file that the runtime creates, has
+  no wording fix, so it needs a review entry.
+- `json_quote_ownership_limit` (ledger, phase `static`): the static phase cannot trace the
+  JSON quote-ownership flows of one starved file. The scanner emits one event per starved
+  file, and it records the span facts in the event diagnostics and the message. Example: the
+  agent-data skill last30days, whose `scripts/lib/pipeline.py` has 7,903 lines. One entry
+  covers the file.
+
+The `reference_unresolved` key binds the file bytes and the unresolved reference's line span
+(the scanner gives no reference text). So one entry covers one reference at one line span,
+unlike the per-file entries of the other three codes:
+
+```js
+const key = `sha256:${createHash('sha256').update(JSON.stringify([code, path, hash(path), startLine, endLine])).digest('hex')}`;
+```
+
+`startLine` and `endLine` are `null` when the event carries no `start_line` or `end_line`.
+The code `json_quote_ownership_limit` uses the existing three-field formula; the event's span
+diagnostics (`source_start_offset`, `source_end_offset`, `observed_characters`,
+`limit_characters`, the extended `message`) stay out of the key. Python mirror (for tools
+that write review files; the same bytes as the gate):
+
+```python
+fields = [code, path, file_hash(path), start_line, end_line]   # reference_unresolved: start_line/end_line ints, None when absent
+key = 'sha256:' + hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()
+```
+
+The per-file codes use the same call with the three-field list. JS `JSON.stringify` and this
+`json.dumps` call produce the same bytes, and `None` serializes as `null`.
+
+The report prints the line for a `reference_unresolved` gap:
+`Unreviewed coverage gap: SKILL.md:176 (reference_unresolved)`. The entry to add, the header
+line `Coverage gaps (N): R reviewed, U not covered`, the rejection summary line, and the `at`
+field stay path-only.
+
 The install writes these files, so they are installable content. A person reviews each file
 and records an entry with `rule` equal to the reason code and `file` equal to the path from
 the report. The key binds the reason code, the path, and the bytes of the file:
@@ -243,8 +287,9 @@ const key = `sha256:${createHash('sha256').update(JSON.stringify([code, path, ha
 
 A change to any byte of the file makes a new key. When the path is not a readable file inside
 the scanned folder, the gap has no key, and the report prints `Review entry: none possible`.
-The report lists each gap that no entry covers as `Unreviewed coverage gap: <path> (<code>)`
-with the entry to add, after the line `Coverage gaps (N): R reviewed, U not covered`.
+The report lists each gap that no entry covers as `Unreviewed coverage gap: <path> (<code>)`,
+with `:<line>` after `<path>` when the gap carries a start line (a `reference_unresolved`
+gap), with the entry to add, after the line `Coverage gaps (N): R reviewed, U not covered`.
 
 ## Verdict cache
 
@@ -283,12 +328,17 @@ same bytes before the alate change merges.
 - The real pinned scanner rejects the flood skill (12,000 LOW SC1 findings before a `curl … | sh`
   script, all accepted by a glob baseline) with `scan error`, because the report records an
   `output_limit` exception.
-- A skill with a flagged Markdown file (`obfuscated_instruction_text`) and a `.gif`
-  (`binary_text_projection`) is rejected with rule `incomplete scan coverage` and prints one
-  review entry for each file. With both entries it installs and caches its pass. A stale key
-  (one changed byte), another rule, or another skill does not cover a gap. An entry for an
-  unreviewable code (`excluded_directory`, `size_limit`) never covers it
-  (`install-user-scan.test.mjs`, ALAT-310 wave).
+- A skill with a flagged Markdown file (`obfuscated_instruction_text`), a `.gif`
+  (`binary_text_projection`), an unresolved reference (`reference_unresolved`), and a starved
+  file (`json_quote_ownership_limit`) is rejected with rule `incomplete scan coverage` and
+  prints one review entry per file and one per unresolved reference. The reference gap line
+  carries the line (`Unreviewed coverage gap: SKILL.md:176 (reference_unresolved)`), and its
+  key binds the line, so references at two lines need two entries. With the entries it
+  installs and caches its pass. A stale key (one changed byte, or the same bytes at another
+  line), another rule, or another skill does not cover a gap, and a gap whose event carries
+  no line keys with the `null` line fields. An entry for an unreviewable code
+  (`excluded_directory`, `size_limit`) never covers it (`install-user-scan.test.mjs`, ALAT-310
+  and ALAT-311 waves).
 
 ## Non-goals
 
@@ -321,3 +371,7 @@ same bytes before the alate change merges.
   same unchanged file. A repeated phrase in a reviewed file stays covered.
 - Any edit to a file with an accepted finding above MEDIUM drops the skill until a person reviews
   the finding again and updates the entry key. This is the cost of binding the context.
+- A `reference_unresolved` entry is per line span, so a wording edit that keeps the file bytes
+  identical cannot happen (any edit changes the hash). But the entry covers only the exact
+  reference at its line, and a second unresolved reference in the same unchanged file needs
+  its own entry.

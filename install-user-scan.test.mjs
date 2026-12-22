@@ -586,6 +586,169 @@ try {
       },
     ]);
 
+    // Reviewed coverage gaps (ALAT-311): the pinned build also reports reference_unresolved —
+    // one event per unresolved reference in the referencing file (phase reference_resolution,
+    // start_line equal to end_line) — and json_quote_ownership_limit, one event per file whose
+    // JSON quote-ownership flows the static phase could not trace. Both take per-gap review
+    // entries like the ALAT-310 pair. The reference key binds the unresolved reference's line
+    // span (null when the event names no line), so an entry covers one reference and never its
+    // siblings in the same file; the json_quote key stays the plain three-field formula, its
+    // span diagnostics prove nothing about a review.
+    const REF = (path, line) => ({ outcome: 'partial', phase: 'reference_resolution', reason_code: 'reference_unresolved', path, start_line: line, end_line: line });
+    const QUOTE = path => ({ outcome: 'partial', phase: 'static', reason_code: 'json_quote_ownership_limit', path, source_start_offset: 0, source_end_offset: 12000, observed_characters: 12000, limit_characters: 10000 });
+    const REFQ = 'reference_unresolved';
+    const JQ = 'json_quote_ownership_limit';
+    // Contract mirror: reference_unresolved binds the line span (line twice, null when absent);
+    // json_quote_ownership_limit is the plain ALAT-310 three-field coverageKey.
+    const refKey = (code, rel, dir, line = null) => `sha256:${createHash('sha256').update(JSON.stringify([code, rel, createHash('sha256').update(readFileSync(join(dir, rel))).digest('hex'), line, line])).digest('hex')}`;
+    // The starved module the json_quote events name: its bytes must exist for the key hash.
+    const PIPELINE = 'import json\n\ndef pipeline(path):\n    with open(path) as f:\n        return json.load(f)\n';
+    // Stages the reported bytes of skill s and serves its gap report; the default ledger is
+    // the three-gap report probes a-c share.
+    const refSkill = (t, s, ledger = [REF('SKILL.md', 176), REF('SKILL.md', 245), QUOTE('scripts/lib/pipeline.py')]) => {
+      t.put(skillDir(t, s), 'scripts/lib/pipeline.py', PIPELINE);
+      t.put(t.reports, `${s}.json`, gapReport(ledger));
+    };
+    waves.push([
+      // ref-none: three uncovered gaps, two line-bound keys and one plain key, no entries.
+      async () => {
+        const t = fixture('ref-none');
+        refSkill(t, 'alpha');
+        const resPath = join(t.root, 'results.json');
+        const r = await runInstall(t, { env: { ALATE_PROVISION_RESULTS: resPath } });
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('Coverage gaps (3): 0 reviewed, 3 not covered'), r.out);
+        assert.ok(r.out.includes('  Unreviewed coverage gap: SKILL.md:176 (reference_unresolved)'), r.out);
+        assert.ok(r.out.includes('  Unreviewed coverage gap: SKILL.md:245 (reference_unresolved)'), r.out);
+        assert.ok(r.out.includes('  Unreviewed coverage gap: scripts/lib/pipeline.py (json_quote_ownership_limit)'), r.out);
+        const dir = skillDir(t, 'alpha');
+        const k176 = refKey(REFQ, 'SKILL.md', dir, 176);
+        const k245 = refKey(REFQ, 'SKILL.md', dir, 245);
+        assert.notEqual(k176, k245, 'distinct line spans bind distinct keys');
+        const printed = [...r.out.matchAll(/^ {4}Review entry: (\{.*\})$/gm)].map(m => JSON.parse(m[1]));
+        assert.equal(printed.length, 3, r.out);
+        assert.deepEqual(printed.map(e => [e.skill, e.rule, e.file, e.key, e.reason]), [
+          ['user/omp/agent/skills/alpha', REFQ, 'SKILL.md', k176, '<review note>'],
+          ['user/omp/agent/skills/alpha', REFQ, 'SKILL.md', k245, '<review note>'],
+          ['user/omp/agent/skills/alpha', JQ, 'scripts/lib/pipeline.py', coverageKey(JQ, 'scripts/lib/pipeline.py', dir), '<review note>'],
+        ]);
+        assert.ok(r.out.includes('the scanner left installable content uninspected: SKILL.md (reference_unresolved), SKILL.md (reference_unresolved), scripts/lib/pipeline.py (json_quote_ownership_limit); the skill is left out of this install.'), r.out);
+        assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: incomplete scan coverage at SKILL.md'), r.out);
+        const item = resultItem(resPath, 'user/omp/agent/skills/alpha');
+        assert.equal(item?.rule, 'incomplete scan coverage');
+        assert.equal(item.at, 'SKILL.md');
+        assert.ok(!installed(t, 'alpha'), r.out);
+        assert.equal(passCount(t), shippedCount, 'an unreviewed gap records no pass');
+      },
+      // ref-both: an entry per reference (one per line span) and the json_quote entry
+      // cover all three gaps.
+      async () => {
+        const t = fixture('ref-both');
+        refSkill(t, 'alpha');
+        const dir = skillDir(t, 'alpha');
+        putGapReviews(t, [
+          { skill: 'user/omp/agent/skills/alpha', rule: REFQ, file: 'SKILL.md', key: refKey(REFQ, 'SKILL.md', dir, 176), reason: 'reviewed' },
+          { skill: 'user/omp/agent/skills/alpha', rule: REFQ, file: 'SKILL.md', key: refKey(REFQ, 'SKILL.md', dir, 245), reason: 'reviewed' },
+          gapEntry(t, 'alpha', JQ, 'scripts/lib/pipeline.py'),
+        ]);
+        const r = await runInstall(t);
+        assert.equal(r.status, 0, r.out + r.err);
+        assert.ok(r.out.includes('Coverage gaps (3): 3 reviewed, 0 not covered'), r.out);
+        assert.ok(!r.out.includes('Unreviewed coverage gap:'), r.out);
+        assert.ok(installed(t, 'alpha'), r.out);
+        assert.equal(passCount(t), shippedCount + 1, 'a fully reviewed report records its pass');
+      },
+      // ref-partial: only the json_quote entry covers; both reference gaps stay uncovered.
+      async () => {
+        const t = fixture('ref-partial');
+        refSkill(t, 'alpha');
+        putGapReviews(t, [gapEntry(t, 'alpha', JQ, 'scripts/lib/pipeline.py')]);
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('Coverage gaps (3): 1 reviewed, 2 not covered'), r.out);
+        assert.ok(r.out.includes('  Unreviewed coverage gap: SKILL.md:176 (reference_unresolved)'), r.out);
+        assert.ok(r.out.includes('  Unreviewed coverage gap: SKILL.md:245 (reference_unresolved)'), r.out);
+        assert.ok(!installed(t, 'alpha'), r.out);
+      },
+      // ref-stale: a changed SKILL.md byte after the review re-rejects with the fresh key,
+      // and an entry for the line-176 reference never covers the line-245 reference of the
+      // same unchanged file.
+      async () => {
+        const t = fixture('ref-stale', ['stale', 'moved']);
+        t.put(t.reports, 'stale.json', gapReport([REF('SKILL.md', 176)]));
+        t.put(t.reports, 'moved.json', gapReport([REF('SKILL.md', 245)]));
+        const staleDir = skillDir(t, 'stale');
+        putGapReviews(t, [
+          { skill: 'user/omp/agent/skills/stale', rule: REFQ, file: 'SKILL.md', key: refKey(REFQ, 'SKILL.md', staleDir, 176), reason: 'reviewed' },
+          { skill: 'user/omp/agent/skills/moved', rule: REFQ, file: 'SKILL.md', key: refKey(REFQ, 'SKILL.md', skillDir(t, 'moved'), 176), reason: 'reviewed' },
+        ]);
+        // One changed byte after the review: the stale key no longer matches the new bytes.
+        t.put(staleDir, 'SKILL.md', skillMd('stale').replace('Body', 'Bodx'));
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('  Unreviewed coverage gap: SKILL.md:176 (reference_unresolved)'), r.out);
+        assert.ok(r.out.includes(`"key":"${refKey(REFQ, 'SKILL.md', staleDir, 176)}"`), 'the printed key binds the changed bytes');
+        assert.ok(r.out.includes('user/omp/agent/skills/stale — rejected: incomplete scan coverage at SKILL.md'), r.out);
+        assert.ok(r.out.includes('  Unreviewed coverage gap: SKILL.md:245 (reference_unresolved)'), r.out);
+        assert.ok(r.out.includes('user/omp/agent/skills/moved — rejected: incomplete scan coverage at SKILL.md'), r.out);
+        assert.ok(!installed(t, 'stale') && !installed(t, 'moved'), r.out);
+      },
+      // ref-unrev: alpha's two gaps take entries and install; an entry for size_limit, a
+      // code no entry can ever cover, leaves size rejected.
+      async () => {
+        const t = fixture('ref-unrev', ['alpha', 'size']);
+        refSkill(t, 'alpha', [REF('SKILL.md', 176), QUOTE('scripts/lib/pipeline.py')]);
+        t.put(skillDir(t, 'size'), 'big.md', 'big\n');
+        t.put(t.reports, 'size.json', gapReport([{ reason_code: 'size_limit', phase: 'static', path: 'big.md' }]));
+        putGapReviews(t, [
+          gapEntry(t, 'size', 'size_limit', 'big.md'),
+          { skill: 'user/omp/agent/skills/alpha', rule: REFQ, file: 'SKILL.md', key: refKey(REFQ, 'SKILL.md', skillDir(t, 'alpha'), 176), reason: 'reviewed' },
+          gapEntry(t, 'alpha', JQ, 'scripts/lib/pipeline.py'),
+        ]);
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(installed(t, 'alpha'), r.out);
+        assert.ok(r.out.includes('the scanner left installable content uninspected: big.md (size_limit); the skill is left out of this install.'), r.out);
+        assert.ok(r.out.includes('user/omp/agent/skills/size — rejected: incomplete scan coverage at big.md'), r.out);
+        assert.ok(!r.out.includes('Unreviewed coverage gap:'), 'a non-reviewable code prints no gap line and no Review entry');
+        assert.ok(!installed(t, 'size'), r.out);
+      },
+      // ref-nullline: an event without start_line/end_line prints no line suffix and binds
+      // no line span; the null-line entry covers it, a line-bound one never does.
+      async () => {
+        const t = fixture('ref-nullline');
+        t.put(t.reports, 'alpha.json', gapReport([{ outcome: 'partial', phase: 'reference_resolution', reason_code: REFQ, path: 'SKILL.md' }]));
+        const dir = skillDir(t, 'alpha');
+        const r1 = await runInstall(t);
+        assert.equal(r1.status, 1, r1.out + r1.err);
+        assert.ok(r1.out.includes('  Unreviewed coverage gap: SKILL.md (reference_unresolved)'), r1.out);
+        assert.ok(r1.out.includes(`"key":"${refKey(REFQ, 'SKILL.md', dir, null)}"`), 'an event without lines binds no line span');
+        putGapReviews(t, [{ skill: 'user/omp/agent/skills/alpha', rule: REFQ, file: 'SKILL.md', key: refKey(REFQ, 'SKILL.md', dir, null), reason: 'reviewed' }]);
+        const r2 = await runInstall(t);
+        assert.equal(r2.status, 0, r2.out + r2.err);
+        assert.ok(installed(t, 'alpha'), r2.out);
+        const t2 = fixture('ref-nullline2');
+        t2.put(t2.reports, 'alpha.json', gapReport([{ outcome: 'partial', phase: 'reference_resolution', reason_code: REFQ, path: 'SKILL.md' }]));
+        putGapReviews(t2, [{ skill: 'user/omp/agent/skills/alpha', rule: REFQ, file: 'SKILL.md', key: refKey(REFQ, 'SKILL.md', skillDir(t2, 'alpha'), 176), reason: 'reviewed' }]);
+        const r3 = await runInstall(t2);
+        assert.equal(r3.status, 1, r3.out + r3.err);
+        assert.ok(r3.out.includes('  Unreviewed coverage gap: SKILL.md (reference_unresolved)'), r3.out);
+        assert.ok(!installed(t2, 'alpha'), r3.out);
+      },
+      // ref-miss: an unresolved reference in a file the skill folder does not hold has no
+      // key, so no entry can cover it.
+      async () => {
+        const t = fixture('ref-miss');
+        t.put(t.reports, 'alpha.json', gapReport([REF('missing.md', 5)]));
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('  Unreviewed coverage gap: missing.md:5 (reference_unresolved)'), r.out);
+        assert.ok(r.out.includes('    Review entry: none possible (missing.md is not a readable file inside the skill folder)'), r.out);
+        assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: incomplete scan coverage at missing.md'), r.out);
+        assert.ok(!installed(t, 'alpha'), r.out);
+      },
+    ]);
+
     // A skill folder whose bytes cannot hash is rejected unreadable before any scan; a
     // staging failure after the hash pass rejects the one skill and never stops the run.
     waves.push([

@@ -751,11 +751,15 @@ const findingLines = f => [`${oneLine(f.severity)}: ${oneLine(f.id)} - ${oneLine
 // classes stay accepted: binary_content (images and other non-text bytes) and baseline_file
 // (the shipped baseline the scanner reads as config). `is_complete` alone proves nothing:
 // static_parse_limit makes it false for benign shipped skills, and the excluded-directory
-// bypass leaves it true. Two uncovered reason codes take a review entry per file
-// (REVIEWABLE_COVERAGE_REASONS, ALAT-310): obfuscated_instruction_text (the pinned build could
-// not rebuild a quoted marker view, for example `"delete"` in a UI guide) and
-// binary_text_projection (only the printable text of a binary file, for example a .gif, was
-// inspected). The entry's key binds the reason code, the path and the file bytes
+// bypass leaves it true. Four uncovered reason codes take a review entry
+// (REVIEWABLE_COVERAGE_REASONS, ALAT-310 and ALAT-311). Three take one entry per file:
+// obfuscated_instruction_text (the pinned build could not rebuild a quoted marker view, for
+// example `"delete"` in a UI guide), binary_text_projection (only the printable text of a
+// binary file, for example a .gif, was inspected) and json_quote_ownership_limit (the static
+// phase could not trace a file's JSON quote-ownership flows). reference_unresolved (a
+// reference the scanner could not resolve) takes one entry per unresolved reference, and its
+// key also binds the reference's line span, so any byte change to the referencing file makes
+// a new key. The entry's key binds the reason code, the path and the file bytes
 // (coverageKey), so any change to the file needs a new review. Every other code stays
 // unreviewable.
 /** @param {unknown} path @returns {boolean} */
@@ -763,12 +767,19 @@ const installSkips = path => typeof path === 'string' && path.split('/').some(pa
 const BENIGN_LEDGER_REASONS = new Set(['static_parse_limit', 'reference_missing']);
 const ACCEPTED_SCOPE_REASONS = new Set(['binary_content', 'baseline_file']);
 /** @type {Set<unknown>} */
-const REVIEWABLE_COVERAGE_REASONS = new Set(['obfuscated_instruction_text', 'binary_text_projection']);
-/** @typedef {{ reason: string, path: string, code: unknown, file: unknown }} CoverageGap */
+const REVIEWABLE_COVERAGE_REASONS = new Set(['obfuscated_instruction_text', 'binary_text_projection', 'reference_unresolved', 'json_quote_ownership_limit']);
+/** @typedef {{ reason: string, path: string, code: unknown, file: unknown, startLine: number | null, endLine: number | null }} CoverageGap */
 /** @param {CoverageGap} gap @param {string} dir @returns {string | null} */
 const coverageKey = (gap, dir) => {
   const content = hashInside(dir, gap.file);
-  return content === null ? null : `sha256:${createHash('sha256').update(JSON.stringify([gap.code, gap.file, content])).digest('hex')}`;
+  if (content === null) return null;
+  // reference_unresolved has no single resolved target (the ambiguity is the gap), and the
+  // scanner gives no reference text, so the key binds the reference's line span; the
+  // file-bytes hash makes any edit a new key.
+  const fields = gap.code === 'reference_unresolved'
+    ? [gap.code, gap.file, content, gap.startLine, gap.endLine]
+    : [gap.code, gap.file, content];
+  return `sha256:${createHash('sha256').update(JSON.stringify(fields)).digest('hex')}`;
 };
 /** @param {string} stdout @returns {{ issues: ScanFinding[], suppressed: ScanFinding[], truncated: boolean, lookupLimited: boolean, lookupPaths: string[], degraded: boolean, uncovered: CoverageGap[] } | null} */
 const parseScanReport = stdout => {
@@ -796,7 +807,7 @@ const parseScanReport = stdout => {
   const uncovered = [];
   /** @param {Record<string, unknown>} entry */
   const noteUncovered = entry => {
-    if (!installSkips(entry.path)) uncovered.push({ reason: oneLine(entry.reason_code), path: oneLine(entry.path), code: entry.reason_code, file: entry.path });
+    if (!installSkips(entry.path)) uncovered.push({ reason: oneLine(entry.reason_code), path: oneLine(entry.path), code: entry.reason_code, file: entry.path, startLine: typeof entry.start_line === 'number' ? entry.start_line : null, endLine: typeof entry.end_line === 'number' ? entry.end_line : null });
   };
   if (Array.isArray(exceptions)) {
     for (const e of exceptions) {
@@ -893,7 +904,7 @@ const scanOne = (scanner, dir, total, display, skill, entries, extraEnv = {}) =>
         const entry = key === null
           ? `none possible (${u.path} is not a readable file inside the skill folder)`
           : JSON.stringify({ skill, rule: u.code, file: u.file, key, reason: '<review note>' });
-        gaps.push(`  Unreviewed coverage gap: ${u.path} (${u.reason})`, `    Review entry: ${entry}`);
+        gaps.push(`  Unreviewed coverage gap: ${u.path}${typeof u.startLine === 'number' ? `:${u.startLine}` : ''} (${u.reason})`, `    Review entry: ${entry}`);
       }
       if (parsed.uncovered.length) lines.push(`Coverage gaps (${parsed.uncovered.length}): ${parsed.uncovered.length - uncovered.length} reviewed, ${uncovered.length} not covered`, ...gaps);
     } else if (stdout.trim()) lines.push(stdout.trimEnd());
