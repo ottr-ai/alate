@@ -1428,6 +1428,7 @@ try {
   // 3. Reject overlapping requests even when the client pauses before it sends them.
   writeFileSync(provisionGate, '');
   const first = postJson('/provision', {}, true);
+  let queuedImport;
   try {
     await waitFor(async () => (await (await get('/health')).json()).running, 10_000);
     await new Promise(r => setTimeout(r, 600));
@@ -1435,9 +1436,14 @@ try {
     assert.equal(r.status, 409);
     assert.equal((await r.json()).error, 'provision already running');
     assert.equal((await postJson('/config', { path: emptyDir }, true)).status, 409);
-    assert.equal((await postJson('/api/import', { source: data })).status, 409);
+    // An import requested during a provision waits for it instead of answering 409, so
+    // back-to-back provisions cannot starve imports (ALAT-313).
+    // The URL ends its line: zero-deps.test.mjs reads `import'` plus a later quote as a module specifier.
+    queuedImport = postJson('/api/import',
+      { source: origin, kind: 'repo' });
   } finally { rmSync(provisionGate, { force: true }); }
   await first;
+  assert.equal((await queuedImport).status, 200, 'the import queued during the provision runs after it');
   r = await postJson('/provision', {}, true);
   assert.equal(r.status, 200);
   assert.equal((await r.json()).ok, true);
@@ -2052,7 +2058,7 @@ try {
 
   // Provision deadline: a child that never exits (the audit's turn-planted FIFO at a
   // bookkeeping read) must not hold the provision lock forever. While any provision child
-  // runs, /provision, /config, /api/import and editor writes answer 409, so the server
+  // runs, /provision, /config and editor writes answer 409 and /api/import waits, so the server
   // must SIGTERM the child at its deadline, SIGKILL it after the grace period, store the
   // killed run as a failure, and clear `running` so the next provision is accepted.
   {
@@ -10422,6 +10428,113 @@ exit 0
       const health = await (await fetch(new URL('/health', chkBase))).json();
       assert.equal(health.pending, false, 'the provisioned commit is not pending');
     } finally { await stopServer(chkSrv); chkApi.close(); }
+  }
+
+  {
+    // ALAT-313: a provision that completes with one rejected skill (install-user.mjs exits 1,
+    // fatal false) marks its commit provisioned, so /health pending turns false and the
+    // board stops re-provisioning the same commit back to back; a new import sets it true
+    // again. An import requested during a provision waits for it and runs before the next
+    // provision, so that provision copies the new commit, not the old one.
+    const rjCfg = join(tmp, 'server-config-reject-pending.json');
+    writeFileSync(rjCfg, JSON.stringify({ apiKey: null }));
+    const rjHome = join(tmp, 'reject-pending-home');
+    mkdirSync(rjHome, { recursive: true });
+    const rjWork = join(tmp, 'reject-pending-seed');
+    const rjGh = join(tmp, 'reject-pending-gh');
+    const rjBare = join(rjGh, 'demo5', 'data');
+    const shorts = join(rjWork, 'user', 'omp', 'agent', 'skills', 'shorts');
+    mkdirSync(shorts, { recursive: true });
+    mkdirSync(join(rjWork, 'user', 'omp', 'agent', 'rules'), { recursive: true });
+    writeFileSync(join(rjWork, 'user', 'omp', 'agent', 'rules', 'demo-rule.md'), '---\ndescription: demo rule\n---\n\nBody\n');
+    writeFileSync(join(rjWork, 'upstreams.json'), JSON.stringify({ own: ['user/omp/agent/skills/shorts'] }));
+    // The hidden character makes the install-user.mjs content gate reject this one skill.
+    writeFileSync(join(shorts, 'SKILL.md'), '---\nname: shorts\ndescription: shorts skill\n---\nx\u200b\n');
+    assert.equal(git(['init', '-q', '-b', 'main', rjWork]).status, 0);
+    git(['-C', rjWork, 'config', 'user.name', 't']);
+    git(['-C', rjWork, 'config', 'user.email', 't@t']);
+    assert.equal(git(['-C', rjWork, 'add', '-A']).status, 0);
+    assert.equal(git(['-C', rjWork, 'commit', '-qm', 'seed']).status, 0);
+    mkdirSync(join(rjGh, 'demo5'), { recursive: true });
+    assert.equal(git(['init', '-q', '--bare', '-b', 'main', rjBare]).status, 0);
+    assert.equal(git(['-C', rjWork, 'push', '-q', rjBare, 'main']).status, 0);
+    const pushNext = msg => {
+      assert.equal(git(['-C', rjWork, 'commit', '-q', '--allow-empty', '-m', msg]).status, 0);
+      assert.equal(git(['-C', rjWork, 'push', '-q', rjBare, 'main']).status, 0);
+      return git(['-C', rjBare, 'rev-parse', 'main'], { encoding: 'utf8' }).stdout.trim();
+    };
+    const rjGate = join(tmp, 'reject-pending-provision-gate');
+    const rjSrv = spawnServer(['--port', '0', '--config', rjCfg, '--db', join(tmp, 'state-reject-pending.db')], {
+      ...testServerEnv,
+      HOME: rjHome,
+      USERPROFILE: rjHome,
+      ALATE_TEST_GH_BASE: pathToFileURL(rjGh).href,
+      ALATE_TEST_PROVISION_GATE: rjGate,
+    });
+    try {
+      const { apiKey: rjKey, base: rjBase } = await awaitStartup(rjSrv);
+      const rjAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${rjKey}` };
+      const rjPost = (path, body) => fetch(new URL(path, rjBase), { method: 'POST', headers: rjAuth, body: JSON.stringify(body) });
+      const rjGet = async path => (await fetch(new URL(path, rjBase), { headers: rjAuth })).json();
+      const importRepo = () => rjPost('/api/import',
+        { source: 'https://github.com/demo5/data', kind: 'repo' });
+      let r = await importRepo();
+      assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+      const shaA = (await rjGet('/api/state')).source.importedSha;
+      assert.match(shaA, /^[0-9a-f]{40}$/);
+      assert.equal((await rjGet('/health')).pending, true, 'the fresh import is pending');
+
+      r = await rjPost('/provision', {});
+      assert.equal(r.status, 200);
+      const prov = await r.json();
+      assert.equal(prov.ok, false, 'the rejected skill keeps the provision result failed');
+      assert.equal(prov.results.find(x => x.script === 'install-user.mjs')?.code, 1, `install-user.mjs exits 1 for the rejected skill: ${JSON.stringify(prov.results.map(x => ({ script: x.script, code: x.code, output: x.output.slice(-400) })))}`);
+      assert.equal(prov.results.length, 3, 'the per-item rejection does not stop the pipeline');
+      let state = await rjGet('/api/state');
+      assert.equal(state.provision.ok, false, 'the stored provision state keeps the failure visible');
+      assert.equal(state.provision.sha, shaA);
+      assert.equal(state.provision.items.find(i => i.item === 'user/omp/agent/skills/shorts')?.status, 'rejected');
+      assert.equal((await rjGet('/health')).pending, false, 'a completed provision with one rejected skill leaves nothing pending for its commit');
+
+      const shaB = pushNext('B');
+      r = await importRepo();
+      assert.equal(r.status, 200);
+      assert.equal((await rjGet('/api/state')).source.importedSha, shaB);
+      assert.equal((await rjGet('/health')).pending, true, 'a new import is pending again');
+
+      // An import requested while a provision runs waits, then runs before the next provision.
+      writeFileSync(rjGate, '');
+      let provP;
+      let impP;
+      let impSettled = false;
+      try {
+        provP = rjPost('/provision', {});
+        await waitFor(async () => (await rjGet('/health')).running === true, 10_000);
+        const shaC = pushNext('C');
+        impP = importRepo().then(res => { impSettled = true; return res; });
+        await new Promise(resolve => setTimeout(resolve, 300));
+        assert.equal(impSettled, false, 'the import waits for the running provision');
+        rmSync(rjGate, { force: true });
+        r = await provP;
+        assert.equal(r.status, 200);
+        assert.equal((await r.json()).results.length, 3);
+        // The next provision is requested before the queued import answers: it must still
+        // copy the imported commit C, never provision the old commit B again.
+        const prov2P = rjPost('/provision', {});
+        r = await impP;
+        assert.equal(r.status, 200, 'the queued import succeeds after the provision');
+        assert.equal((await r.json()).state.source.importedSha, shaC);
+        r = await prov2P;
+        assert.equal(r.status, 200);
+        assert.equal((await r.json()).results.length, 3);
+        state = await rjGet('/api/state');
+        assert.equal(state.provision.sha, shaC, 'the provision after the queued import copies the new commit');
+        assert.equal((await rjGet('/health')).pending, false, 'the new commit is provisioned');
+      } finally {
+        rmSync(rjGate, { force: true });
+        await Promise.allSettled([provP, impP].filter(Boolean));
+      }
+    } finally { await stopServer(rjSrv); }
   }
 
   {

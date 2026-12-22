@@ -37,8 +37,8 @@ const CONFIG_FILE = flagValue('--config') ?? join(repoRoot, 'server-config.json'
 const CAP = 200000
 const SCRIPTS = ['sync.mjs', 'install-user.mjs', 'install-projects.mjs']
 // A provision child that never exits (the audit's turn-planted FIFO at a bookkeeping read)
-// would hold the provision lock forever, and /provision, /config, /api/import and editor
-// writes would answer 409 until restart. SIGTERM at the deadline, SIGKILL after the grace
+// would hold the provision lock forever: /provision, /config and editor writes would answer
+// 409 and /api/import would wait until restart. SIGTERM at the deadline, SIGKILL after the grace
 // period; the numbers are a gate decision, not a tuning knob.
 const PROVISION_CHILD_TIMEOUT_MS = 10 * 60 * 1000
 const PROVISION_CHILD_KILL_GRACE_MS = 5000
@@ -197,6 +197,11 @@ db.exec(`
 initUpdates(db)
 
 let running = false
+// Settles when the running provision ends: an import requested during it waits here and
+// runs before the next provision, so back-to-back provisions cannot starve imports.
+let provisionEnded: Promise<void> = Promise.resolve()
+// A dashboard check that a provision blocked runs as soon as the provision ends.
+let dashCheckDeferred = false
 // One file edit at a time, and never during a provision. Edits run in the worker thread, but
 // `writing` still serializes concurrent edit requests in-process; `running` (provision) is the
 // check tests can reach.
@@ -221,7 +226,9 @@ function readProvisionResults(file: string): { fatal: boolean; lostSkills: numbe
   }
 }
 
-async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: string | null }> {
+// completed: every script ran and none refused the whole run (a killed child or a fatal
+// results file); per-item rejections still complete the run.
+async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: string | null; completed: boolean }> {
   // The snapshot copy writes every stored byte: it runs in the worker thread, so the
   // event loop stays free while it runs.
   snapshotting = true
@@ -256,6 +263,7 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
     const results: ProvisionResult[] = []
     const merged = new Map<string, ProvisionItem>()
     let lostSkills = 0
+    let refused = false
     for (const script of SCRIPTS) {
       const resultsFile = join(tmp, `${script}.results.json`)
       const env = childEnv()
@@ -290,8 +298,8 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       child.stderr.on('data', (d: Buffer) => { if (output.length < CAP + 1000) output += d })
       // Audit (install-user.mjs:alate-bookkeeping-read:blocking-open-of-turn-planted-fifo):
       // a turn-planted FIFO at a bookkeeping path could hang a provision child forever, and
-      // while any provision child runs, /provision, /config, /api/import and editor writes
-      // answer 409, so the deadlined kill is defense in depth: SIGTERM at the deadline,
+      // while any provision child runs, /provision, /config and editor writes answer 409 and
+      // /api/import waits, so the deadlined kill is defense in depth: SIGTERM at the deadline,
       // SIGKILL after the grace period. The killed child then closes with a null code and
       // the run fails closed below, like any other killed child.
       const childTimeoutMs = Number(process.env.ALATE_TEST_CHILD_TIMEOUT_MS) || PROVISION_CHILD_TIMEOUT_MS
@@ -365,7 +373,10 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       // Fail closed only on true refusals: a killed child, or a non-zero exit whose results
       // file is missing or says the whole run was refused. A per-item failure (non-zero exit
       // with fatal: false) never stops the pipeline (specs/provision-item-by-item.md).
-      if (code === null || (code !== 0 && (parsed === null || parsed.fatal))) break
+      if (code === null || (code !== 0 && (parsed === null || parsed.fatal))) {
+        refused = true
+        break
+      }
     }
     dashState.provision = {
       at: new Date().toISOString(),
@@ -376,7 +387,7 @@ async function provision(): Promise<{ results: ProvisionResult[]; copiedSha: str
       lostSkills,
     } satisfies ProvisionState
     persistDash()
-    return { results, copiedSha: copiedSource?.importedSha || null }
+    return { results, copiedSha: copiedSource?.importedSha || null, completed: !refused }
   } finally {
     rmSync(tmp, { recursive: true, force: true })
     // Same guard cleanupData applied: ALATE_KEEP_TEMP keeps every temp dir for
@@ -595,24 +606,34 @@ app.post('/provision', {
   if (running) return reply.code(409).send({ error: 'provision already running' })
   if (!config.repo && !config.path) return reply.code(400).send({ error: 'no data source configured' })
   running = true
+  const ended = Promise.withResolvers<void>()
+  provisionEnded = ended.promise
   try {
     // Test-only file gate: the client controls overlap, not a timer.
     while (process.env.ALATE_TEST_PROVISION_GATE && existsSync(process.env.ALATE_TEST_PROVISION_GATE)) {
       await delay(10)
     }
-    const { results, copiedSha } = await provision()
+    const { results, copiedSha, completed } = await provision()
     const ok = results.every(r => r.code === 0)
-    if (ok && config.repo) {
+    // A completed run marks its commit provisioned even when items were rejected: /health
+    // pending then stays false until a new import, so the board does not re-provision the
+    // same commit back to back. The rejections stay in the stored provision state (ok false).
+    if (completed && config.repo) {
       // The sha the snapshot copied, not the source's current head: a queued op that ran
       // during the provision must not mark the newer commit as provisioned.
       config.update.provisionedSha = copiedSha ?? ''
       saveConfig(config)
     }
     // An applied update leaves the list at once, not at the next timer tick.
-    if (ok) void updateCheckAfterChange()
+    if (completed) void updateCheckAfterChange()
     return { ok, results }
   } finally {
     running = false
+    ended.resolve()
+    if (dashCheckDeferred) {
+      dashCheckDeferred = false
+      dashCheck().catch(err => console.error(`dashboard check failed: ${redactSecrets((err as Error).message, dashToken())}`))
+    }
   }
 })
 
@@ -770,7 +791,9 @@ async function selectSource(spec: string, kind?: string, token = dashToken(), fr
 
 // Periodic remote check for a repo source: refresh update state, optionally auto re-import.
 async function dashCheck(): Promise<void> {
-  if (running || importing || editing || snapshotting || dashState.source?.kind !== 'repo') return
+  // A provision blocks the check; it runs again when the provision ends.
+  if (running) { dashCheckDeferred = true; return }
+  if (importing || editing || snapshotting || dashState.source?.kind !== 'repo') return
   const src = dashState.source
   const sha = await remoteHead(src.name, src.ref, dashToken(), src.host ?? '', config.tokenHost)
   const behind = sha !== '' && sha !== src.importedSha
@@ -779,8 +802,9 @@ async function dashCheck(): Promise<void> {
   // The ahead lookup above awaited the network: an import, an edit, a queued op or a
   // provision that ran in between has its own writes, and this one would pair a stale
   // remoteSha with the fresh state (a phantom 'N behind' until the next tick); with
-  // autoUpdate it would also import mid-provision. Drop the check.
-  if (running || dashState.source !== src || importing || editing || snapshotting || opsQueued > 0) return
+  // autoUpdate it would also import mid-provision. Drop the check (a provision defers it to its end).
+  if (running) { dashCheckDeferred = true; return }
+  if (dashState.source !== src || importing || editing || snapshotting || opsQueued > 0) return
   dashState.update = { checkedAt: new Date().toISOString(), remoteSha: sha, available: sha !== '' && sha !== src.importedSha, ahead: behind }
   if (sha) config.update.remoteSha = sha
   config.update.lastChecked = dashState.update.checkedAt
@@ -900,9 +924,12 @@ interface ImportBody { source?: unknown; kind?: unknown }
 
 app.post<{ Body: ImportBody | undefined }>('/api/import', { bodyLimit: 64 * 1024, preHandler: dashGuard }, async (req, reply) => {
   const body = req.body ?? ({} as ImportBody)
-  if (running) return reply.code(409).send({ error: 'provision already running' })
   if (typeof body.source !== 'string' || body.source === '') return reply.code(400).send({ error: 'source required' })
   if (body.kind !== undefined && body.kind !== 'path' && body.kind !== 'repo') return reply.code(400).send({ error: 'kind must be "path" or "repo"' })
+  // An import requested during a provision waits for it and starts before any later
+  // provision can: provisionEnded settles before the handler answers, and selectSource
+  // queues the import synchronously, ahead of the next request.
+  while (running) await provisionEnded
   let queuedCheck = false
   try {
     queuedCheck = await selectSource(body.source, body.kind as string | undefined)
