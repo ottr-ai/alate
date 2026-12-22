@@ -751,12 +751,26 @@ const findingLines = f => [`${oneLine(f.severity)}: ${oneLine(f.id)} - ${oneLine
 // classes stay accepted: binary_content (images and other non-text bytes) and baseline_file
 // (the shipped baseline the scanner reads as config). `is_complete` alone proves nothing:
 // static_parse_limit makes it false for benign shipped skills, and the excluded-directory
-// bypass leaves it true.
+// bypass leaves it true. Two uncovered reason codes take a review entry per file
+// (REVIEWABLE_COVERAGE_REASONS, ALAT-310): obfuscated_instruction_text (the pinned build could
+// not rebuild a quoted marker view, for example `"delete"` in a UI guide) and
+// binary_text_projection (only the printable text of a binary file, for example a .gif, was
+// inspected). The entry's key binds the reason code, the path and the file bytes
+// (coverageKey), so any change to the file needs a new review. Every other code stays
+// unreviewable.
 /** @param {unknown} path @returns {boolean} */
 const installSkips = path => typeof path === 'string' && path.split('/').some(part => SKIP_DIRS.has(part));
 const BENIGN_LEDGER_REASONS = new Set(['static_parse_limit', 'reference_missing']);
 const ACCEPTED_SCOPE_REASONS = new Set(['binary_content', 'baseline_file']);
-/** @param {string} stdout @returns {{ issues: ScanFinding[], suppressed: ScanFinding[], truncated: boolean, lookupLimited: boolean, lookupPaths: string[], degraded: boolean, uncovered: { reason: string, path: string }[] } | null} */
+/** @type {Set<unknown>} */
+const REVIEWABLE_COVERAGE_REASONS = new Set(['obfuscated_instruction_text', 'binary_text_projection']);
+/** @typedef {{ reason: string, path: string, code: unknown, file: unknown }} CoverageGap */
+/** @param {CoverageGap} gap @param {string} dir @returns {string | null} */
+const coverageKey = (gap, dir) => {
+  const content = hashInside(dir, gap.file);
+  return content === null ? null : `sha256:${createHash('sha256').update(JSON.stringify([gap.code, gap.file, content])).digest('hex')}`;
+};
+/** @param {string} stdout @returns {{ issues: ScanFinding[], suppressed: ScanFinding[], truncated: boolean, lookupLimited: boolean, lookupPaths: string[], degraded: boolean, uncovered: CoverageGap[] } | null} */
 const parseScanReport = stdout => {
   /** @type {unknown} */
   let doc;
@@ -778,11 +792,11 @@ const parseScanReport = stdout => {
   let degraded = false;
   /** @type {string[]} */
   const lookupPaths = [];
-  /** @type {{ reason: string, path: string }[]} */
+  /** @type {CoverageGap[]} */
   const uncovered = [];
   /** @param {Record<string, unknown>} entry */
   const noteUncovered = entry => {
-    if (!installSkips(entry.path)) uncovered.push({ reason: oneLine(entry.reason_code), path: oneLine(entry.path) });
+    if (!installSkips(entry.path)) uncovered.push({ reason: oneLine(entry.reason_code), path: oneLine(entry.path), code: entry.reason_code, file: entry.path });
   };
   if (Array.isArray(exceptions)) {
     for (const e of exceptions) {
@@ -823,7 +837,7 @@ const parseScanReport = stdout => {
 /**
  * @param {string} scanner @param {string} dir @param {number} total @param {string} display
  * @param {string} skill @param {ReviewEntry[]} entries @param {Record<string, string>} [extraEnv]
- * @returns {Promise<{ issues: ScanFinding[], unreviewed: ScanFinding[], report: string, degraded: boolean, lookupLimited: boolean, lookupPaths: string[], uncovered: { reason: string, path: string }[] } | { scanError: string, report: string }>}
+ * @returns {Promise<{ issues: ScanFinding[], unreviewed: ScanFinding[], report: string, degraded: boolean, lookupLimited: boolean, lookupPaths: string[], uncovered: CoverageGap[] } | { scanError: string, report: string }>}
  */
 const scanOne = (scanner, dir, total, display, skill, entries, extraEnv = {}) => new Promise((resolve, reject) => {
   const child = spawn(scanner, ['scan', dir, ...SCAN_ARGS], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...scannerEnv(), ...extraEnv } });
@@ -841,6 +855,8 @@ const scanOne = (scanner, dir, total, display, skill, entries, extraEnv = {}) =>
     const lines = [];
     /** @type {ScanFinding[]} */
     const unreviewed = [];
+    /** @type {CoverageGap[]} */
+    const uncovered = [];
     if (parsed) {
       /** @type {string[]} */
       const acceptances = [];
@@ -865,12 +881,27 @@ const scanOne = (scanner, dir, total, display, skill, entries, extraEnv = {}) =>
         lines.push(`  ${head}`, location);
       }
       lines.push(`Suppressed by the shipped baseline (${parsed.suppressed.length}): ${parsed.suppressed.length - capped} LOW/MEDIUM, ${capped - unreviewed.length} reviewed, ${unreviewed.length} unreviewed`, ...acceptances);
+      // A reviewable gap leaves the uncovered list only through an entry whose key binds the
+      // file bytes; an unreviewed one prints the entry to add, like a baseline acceptance.
+      /** @type {string[]} */
+      const gaps = [];
+      for (const u of parsed.uncovered) {
+        if (!REVIEWABLE_COVERAGE_REASONS.has(u.code)) { uncovered.push(u); continue; }
+        const key = coverageKey(u, dir);
+        if (key !== null && entries.some(e => e.skill === skill && e.rule === u.code && e.file === u.file && e.key === key)) continue;
+        uncovered.push(u);
+        const entry = key === null
+          ? `none possible (${u.path} is not a readable file inside the skill folder)`
+          : JSON.stringify({ skill, rule: u.code, file: u.file, key, reason: '<review note>' });
+        gaps.push(`  Unreviewed coverage gap: ${u.path} (${u.reason})`, `    Review entry: ${entry}`);
+      }
+      if (parsed.uncovered.length) lines.push(`Coverage gaps (${parsed.uncovered.length}): ${parsed.uncovered.length - uncovered.length} reviewed, ${uncovered.length} not covered`, ...gaps);
     } else if (stdout.trim()) lines.push(stdout.trimEnd());
     const stderr = Buffer.concat(errOut).toString('utf8').trimEnd();
     if (stderr) lines.push(stderr);
     const report = lines.join('\n');
     console.log(`--- SkillSpector report: ${display}${report ? `\n${report}` : ''}`);
-    if (parsed && !parsed.truncated && (code === 0 || code === 1)) resolve({ issues: parsed.issues, unreviewed, report, degraded: parsed.degraded === true, lookupLimited: parsed.lookupLimited === true, lookupPaths: parsed.lookupLimited === true ? parsed.lookupPaths : [], uncovered: parsed.uncovered });
+    if (parsed && !parsed.truncated && (code === 0 || code === 1)) resolve({ issues: parsed.issues, unreviewed, report, degraded: parsed.degraded === true, lookupLimited: parsed.lookupLimited === true, lookupPaths: parsed.lookupLimited === true ? parsed.lookupPaths : [], uncovered });
     else {
       const why = parsed?.truncated
         ? 'the scanner reached its finding output limit, so findings past the limit are missing from the report'

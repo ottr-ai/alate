@@ -194,6 +194,9 @@ misses once and rescans.
   this rule the content installs unscanned. `is_complete` is not a usable signal:
   `static_parse_limit` makes it false for benign shipped skills, so `--fail-on-incomplete`
   stays off.
+- Two of these reason codes take a review entry per file (next section):
+  `obfuscated_instruction_text` and `binary_text_projection`. A gap with such a code and a
+  matching entry does not reject. Every other code stays unreviewable.
 - Verdict for one skill:
   - One or more `issues`: rejected. The status line carries the first issue's rule and
     `file:line`.
@@ -212,6 +215,36 @@ misses once and rescans.
   reason left for the reviewer to write:
   `    Review entry: {"skill":"…","rule":"…","file":"…","key":"sha256:…","reason":"<review note>"}`.
   Scanner stderr follows the rendering.
+
+## Coverage gap key
+
+Decision (2026-12-22, ALAT-310). Two coverage gaps of the pinned v2.13.6 occur in benign
+skills of agent-data:
+
+- `obfuscated_instruction_text` (ledger, phase `static`): the deterministic layer could not
+  rebuild a quoted marker view of a text file. The scanner gives no span. A hooked run of
+  `build_declared_marker_views` showed the first limited line for each flagged file: quoted
+  words in prose and examples, for example `<button value="delete">Delete</button>` in
+  `modern-web-guidance/guides/ui-components/dialog.md:25`, `13"` in
+  `promo-page/references/techniques/layout-and-ui.md:91`, and the quoted warning
+  `("ignore previous instructions…")` in `break-ui/SKILL.md:36`.
+- `binary_text_projection` (scope exclusion, phase `cache`): the scanner inspected only the
+  printable text of a binary file, for example `pxl-pixel-art/docs/gallery/*.gif`. A
+  referenced binary whose projection was cut also gets a `size_limit` or `opaque_content`
+  ledger entry. That entry stays unreviewable.
+
+The install writes these files, so they are installable content. A person reviews each file
+and records an entry with `rule` equal to the reason code and `file` equal to the path from
+the report. The key binds the reason code, the path, and the bytes of the file:
+
+```js
+const key = `sha256:${createHash('sha256').update(JSON.stringify([code, path, hash(path)])).digest('hex')}`;
+```
+
+A change to any byte of the file makes a new key. When the path is not a readable file inside
+the scanned folder, the gap has no key, and the report prints `Review entry: none possible`.
+The report lists each gap that no entry covers as `Unreviewed coverage gap: <path> (<code>)`
+with the entry to add, after the line `Coverage gaps (N): R reviewed, U not covered`.
 
 ## Verdict cache
 
@@ -250,6 +283,12 @@ same bytes before the alate change merges.
 - The real pinned scanner rejects the flood skill (12,000 LOW SC1 findings before a `curl … | sh`
   script, all accepted by a glob baseline) with `scan error`, because the report records an
   `output_limit` exception.
+- A skill with a flagged Markdown file (`obfuscated_instruction_text`) and a `.gif`
+  (`binary_text_projection`) is rejected with rule `incomplete scan coverage` and prints one
+  review entry for each file. With both entries it installs and caches its pass. A stale key
+  (one changed byte), another rule, or another skill does not cover a gap. An entry for an
+  unreviewable code (`excluded_directory`, `size_limit`) never covers it
+  (`install-user-scan.test.mjs`, ALAT-310 wave).
 
 ## Non-goals
 
@@ -269,6 +308,10 @@ same bytes before the alate change merges.
   The window size is the scanner's choice, some findings have no snippet (LP1), and a change just
   outside the window (for example a removed "attack example:" heading) can change what the
   matched text means.
+- Accept every `binary_text_projection` or every `obfuscated_instruction_text` gap with no
+  entry: rejected. A crafted file can then carry text that the scanner did not judge.
+- Exclude a whole asset type (for example `*.gif`) through one reviewed rule: rejected. A
+  person must still look at each file, and a type rule covers later files that nobody saw.
 
 ## Risks
 
