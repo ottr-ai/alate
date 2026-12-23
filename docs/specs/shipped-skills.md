@@ -1,7 +1,7 @@
 # Ottr's shipped skills install on every provision
 
 Alate vendors every skill folder under Ottr's `.agents/skills` at the pinned commit
-(`github.com/ottr-ai/ottr`, commit `96ed99680ab986c6231e63205747aa28a5551402`) and installs
+(`github.com/ottr-ai/ottr`, commit `6616bcf06c9a590d6f60be94799486ddf59af6f7`) and installs
 every folder in that tree on every provision. Today this tree holds seven skills:
 `check-ottr-board`, `diff-security-review`, `explain-project`, `llm-to-code`, `retro`,
 `ui-ux-check`, and `web-perf-audit`.

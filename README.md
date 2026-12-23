@@ -179,7 +179,7 @@ The file index also creates and deletes whole entries (specs/index-create-delete
 
 ## Skills alate ships
 
-Alate vendors the whole `.agents/skills` tree of [github.com/ottr-ai/ottr](https://github.com/ottr-ai/ottr) at the pinned commit `96ed99680ab986c6231e63205747aa28a5551402`, and installs every skill folder in that tree into every provisioned home. Today this tree holds seven skills:
+Alate vendors the whole `.agents/skills` tree of [github.com/ottr-ai/ottr](https://github.com/ottr-ai/ottr) at the pinned commit `6616bcf06c9a590d6f60be94799486ddf59af6f7`, and installs every skill folder in that tree into every provisioned home. Today this tree holds seven skills:
 
 - `check-ottr-board`
 - `diff-security-review`
