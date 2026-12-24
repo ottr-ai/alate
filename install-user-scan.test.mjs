@@ -21,7 +21,8 @@ try {
     const repo = fileURLToPath(new URL('./', import.meta.url));
     const scriptDir = join(tmp, 'tool');
     mkdirSync(join(scriptDir, 'lib'), { recursive: true });
-    for (const rel of ['install-user.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs']) {
+    mkdirSync(join(scriptDir, 'web'), { recursive: true });
+    for (const rel of ['install-user.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs', 'web/diff.mjs']) {
       copyFileSync(fileURLToPath(new URL(`./${rel}`, import.meta.url)), join(scriptDir, rel));
     }
     const copyTree = (src, dst) => {

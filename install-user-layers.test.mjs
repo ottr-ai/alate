@@ -24,8 +24,9 @@ const PROVISION_ENV = 'ALATE_PROVISION_RESULTS'; // lib/data.mjs exports this na
 mkdirSync(childHome);
 mkdirSync(runCwd);
 mkdirSync(join(scriptDir, 'lib'), { recursive: true });
+mkdirSync(join(scriptDir, 'web'), { recursive: true });
 mkdirSync(reportsDir, { recursive: true });
-for (const rel of ['install-user.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs', 'sync.mjs']) {
+for (const rel of ['install-user.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs', 'sync.mjs', 'web/diff.mjs']) {
   copyFileSync(fileURLToPath(new URL(`./${rel}`, import.meta.url)), join(scriptDir, rel));
 }
 const copyTree = (src, dst) => {

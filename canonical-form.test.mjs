@@ -25,7 +25,8 @@ const tmp = mkdtempSync(join(tmpdir(), 'alate-canonical-form-'));
 // scan-gate stub (verbatim from install-bundles.test.mjs).
 const scriptDir = join(tmp, 'tool');
 mkdirSync(join(scriptDir, 'lib'), { recursive: true });
-for (const rel of ['install-user.mjs', 'sync-user.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs'])
+mkdirSync(join(scriptDir, 'web'), { recursive: true });
+for (const rel of ['install-user.mjs', 'sync-user.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs', 'web/diff.mjs'])
   copyFileSync(fileURLToPath(new URL(`./${rel}`, import.meta.url)), join(scriptDir, rel));
 const copyTree = (src, dst) => {
   mkdirSync(dst, { recursive: true });

@@ -52,9 +52,10 @@ try {
   const bunlog = join(stubDir, 'bun.log');
   const scanTmpDir = join(tmp, 'tmpdir');
   mkdirSync(join(scriptDir, 'lib'), { recursive: true });
+  mkdirSync(join(scriptDir, 'web'), { recursive: true });
   mkdirSync(stubDir, { recursive: true });
   mkdirSync(scanTmpDir, { recursive: true });
-  for (const rel of ['install-user.mjs', 'sync.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs'])
+  for (const rel of ['install-user.mjs', 'sync.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs', 'web/diff.mjs'])
     copyFileSync(fileURLToPath(new URL(`./${rel}`, import.meta.url)), join(scriptDir, rel));
   const copyTree = (src, dst) => {
     mkdirSync(dst, { recursive: true });

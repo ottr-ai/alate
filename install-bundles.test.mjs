@@ -18,7 +18,8 @@ const home = join(tmp, 'home');
 const childHome = join(tmp, 'child-home');
 mkdirSync(childHome);
 mkdirSync(join(scriptDir, 'lib'), { recursive: true });
-for (const rel of ['install-user.mjs', 'sync.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs']) {
+mkdirSync(join(scriptDir, 'web'), { recursive: true });
+for (const rel of ['install-user.mjs', 'sync.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs', 'web/diff.mjs']) {
   copyFileSync(fileURLToPath(new URL(`./${rel}`, import.meta.url)), join(scriptDir, rel));
 }
 const copyTree = (src, dst) => {

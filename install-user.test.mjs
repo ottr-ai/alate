@@ -41,6 +41,7 @@ const sandbox = (env = process.env) => {
   return child;
 };
 mkdirSync(join(scriptDir, 'lib'), { recursive: true });
+mkdirSync(join(scriptDir, 'web'), { recursive: true });
 copyFileSync(fileURLToPath(new URL('./install-user.mjs', import.meta.url)), join(scriptDir, 'install-user.mjs'));
 copyFileSync(fileURLToPath(new URL('./lib/data.mjs', import.meta.url)), join(scriptDir, 'lib', 'data.mjs'));
 copyFileSync(fileURLToPath(new URL('./lib/bundles.mjs', import.meta.url)), join(scriptDir, 'lib', 'bundles.mjs'));
@@ -49,6 +50,7 @@ copyFileSync(fileURLToPath(new URL('./sync.mjs', import.meta.url)), join(scriptD
 // The shipped-skill install reads the pin module and the vendored tree from the tool root,
 // so the sandbox provisions the real vendored skills like a real checkout does.
 copyFileSync(fileURLToPath(new URL('./lib/shipped.mjs', import.meta.url)), join(scriptDir, 'lib', 'shipped.mjs'));
+copyFileSync(fileURLToPath(new URL('./web/diff.mjs', import.meta.url)), join(scriptDir, 'web', 'diff.mjs'));
 const shippedSkillsRoot = join(scriptDir, 'shipped', 'ottr', '.agents', 'skills');
 const copyTree = (src, dst) => {
   mkdirSync(dst, { recursive: true });
@@ -2382,6 +2384,8 @@ try {
     mkdirSync(join(pinnedDir, 'lib'), { recursive: true });
     copyFileSync(fileURLToPath(new URL('./lib/data.mjs', import.meta.url)), join(pinnedDir, 'lib', 'data.mjs'));
     copyFileSync(fileURLToPath(new URL('./lib/bundles.mjs', import.meta.url)), join(pinnedDir, 'lib', 'bundles.mjs'));
+    mkdirSync(join(pinnedDir, 'web'), { recursive: true });
+    copyFileSync(fileURLToPath(new URL('./web/diff.mjs', import.meta.url)), join(pinnedDir, 'web', 'diff.mjs'));
     copyFileSync(fileURLToPath(new URL('./lib/shipped.mjs', import.meta.url)), join(pinnedDir, 'lib', 'shipped.mjs'));
     copyTree(fileURLToPath(new URL('./shipped/ottr', import.meta.url)), join(pinnedDir, 'shipped', 'ottr'));
     copyFileSync(shippedReviews, join(pinnedDir, 'shipped', 'skillspector-reviews.json'));

@@ -28,7 +28,8 @@ let seq = 0;
 const mkTool = () => {
   const dir = join(tmp, `tool-${seq++}`);
   mkdirSync(join(dir, 'lib'), { recursive: true });
-  for (const rel of ['install-user.mjs', 'sync.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs'])
+  mkdirSync(join(dir, 'web'), { recursive: true });
+  for (const rel of ['install-user.mjs', 'sync.mjs', 'lib/data.mjs', 'lib/bundles.mjs', 'lib/shipped.mjs', 'web/diff.mjs'])
     copyFileSync(join(REPO, rel), join(dir, rel));
   const copyTree = (src, dst) => {
     mkdirSync(dst, { recursive: true });
