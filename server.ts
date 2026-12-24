@@ -931,6 +931,17 @@ app.post<{ Body: ImportBody | undefined }>('/api/import', { bodyLimit: 64 * 1024
   const body = req.body ?? ({} as ImportBody)
   if (typeof body.source !== 'string' || body.source === '') return reply.code(400).send({ error: 'source required' })
   if (body.kind !== undefined && body.kind !== 'path' && body.kind !== 'repo') return reply.code(400).send({ error: 'kind must be "path" or "repo"' })
+  // A path import reads a request-namable local directory, and a walk's check-then-read
+  // on paths cannot be race-free: a file can be swapped between the check and the read,
+  // and a hard link to the config file needs no read permission to plant. So the key-free
+  // loopback shortcut must not reach a path import at all: it needs the key or a login
+  // session on every bind. A repo import clones a git source (its walk reads only the
+  // clone, and a clone cannot carry bytes the cloner cannot read) and stays on the
+  // dashGuard rules. The worker containment below still refuses a keyed import over the
+  // server's own directories (ALAT-319 review).
+  if (body.kind !== 'repo' && !authorized(req) && !cookieAuthed(req)) {
+    return reply.code(401).send({ error: 'unauthorized' })
+  }
   // Containment for path imports runs in the import worker on the resolved dir
   // (importSource against importGuardDirs), not here: resolveSource also accepts a spec
   // that exists only under the checkout dir, while a request-side realpath would resolve

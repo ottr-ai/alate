@@ -7,7 +7,7 @@ import { createServer, request } from 'node:http';
 import { createServer as createStallServer } from 'node:net';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, relative } from 'node:path';
+import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { forAll, keepTemp } from './lib/data.mjs';
@@ -1300,14 +1300,14 @@ try {
   // 2g. A key-free loopback path import must not read the server's own config or database
   // directory into the snapshot (ALAT-319): a path import stores every regular file under
   // the source in the snapshot db, and GET /api/file serves stored bytes key-free on a
-  // loopback bind, so an import whose source is or contains the config or db directory
-  // hands the provision key and the stored token to every local process. The containment
-  // check runs in the import worker on the resolved dir right before the walk, and the
-  // walk reads that realpath. The moves below must all refuse: the plain sources (the
-  // config directory, a parent of it), a symlinked source, a checkout-relative spec with
-  // a server cwd outside the checkout, and a symlink swap that lands while the worker is
-  // busy with an earlier import. A source that only sits under a protected directory
-  // stays importable, and no refused or allowed import stores a secret.
+  // loopback bind. A walk's check-then-read on paths cannot be race-free — a file can be
+  // swapped between the check and the read, and a hard link to the config file needs no
+  // read permission to plant — so a path-kind import needs the key or a login session on
+  // every bind (the gate below; a repo import stays on the dashGuard rules). A keyed
+  // import still meets the worker containment: the config directory, a parent of it, a
+  // symlinked source, a checkout-relative spec, and a symlink swap that lands while the
+  // worker is busy all refuse with 403, and a source that only sits under a protected
+  // directory stays importable. No refused or allowed import stores a secret.
   {
     const leakParent = mkdtempSync(join(tmp, 'leak-parent-'));
     const leakDir = join(leakParent, 'conf');
@@ -1330,12 +1330,12 @@ try {
         setTimeout(() => reject(new Error(`${label} did not start: ${buf.slice(-300)}`)), 10_000).unref();
       });
       const leakBase = await waitListen(pLeak, 'leak server');
-      const kfPost = (path, bodyObj) => fetch(new URL(path, leakBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: leakBase }, body: JSON.stringify(bodyObj) });
+      const post = (path, bodyObj, keyed) => fetch(new URL(path, leakBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: leakBase, ...(keyed ? { Authorization: `Bearer ${leakKey}` } : {}) }, body: JSON.stringify(bodyObj) });
       const kfGet = path => fetch(new URL(path, leakBase));
       // The URL ends its line at every import call: zero-deps.test.mjs reads `import'`
       // plus a later quote on one line as a module specifier.
       const importBody = src => ({ source: src, kind: 'path' });
-      const label = src => src === leakDir ? 'the config directory' : 'a parent of it';
+      const label = src => src === leakDir ? 'the config directory' : src === leakParent ? 'a parent of it' : 'an innocent directory';
       const assertCleanSnapshot = async (get, why) => {
         const fileRes = await get('/api/file?path=server-config.json');
         const fileBody = await fileRes.text();
@@ -1348,27 +1348,42 @@ try {
         assert.equal(JSON.parse(stateBody).source, null, `GET /api/state keeps no source ${why}: ${stateBody.slice(0, 200)}`);
         assert.ok(!stateBody.includes(leakKey), `GET /api/state returns no secret ${why}`);
       };
-      for (const source of [leakDir, leakParent]) {
-        const res = await kfPost('/api/import', importBody(source));
+      // The gate: a key-free path import cannot reach the walk at all, so the file swap
+      // the review drove (a source file exchanged for a symlink to the config file
+      // between the walk's check and its read) has no key-free route left. The innocent
+      // directory is the shape that probe used: a source the walk would read.
+      mkdirSync(join(leakParent, 'innocent'), { recursive: true });
+      writeFileSync(join(leakParent, 'innocent', 'data.bin'), 'a benign source file\n');
+      for (const source of [join(leakParent, 'innocent'), leakDir, leakParent]) {
+        const res = await post('/api/import', importBody(source), false);
         const text = await res.text();
-        assert.ok(res.status >= 400, `a key-free path import over ${label(source)} is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.equal(res.status, 401, `a key-free path import over ${label(source)} is refused by the auth gate: ${res.status} ${text.slice(0, 200)}`);
+        assert.equal(JSON.parse(text).error, 'unauthorized', 'the gate answers unauthorized');
+        await assertCleanSnapshot(kfGet, `after the key-free ${label(source)} import`);
+      }
+      // A keyed import reaches the worker containment: the config directory and a parent
+      // of it refuse with 403 before anything is stored.
+      for (const source of [leakDir, leakParent]) {
+        const res = await post('/api/import', importBody(source), true);
+        const text = await res.text();
+        assert.equal(res.status, 403, `a keyed path import over ${label(source)} is refused by the worker containment: ${res.status} ${text.slice(0, 200)}`);
         assert.ok(!text.includes(leakKey), `the ${label(source)} refusal never echoes the apiKey value`);
-        await assertCleanSnapshot(kfGet, `after the refused ${label(source)} import`);
+        await assertCleanSnapshot(kfGet, `after the refused keyed ${label(source)} import`);
       }
       // Attack move: a symlinked source keeps the path. The source realpath names the
-      // config directory, so the import refuses.
+      // config directory, so the keyed import refuses.
       symlinkSync(leakDir, join(leakParent, 'link'));
       {
-        const res = await kfPost('/api/import',
-          importBody(join(leakParent, 'link')));
+        const res = await post('/api/import',
+          importBody(join(leakParent, 'link')), true);
         const text = await res.text();
-        assert.ok(res.status >= 400, `a key-free path import of a symlink to the config directory is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.equal(res.status, 403, `a keyed path import of a symlink to the config directory is refused: ${res.status} ${text.slice(0, 200)}`);
         await assertCleanSnapshot(kfGet, 'after the refused symlinked-source import');
       }
-      // Attack move: a symlink swap keeps the path. The first import holds the worker
-      // (ALATE_TEST_WORKER_DELAY_MS), the second names an empty source dir, and the test
-      // swaps that dir for a symlink to the config directory while the worker is busy.
-      // The worker must check the resolved dir again right before its walk.
+      // Attack move: a symlink swap keeps the path. The first keyed import holds the
+      // worker (ALATE_TEST_WORKER_DELAY_MS), the second names an empty source dir, and
+      // the test swaps that dir for a symlink to the config directory while the worker
+      // is busy. The worker checks the resolved dir again right before its walk.
       {
         const swapParent = mkdtempSync(join(tmp, 'leak-swap-'));
         const swapConf = join(swapParent, 'conf');
@@ -1382,7 +1397,7 @@ try {
         const pSwap = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(swapConf, 'server-config.json'), '--db', join(swapParent, 'state-swap.db'), '--interval', '100000'], { ...serverEnv, ALATE_TEST_WORKER_DELAY_MS: '1500' });
         try {
           const swapBase = await waitListen(pSwap, 'swap server');
-          const swapPost = (path, bodyObj) => fetch(new URL(path, swapBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: swapBase }, body: JSON.stringify(bodyObj) });
+          const swapPost = (path, bodyObj) => fetch(new URL(path, swapBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: swapBase, Authorization: `Bearer ${leakKey}` }, body: JSON.stringify(bodyObj) });
           const swapGet = path => fetch(new URL(path, swapBase));
           const benign = swapPost('/api/import', importBody(benignSrc));
           const swap = swapPost('/api/import', importBody(swapSrc));
@@ -1393,7 +1408,7 @@ try {
           assert.equal(benignRes.status, 200, 'the benign import that holds the worker succeeds');
           const swapRes = await swap;
           const swapText = await swapRes.text();
-          assert.ok(swapRes.status >= 400, `a key-free path import whose source was swapped for a symlink to the config directory is refused: ${swapRes.status} ${swapText.slice(0, 200)}`);
+          assert.equal(swapRes.status, 403, `a keyed path import whose source was swapped for a symlink to the config directory is refused: ${swapRes.status} ${swapText.slice(0, 200)}`);
           const swapFiles = JSON.parse(await (await swapGet('/api/files')).text()).files.map(f => f.path);
           assert.deepEqual(swapFiles, ['note.md'], `the swapped-source import stored nothing from the config directory: ${JSON.stringify(swapFiles)}`);
           const swapFile = await (await swapGet('/api/file?path=server-config.json')).text();
@@ -1406,20 +1421,24 @@ try {
       }
       // Attack move: a relative source keeps the resolution. resolveSource also accepts a
       // spec that exists only under the checkout dir (resolve(repoRoot, spec)), while a
-      // request-side realpath would resolve the raw spec against the process cwd. This
-      // server runs with a cwd outside the checkout, so the two resolutions disagree.
+      // request-side realpath would resolve the raw spec against the process cwd. The
+      // server cwd sits deeper than the checkout path, so the spec's '..' segments cannot
+      // clamp at the root, and the precondition pins the divergence on every host.
       {
-        const relCwd = join(tmp, 'leak-cwd');
+        let relCwd = join(tmp, 'leak-cwd');
+        while (relCwd.split(sep).length <= repoRoot.split(sep).length) relCwd = join(relCwd, 'deep');
         mkdirSync(relCwd, { recursive: true });
+        const relSpec = relative(repoRoot, leakDir);
+        assert.ok(!existsSync(resolve(relCwd, relSpec)), 'precondition: the relative spec does not resolve from the server cwd');
         const pRel = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(leakDir, 'server-config.json'), '--db', join(leakParent, 'state-leak-rel.db'), '--interval', '100000'], serverEnv, { cwd: relCwd });
         try {
           const relBase = await waitListen(pRel, 'relative-spec server');
-          const relPost = (path, bodyObj) => fetch(new URL(path, relBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: relBase }, body: JSON.stringify(bodyObj) });
+          const relPost = (path, bodyObj) => fetch(new URL(path, relBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: relBase, Authorization: `Bearer ${leakKey}` }, body: JSON.stringify(bodyObj) });
           const relGet = path => fetch(new URL(path, relBase));
           const res = await relPost('/api/import',
-            importBody(relative(repoRoot, leakDir)));
+            importBody(relSpec));
           const text = await res.text();
-          assert.ok(res.status >= 400, `a key-free path import of a checkout-relative config-directory spec is refused: ${res.status} ${text.slice(0, 200)}`);
+          assert.equal(res.status, 403, `a keyed path import of a checkout-relative config-directory spec is refused: ${res.status} ${text.slice(0, 200)}`);
           await assertCleanSnapshot(relGet, 'after the refused relative-spec import');
         } finally {
           await stopServer(pRel);
@@ -1427,10 +1446,10 @@ try {
       }
       // A source that only sits under a protected directory stays importable: its walk
       // cannot reach the config file or the database, and a data repo beside the config
-      // file is a legitimate source. The import succeeds and still stores no secret.
+      // file is a legitimate source. The keyed import succeeds and still stores no secret.
       {
-        const res = await kfPost('/api/import',
-          importBody(join(leakDir, 'sub')));
+        const res = await post('/api/import',
+          importBody(join(leakDir, 'sub')), true);
         const text = await res.text();
         assert.equal(res.status, 200, `a path import under the config directory stays importable: ${res.status} ${text.slice(0, 200)}`);
         const filesBody = await (await kfGet('/api/files')).text();
@@ -1442,6 +1461,51 @@ try {
       }
     } finally {
       await stopServer(pLeak);
+    }
+  }
+
+  // 2h. A symlinked source keeps the live project root the link's parent (ALAT-319
+  // review): the inventory derives the live workspace from dirname(resolved.dir), and
+  // overwriting resolved.dir with the walk realpath moved it to the symlink target's
+  // parent, where the live checkouts do not exist (live 'gone', files 'missing').
+  {
+    const ws = join(tmp, 'live-ws');
+    const realRepo = join(ws, 'real', 'agent-data');
+    mkdirSync(join(realRepo, 'projects', 'proj1'), { recursive: true });
+    writeFileSync(join(realRepo, 'projects', 'projects.json'), JSON.stringify({ contextFiles: [], projects: { proj1: [] } }));
+    writeFileSync(join(realRepo, 'projects', 'proj1', 'AGENTS.md'), '# proj1\n');
+    mkdirSync(join(ws, 'proj1'), { recursive: true });
+    writeFileSync(join(ws, 'proj1', 'AGENTS.md'), '# proj1\n');
+    mkdirSync(join(ws, 'conf'), { recursive: true });
+    const liveKey = 'alat319-live-key-3c9e1b8d5a3f6c0e2d4b9a7f5c3e7f4a';
+    writeFileSync(join(ws, 'conf', 'server-config.json'), JSON.stringify({ apiKey: liveKey }));
+    symlinkSync(join('real', 'agent-data'), join(ws, 'agent-data'));
+    const pLive = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(ws, 'conf', 'server-config.json'), '--db', join(tmp, 'state-live.db'), '--interval', '100000']);
+    try {
+      const liveBase = await new Promise((resolve, reject) => {
+        let buf = '';
+        pLive.stdout.on('data', chunk => {
+          buf += chunk;
+          const l = /alate server on (http:\/\/\S+)\n/.exec(buf);
+          if (l) resolve(l[1]);
+        });
+        pLive.once('exit', code => reject(new Error(`live-root server exited early (${code}): ${buf.slice(-300)}`)));
+        setTimeout(() => reject(new Error(`live-root server did not start: ${buf.slice(-300)}`)), 10_000).unref();
+      });
+      const livePost = (path, bodyObj) => fetch(new URL(path, liveBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: liveBase, Authorization: `Bearer ${liveKey}` }, body: JSON.stringify(bodyObj) });
+      const res = await livePost('/api/import',
+        { source: join(ws, 'agent-data'), kind: 'path' });
+      const text = await res.text();
+      assert.equal(res.status, 200, `the symlinked source imports: ${res.status} ${text.slice(0, 200)}`);
+      const state = JSON.parse(await (await fetch(new URL('/api/state', liveBase))).text());
+      const proj = state.inventory?.projects?.named?.find(p => p.name === 'proj1');
+      assert.ok(proj, 'the snapshot lists the proj1 project');
+      assert.equal(proj.live, 'checked', `the live root stays the link's parent: ${JSON.stringify(proj)}`);
+      const agents = proj.entries.find(e => e.path === 'AGENTS.md');
+      assert.ok(agents, 'the project lists its snapshot AGENTS.md');
+      assert.equal(agents.status, 'sync', `the live AGENTS.md compares against the snapshot: ${JSON.stringify(proj.entries)}`);
+    } finally {
+      await stopServer(pLive);
     }
   }
 
@@ -8712,7 +8776,9 @@ exit 0
       assert.equal(st, 400);
       assert.equal(body.error, 'kind must be "path" or "repo"');
       // Path import persists the update block (null) and the path source in the config file.
-      [st, body] = await mut10Import({ source: mixedDir });
+      // A path import needs the key on every bind now (ALAT-319), so the dashboard's own
+      // Origin-plus-Bearer shape rides here.
+      [st, body] = await mut10Post(base, '/api/import', { source: mixedDir }, key, { origin: base });
       assert.equal(st, 200, JSON.stringify(body));
       assert.ok('update' in mut10ReadRow(dbA), 'selectSource persists the state row with its update block');
       assert.equal(JSON.parse(readFileSync(cfgA, 'utf8')).path, mixedDir, 'selectSource persists the path source to the config file');
@@ -8750,7 +8816,7 @@ exit 0
       writeFileSync(join(bigDir, 'user', 'omp', 'agent', 'config.yml'), 'model: test\n');
       writeFileSync(join(bigDir, 'projects', 'projects.json'), JSON.stringify({ contextFiles: [], projects: {} }));
       for (let i = 0; i < 850; i++) writeFileSync(join(bigDir, `${'n'.repeat(240)}${i}.md`), '---\ndescription: big\n---\n\nBody\n');
-      [st, body] = await mut10Import({ source: bigDir });
+      [st, body] = await mut10Post(base, '/api/import', { source: bigDir }, key, { origin: base });
       assert.equal(st, 200, JSON.stringify(body).slice(0, 200));
       [st, body] = await mut10Post(base, '/provision', {}, key);
       assert.equal(st, 200, JSON.stringify(body).slice(0, 200));
@@ -8790,9 +8856,9 @@ exit 0
       writeFileSync(join(dataLk, 'demo-rule.md'), '---\ndescription: d\n---\nbody\n');
       writeFileSync(join(dataLk, 'projects', 'projects.json'), JSON.stringify({ contextFiles: [], projects: {} }));
       const LK = mut10Spawn(['--port', '0', '--config', cfgLk, '--db', dbLk, '--interval', '100000']);
-      const { base } = await LK.up;
+      const { base, key } = await LK.up;
       const holder = new DatabaseSync(dbLk);
-      const importLK = () => mut10Post(base, '/api/import', { source: dataLk }, null, { origin: base });
+      const importLK = () => mut10Post(base, '/api/import', { source: dataLk }, key, { origin: base });
       try {
         holder.exec('BEGIN IMMEDIATE');
         const [st, body] = await importLK();
@@ -9031,10 +9097,11 @@ exit 0
         const rowsG = async () => (await (await fetch(new URL('/api/state', base), { headers: { Authorization: `Bearer ${key}` } })).json()).updates.updates;
         // Check #1 is held open at the fake: a rapid second import must not start a second
         // checker concurrently, and the changed snapshot gets exactly one more check after it.
-        // Loopback write without a key: carries the dashboard's Origin header (dashGuard).
-        let [st, body] = await mut10Post(base, '/api/import', { source: fdir }, null, { origin: base });
+        // A path import carries the key (it needs one on every bind, ALAT-319) plus the
+        // dashboard's Origin header.
+        let [st, body] = await mut10Post(base, '/api/import', { source: fdir }, key, { origin: base });
         assert.equal(st, 200, JSON.stringify(body).slice(0, 200));
-        [st, body] = await mut10Post(base, '/api/import', { source: fdir }, null, { origin: base });
+        [st, body] = await mut10Post(base, '/api/import', { source: fdir }, key, { origin: base });
         assert.equal(st, 200);
         await new Promise(r => setTimeout(r, 2500));
         assert.equal(npmHits, 1, 'an overlapping update check is skipped by the re-entrancy guard');
@@ -9049,7 +9116,7 @@ exit 0
         assert.equal(body.updates.updates.find(u => u.name === 'mut10-pin').repo, fdir, 'a path source reports its spec as the pin repo');
         // A new npm version is picked up by the next import's check.
         npmTime = { '1.0.0': new Date(Date.now() - 30 * 86_400_000).toISOString(), '2.0.0': new Date(Date.now() - 20 * 86_400_000).toISOString() };
-        [st, body] = await mut10Post(base, '/api/import', { source: fdir }, null, { origin: base });
+        [st, body] = await mut10Post(base, '/api/import', { source: fdir }, key, { origin: base });
         assert.equal(st, 200);
         await waitFor(async () => (await rowsG()).find(u => u.name === 'mut10-pin')?.latest === '2.0.0', 20_000);
         await mut10Kill(G.p);

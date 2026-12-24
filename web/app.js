@@ -55,7 +55,7 @@ async function api(method, url, body) {
   let data = null;
   try { data = await res.json(); } catch { /* empty or non-JSON body */ }
   if (!res.ok) {
-    if (res.status === 401) showLogin(); // app key required over a non-loopback bind
+    if (res.status === 401) showLogin(); // a path import needs the app key on every bind; other writes over a non-loopback bind
     const err = new Error((data && data.error) || 'The server answered ' + res.status + '.');
     err.status = res.status;
     throw err;

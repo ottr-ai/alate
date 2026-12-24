@@ -871,7 +871,10 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null) {
       }
     }
   }
-  resolved.dir = walkRoot;
+  // resolved.dir stays the resolved (possibly symlinked) source path: the inventory's
+  // live project root derives from its dirname, and a symlinked last component must keep
+  // the link's parent, not the target's parent. walkRoot is only the checked and walked
+  // tree (ALAT-319 review).
   // A repo clone is shallow (no history to count), so its label reads the source host's
   // API; a path source counts its own checkout. Both store the display string next to
   // importedSha.
@@ -917,7 +920,7 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null) {
           else throw Object.assign(new Error(`snapshot path is not a regular file: ${rel}`), { status: 400 });
         }
       };
-      walk(resolved.dir);
+      walk(walkRoot);
       db.prepare('INSERT OR REPLACE INTO state (id, value) VALUES (1, ?)').run(JSON.stringify(next));
       db.exec('COMMIT');
     } catch (err) {
