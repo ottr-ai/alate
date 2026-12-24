@@ -262,7 +262,9 @@ export const main = async () => {
       return;
     }
     const status = spawnSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' });
-    if (status.error !== null || status.status !== 0) {
+    // spawnSync leaves error undefined (not null) on success, so every check here is
+    // truthy, never `!== null`.
+    if (status.error || status.status !== 0) {
       console.error(`mutation-delta: git failed: ${(status.error?.message ?? status.stderr ?? '').trim()}`);
       process.exitCode = 2;
       return;
@@ -275,7 +277,7 @@ export const main = async () => {
       encoding: 'utf8',
       maxBuffer: 256 * 1024 * 1024,
     });
-    if (diff.error !== null || diff.status !== 0) {
+    if (diff.error || diff.status !== 0) {
       console.error(`mutation-delta: git failed: ${(diff.error?.message ?? diff.stderr ?? '').trim()}`);
       process.exitCode = 2;
       return;

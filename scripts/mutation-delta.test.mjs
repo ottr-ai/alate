@@ -421,6 +421,22 @@ cli = spawnSync(process.execPath, [script, 'no-such-ref-xyz'], { cwd: root, enco
 assert.equal(cli.status, 2, cli.stderr);
 assert.ok(cli.stderr.includes('no-such-ref-xyz'), cli.stderr);
 
+// Skip path: a ref whose worktree diff touches no mutate-set file runs no Stryker and
+// exits 0 with a skip line per config. Guarded: a tree with uncommitted mutate-set
+// edits would really spawn Stryker, so the case only runs when that diff is empty
+// (true in the chain's checkout).
+const mutateSet = [...serverCfg.mutate, ...cliCfg.mutate];
+const dirtyMutated = spawnSync('git', ['-c', 'core.quotepath=off', 'diff', '-U0', '--no-color', 'HEAD', '--', ...mutateSet], { cwd: root, encoding: 'utf8' });
+if (!dirtyMutated.error && dirtyMutated.status === 0 && dirtyMutated.stdout.trim() === '') {
+  cli = spawnSync(process.execPath, [script, 'HEAD'], { cwd: root, encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.ok(cli.stdout.includes('server config: no changed lines in its mutate set since HEAD; skipped'), cli.stdout);
+  assert.ok(cli.stdout.includes('cli config: no changed lines in its mutate set since HEAD; skipped'), cli.stdout);
+  assert.ok(cli.stdout.includes('total wall'), cli.stdout);
+} else {
+  console.log('note: skipped the skip-path CLI case; the worktree diff touches mutate-set files');
+}
+
 console.log('mutation-delta.test.mjs passed');
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) { /* ran as main above */ }
