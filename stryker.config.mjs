@@ -11,7 +11,10 @@ import { join } from "node:path";
 export default {
   testRunner: "command",
   commandRunner: {
-    command: "node scripts/mutant-run.mjs server.test.mjs",
+    // lib/bundles.test.mjs and lib/canonical.test.mjs join the chain because they reach
+    // web/diff.mjs through lib/bundles.mjs: the reach probe in scripts/mutant-run.test.mjs
+    // requires every chain test that reaches a mutated file to sit in this command.
+    command: "node scripts/mutant-run.mjs server.test.mjs lib/bundles.test.mjs lib/canonical.test.mjs",
   },
   coverageAnalysis: "off",
   // TypeScript 7 (the native port, since f8cc3ec) no longer exports
