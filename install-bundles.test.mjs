@@ -71,7 +71,7 @@ const SKILLS = ['core-skill', 'gamedev-skill', 'shelf-skill'];
 /**
  * Builds a fresh fixture pair and returns the run helper. opts.flip holds
  * scenario mutations keyed by a short name.
- * @param {{ bundles?: boolean, unknownSkill?: boolean, unknownBundle?: boolean, unknownPlugin?: boolean, dropBundleSkill?: string, badOs?: boolean, missingOs?: boolean, piRoot?: boolean, escapeApt?: boolean, escapeSkills?: boolean, escapeUnref?: boolean, insideLink?: boolean, linkedBadEnv?: boolean, linkedBadReqs?: boolean, linkedBadTools?: boolean }} [opts]
+ * @param {{ bundles?: boolean, unknownSkill?: boolean, unknownBundle?: boolean, unknownPlugin?: boolean, dropBundleSkill?: string, badOs?: boolean, missingOs?: boolean, piRoot?: boolean, dupSkill?: 'bundle' | 'project' | 'core', escapeApt?: boolean, escapeSkills?: boolean, escapeUnref?: boolean, insideLink?: boolean, linkedBadEnv?: boolean, linkedBadReqs?: boolean, linkedBadTools?: boolean }} [opts]
  */
 const fixture = (opts = {}) => {
   const n = readdirSync(tmp).length;
@@ -82,17 +82,28 @@ const fixture = (opts = {}) => {
   for (const name of SKILLS) put(dataDir, `user/omp/agent/skills/${name}/SKILL.md`, skillMd(name));
   // A fourth skill root (a CAPTURE_ROOTS segment): core names it like any other skill.
   if (opts.piRoot) put(dataDir, `user/pi/agent/skills/pi-skill/SKILL.md`, skillMd('pi-skill'));
+  // A basename that two snapshot skill roots share (ALAT-323): bundles mode keys each
+  // per-project folder by that basename, so a carrying list would merge both copies
+  // into one folder. `dupSkill` picks the list that carries the name.
+  if (opts.dupSkill) {
+    put(dataDir, 'user/omp/agent/skills/dup/SKILL.md', '---\nname: dup\ndescription: Test skill.\n---\nBody A\n');
+    put(dataDir, 'user/agents/skills/dup/SKILL.md', '---\nname: dup\ndescription: Test skill.\n---\nBody B\n');
+  }
   put(dataDir, 'user/omp/plugins/package.json', JSON.stringify({ dependencies: { 'pony-a': '1.0.0', '@scope/web-b': '2.0.0' } }, null, 2) + '\n');
   if (opts.bundles !== false) {
     const gamedevSkills = opts.unknownSkill ? 'gamedev-skill\nno-such-skill\n' : opts.dropBundleSkill === 'gamedev-2d' ? '' : 'gamedev-skill\n';
     const gamedevPlugins = opts.unknownPlugin ? '@scope/no-such-plugin\n' : '@scope/web-b\n';
-    put(dataDir, 'bundles/core/skills.txt', opts.piRoot ? 'core-skill\npi-skill\n' : 'core-skill\n');
+    put(dataDir, 'bundles/core/skills.txt', opts.dupSkill === 'core'
+      ? 'core-skill\ndup\n'
+      : opts.piRoot ? 'core-skill\npi-skill\n' : 'core-skill\n');
     // Core names no plugin: beta (no bundles) must then get an empty, present
     // plugin list, never the home-wide fallback.
     put(dataDir, 'bundles/core/apt.txt', '# shared first\npkg-one\n');
     put(dataDir, 'bundles/gamedev-2d/skills.txt', gamedevSkills);
     put(dataDir, 'bundles/gamedev-2d/plugins.txt', gamedevPlugins);
     put(dataDir, 'bundles/gamedev-2d/apt.txt', 'pkg-two\npkg-one\n');
+    // The bundle-list variant carries the shared name from a non-core bundle.
+    if (opts.dupSkill === 'bundle') put(dataDir, 'bundles/web/skills.txt', 'dup\n');
     // Per-OS data in a bundle source (specs/canonical-form.md): os filters and per-OS
     // values resolve at install, so the raw bytes never refuse the run.
     if (opts.badOs) {
@@ -145,7 +156,7 @@ const fixture = (opts = {}) => {
       symlinkSync(join(dataDir, 'elsewhere', 'real-bundle'), join(dataDir, 'bundles', 'link'), 'dir');
     }
   }
-  put(dataDir, 'workers/alpha/skills.txt', 'gamedev-skill\n');
+  put(dataDir, 'workers/alpha/skills.txt', opts.dupSkill === 'project' ? 'gamedev-skill\ndup\n' : 'gamedev-skill\n');
   put(dataDir, 'workers/alpha/apt.txt', 'pkg-three\n');
   put(dataDir, 'workers/alpha/tools.json', JSON.stringify([
     {
@@ -175,6 +186,7 @@ const fixture = (opts = {}) => {
   const alphaBundles = ['gamedev-2d'];
   if (opts.escapeApt || opts.escapeSkills) alphaBundles.push('evil');
   if (opts.insideLink || opts.linkedBadEnv || opts.linkedBadReqs || opts.linkedBadTools) alphaBundles.push('link');
+  if (opts.dupSkill === 'bundle') alphaBundles.push('web');
   put(dataDir, 'projects/projects.json', opts.unknownBundle
     ? JSON.stringify({ contextFiles: [], projects: { alpha: { bundles: ['ghost-bundle'] }, beta: [] } })
     : JSON.stringify({ contextFiles: [], projects: { alpha: { bundles: alphaBundles }, beta: [] } }));
@@ -324,6 +336,25 @@ try {
     assert.equal(r.status, 1, 'a per-OS value without the target key refuses the run');
     assert.match(r.stderr, /bundles\/gamedev-2d\/tools\.json.*broken-tool/, r.stderr);
     assert.ok(!existsSync(join(homeDir, '.omp')), 'the refusal writes nothing into the home');
+
+    // A skill name that two snapshot skill directories share (ALAT-323): bundles mode
+    // keys each per-project folder by the basename, so one carrying list would merge
+    // both copies into one folder. The plan refuses and names every matching directory.
+    for (const [where, source, label] of [
+      ['bundle', 'bundles/web/skills.txt', 'a bundle list'],
+      ['project', 'workers/alpha/skills.txt', 'a project list'],
+      ['core', 'bundles/core/skills.txt', 'the core bundle list'],
+    ]) {
+      ({ homeDir, run } = fixture({ dupSkill: where }));
+      r = run([]);
+      assert.equal(r.status, 1, `${label} carrying a shared name refuses the run: ${r.stdout}`);
+      const needle = new RegExp(`${source.replaceAll('/', '\\/')}: skill "dup" matches more than one snapshot skill directory`);
+      assert.match(r.stderr, needle, `the refusal names the carrying list (${r.stderr})`);
+      assert.match(r.stderr, /user\/omp\/agent\/skills\/dup/, `the refusal names the first directory (${r.stderr})`);
+      assert.match(r.stderr, /user\/agents\/skills\/dup/, `the refusal names the second directory (${r.stderr})`);
+      assert.ok(!existsSync(join(homeDir, '.omp')), 'the refusal writes nothing into the home');
+      assert.ok(!existsSync(join(homeDir, '.ottr/project-skills/alpha/dup')), 'the refusal writes no merged project folder');
+    }
 
     // An escaping symlink on a read input (ALAT-264): every worker list file and
     // the manifest refuse with the containment message instead of being

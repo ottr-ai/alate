@@ -1525,6 +1525,17 @@ try {
     }
     // Existence is what matters: every snapshot skill dir name, whatever its gate state.
     const knownSkills = new Set(skillDirs.map(dir => basename(dir)));
+    // Bundles mode keys every per-project skill folder by the snapshot basename, so a name
+    // that two snapshot skill dirs share would merge both copies into one folder. The plan
+    // refuses such a name (resolveBundlePlan) and names every matching directory.
+    const skillNameDirs = new Map();
+    for (const dir of skillDirs) {
+      const name = basename(dir);
+      const dirs = skillNameDirs.get(name);
+      const rel = `user/${relative(userRoot, dir).split(sep).join('/')}`;
+      if (dirs) dirs.push(rel);
+      else skillNameDirs.set(name, [rel]);
+    }
     // A plugin the repo holds: the captured package.json dependencies, lockfile, and
     // installed-plugins names. Each source is optional: a missing or unparsable file
     // holds no names.
@@ -1543,7 +1554,7 @@ try {
     }
     // Throws the whole-run refusal messages on any unknown name, unknown bundle, or
     // misplaced bundle file; the throw flows through the main catch below.
-    bundlesPlan = resolveBundlePlan({ dataDir: data.dir, projects: [...projects.values()], knownSkills, knownPlugins });
+    bundlesPlan = resolveBundlePlan({ dataDir: data.dir, projects: [...projects.values()], knownSkills, knownPlugins, skillNameDirs });
     for (const name of bundlesPlan.core.lists.get('skills') ?? []) coreSkillNames.add(name);
     for (const project of bundlesPlan.projects) {
       for (const name of project.lists.get('skills') ?? []) {
