@@ -66,12 +66,14 @@ const put = (dir, rel, text) => {
   writeFileSync(path, text);
 };
 const skillMd = name => `---\nname: ${name}\ndescription: Test skill.\n---\nBody\n`;
+const dupMdA = '---\nname: dup\ndescription: Test skill.\n---\nBody A\n';
+const dupMdB = '---\nname: dup\ndescription: Test skill.\n---\nBody B\n';
 const SKILLS = ['core-skill', 'gamedev-skill', 'shelf-skill'];
 
 /**
  * Builds a fresh fixture pair and returns the run helper. opts.flip holds
  * scenario mutations keyed by a short name.
- * @param {{ bundles?: boolean, unknownSkill?: boolean, unknownBundle?: boolean, unknownPlugin?: boolean, dropBundleSkill?: string, badOs?: boolean, missingOs?: boolean, piRoot?: boolean, dupSkill?: 'bundle' | 'project' | 'core', escapeApt?: boolean, escapeSkills?: boolean, escapeUnref?: boolean, insideLink?: boolean, linkedBadEnv?: boolean, linkedBadReqs?: boolean, linkedBadTools?: boolean }} [opts]
+ * @param {{ bundles?: boolean, unknownSkill?: boolean, unknownBundle?: boolean, unknownPlugin?: boolean, dropBundleSkill?: string, badOs?: boolean, missingOs?: boolean, piRoot?: boolean, dupSkill?: 'bundle' | 'project' | 'core' | 'core-bundle', escapeApt?: boolean, escapeSkills?: boolean, escapeUnref?: boolean, insideLink?: boolean, linkedBadEnv?: boolean, linkedBadReqs?: boolean, linkedBadTools?: boolean }} [opts]
  */
 const fixture = (opts = {}) => {
   const n = readdirSync(tmp).length;
@@ -86,14 +88,14 @@ const fixture = (opts = {}) => {
   // per-project folder by that basename, so a carrying list would merge both copies
   // into one folder. `dupSkill` picks the list that carries the name.
   if (opts.dupSkill) {
-    put(dataDir, 'user/omp/agent/skills/dup/SKILL.md', '---\nname: dup\ndescription: Test skill.\n---\nBody A\n');
-    put(dataDir, 'user/agents/skills/dup/SKILL.md', '---\nname: dup\ndescription: Test skill.\n---\nBody B\n');
+    put(dataDir, 'user/omp/agent/skills/dup/SKILL.md', dupMdA);
+    put(dataDir, 'user/agents/skills/dup/SKILL.md', dupMdB);
   }
   put(dataDir, 'user/omp/plugins/package.json', JSON.stringify({ dependencies: { 'pony-a': '1.0.0', '@scope/web-b': '2.0.0' } }, null, 2) + '\n');
   if (opts.bundles !== false) {
     const gamedevSkills = opts.unknownSkill ? 'gamedev-skill\nno-such-skill\n' : opts.dropBundleSkill === 'gamedev-2d' ? '' : 'gamedev-skill\n';
     const gamedevPlugins = opts.unknownPlugin ? '@scope/no-such-plugin\n' : '@scope/web-b\n';
-    put(dataDir, 'bundles/core/skills.txt', opts.dupSkill === 'core'
+    put(dataDir, 'bundles/core/skills.txt', opts.dupSkill === 'core' || opts.dupSkill === 'core-bundle'
       ? 'core-skill\ndup\n'
       : opts.piRoot ? 'core-skill\npi-skill\n' : 'core-skill\n');
     // Core names no plugin: beta (no bundles) must then get an empty, present
@@ -103,7 +105,7 @@ const fixture = (opts = {}) => {
     put(dataDir, 'bundles/gamedev-2d/plugins.txt', gamedevPlugins);
     put(dataDir, 'bundles/gamedev-2d/apt.txt', 'pkg-two\npkg-one\n');
     // The bundle-list variant carries the shared name from a non-core bundle.
-    if (opts.dupSkill === 'bundle') put(dataDir, 'bundles/web/skills.txt', 'dup\n');
+    if (opts.dupSkill === 'bundle' || opts.dupSkill === 'core-bundle') put(dataDir, 'bundles/web/skills.txt', 'dup\n');
     // Per-OS data in a bundle source (specs/canonical-form.md): os filters and per-OS
     // values resolve at install, so the raw bytes never refuse the run.
     if (opts.badOs) {
@@ -186,7 +188,7 @@ const fixture = (opts = {}) => {
   const alphaBundles = ['gamedev-2d'];
   if (opts.escapeApt || opts.escapeSkills) alphaBundles.push('evil');
   if (opts.insideLink || opts.linkedBadEnv || opts.linkedBadReqs || opts.linkedBadTools) alphaBundles.push('link');
-  if (opts.dupSkill === 'bundle') alphaBundles.push('web');
+  if (opts.dupSkill === 'bundle' || opts.dupSkill === 'core-bundle') alphaBundles.push('web');
   put(dataDir, 'projects/projects.json', opts.unknownBundle
     ? JSON.stringify({ contextFiles: [], projects: { alpha: { bundles: ['ghost-bundle'] }, beta: [] } })
     : JSON.stringify({ contextFiles: [], projects: { alpha: { bundles: alphaBundles }, beta: [] } }));
@@ -337,13 +339,13 @@ try {
     assert.match(r.stderr, /bundles\/gamedev-2d\/tools\.json.*broken-tool/, r.stderr);
     assert.ok(!existsSync(join(homeDir, '.omp')), 'the refusal writes nothing into the home');
 
-    // A skill name that two snapshot skill directories share (ALAT-323): bundles mode
-    // keys each per-project folder by the basename, so one carrying list would merge
-    // both copies into one folder. The plan refuses and names every matching directory.
+    // A skill name that installs into a per-project folder and that two snapshot skill
+    // directories share (ALAT-323): bundles mode keys each per-project folder by the
+    // basename, so one carried name would merge both copies into one folder. The plan
+    // refuses and names the carrying list and every matching directory.
     for (const [where, source, label] of [
       ['bundle', 'bundles/web/skills.txt', 'a bundle list'],
       ['project', 'workers/alpha/skills.txt', 'a project list'],
-      ['core', 'bundles/core/skills.txt', 'the core bundle list'],
     ]) {
       ({ homeDir, run } = fixture({ dupSkill: where }));
       r = run([]);
@@ -355,6 +357,25 @@ try {
       assert.ok(!existsSync(join(homeDir, '.omp')), 'the refusal writes nothing into the home');
       assert.ok(!existsSync(join(homeDir, '.ottr/project-skills/alpha/dup')), 'the refusal writes no merged project folder');
     }
+
+    // A name that core names never installs into a per-project folder (ALAT-323
+    // send-back): core keeps today's home rels, so each snapshot dir installs at its
+    // own path and both copies stay; the refusal must not fire.
+    ({ homeDir, run } = fixture({ dupSkill: 'core' }));
+    r = run([]);
+    assert.equal(r.status, 0, `a core-named shared name still installs: ${r.stderr}`);
+    assert.equal(got(homeDir, '.omp/agent/skills/dup/SKILL.md'), dupMdA, 'the omp copy holds body A');
+    assert.equal(got(homeDir, '.agents/skills/dup/SKILL.md'), dupMdB, 'the agents copy holds body B');
+    assert.ok(!existsSync(join(homeDir, '.ottr/project-skills/alpha/dup')), 'core plans no per-project dup folder');
+
+    // Core wins over a bundle list that names the same skill (the merge filters core
+    // names out of the per-project list), so the shared name still installs both copies.
+    ({ homeDir, run } = fixture({ dupSkill: 'core-bundle' }));
+    r = run([]);
+    assert.equal(r.status, 0, `a shared name that core also names still installs: ${r.stderr}`);
+    assert.equal(got(homeDir, '.omp/agent/skills/dup/SKILL.md'), dupMdA, 'the omp copy holds body A');
+    assert.equal(got(homeDir, '.agents/skills/dup/SKILL.md'), dupMdB, 'the agents copy holds body B');
+    assert.ok(!existsSync(join(homeDir, '.ottr/project-skills/alpha/dup')), 'the filtered bundle name plans no per-project dup folder');
 
     // An escaping symlink on a read input (ALAT-264): every worker list file and
     // the manifest refuse with the containment message instead of being

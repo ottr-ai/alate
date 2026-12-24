@@ -235,12 +235,14 @@ the first write, the scan gate, and any layer creation:
   names the bundle and the item;
 - an unknown skill or plugin name in a `workers/<p>/skills.txt` or
   `plugins.txt`: names the project and the item;
-- a skill name in a `bundles/<name>/skills.txt` or a `workers/<p>/skills.txt`
-  (the core bundle's list included) that matches more than one snapshot skill
-  directory: names the list, the name, and every matching directory. Bundles
-  mode keys each per-project folder by the snapshot folder's basename, so one
-  carried name would install one merged folder from both copies. The record,
-  the scan verdict, and the cleanup would then point at one arbitrary source;
+- a skill name that installs into a per-project folder (a `bundles/<name>/skills.txt` or
+  a `workers/<p>/skills.txt` name that core does not also name) and that matches more
+  than one snapshot skill directory: names the carrying list, the name, and every
+  matching directory. Bundles mode keys each per-project folder by the snapshot folder's
+  basename, so one carried name would install one merged folder from both copies. The
+  record, the scan verdict, and the cleanup would then point at one arbitrary source.
+  A name that core names installs into the home roots at its own paths, so core never
+  refuses;
 - a `bundles` entry in `projects.json` that names no folder under `bundles/`:
   names the project and the bundle;
 - a malformed or misplaced file in `bundles/<name>/`: names the bundle and the

@@ -1526,8 +1526,10 @@ try {
     // Existence is what matters: every snapshot skill dir name, whatever its gate state.
     const knownSkills = new Set(skillDirs.map(dir => basename(dir)));
     // Bundles mode keys every per-project skill folder by the snapshot basename, so a name
-    // that two snapshot skill dirs share would merge both copies into one folder. The plan
-    // refuses such a name (resolveBundlePlan) and names every matching directory.
+    // that installs into a per-project folder and that two snapshot skill dirs share would
+    // merge both copies into one folder. The plan refuses such a name (resolveBundlePlan)
+    // and names every matching directory; a core-named name installs into the home roots
+    // at its own paths and never refuses.
     const skillNameDirs = new Map();
     for (const dir of skillDirs) {
       const name = basename(dir);

@@ -4485,6 +4485,44 @@ exit 0
   const foldInstall = spawnSync(process.execPath, [join(repoRoot, 'install-user.mjs'), '--home', foldHome, '--data', foldDir], { encoding: 'utf8', env: { ...serverEnv, HOME: foldHome, USERPROFILE: foldHome }, timeout: 120_000 });
   assert.equal(foldInstall.status, 0, `install-user refused the untouched repo: ${String(foldInstall.stderr).slice(-400)}`);
 
+  // v. The turn-on lists a name that two snapshot skill directories share (ALAT-323
+  // send-back): core names never install into a per-project folder (each snapshot dir
+  // keeps its own home rel), so the turn-on's core list never creates content that a
+  // later provision refuses. The turned-on repo installs, and both copies land at
+  // their own paths.
+  const sharedSeed = join(tmp, 'shared-seed');
+  const sharedDir = join(tmp, 'shared-dir');
+  const sharedBare = join(tmp, 'gh', 'demo', 'shareddata.git');
+  mkdirSync(join(sharedSeed, 'user', 'omp', 'agent', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(sharedSeed, 'user', 'omp', 'agent', 'skills', 'dup', 'SKILL.md'), '---\nname: dup\ndescription: omp copy\n---\nBody A\n');
+  mkdirSync(join(sharedSeed, 'user', 'agents', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(sharedSeed, 'user', 'agents', 'skills', 'dup', 'SKILL.md'), '---\nname: dup\ndescription: agents copy\n---\nBody B\n');
+  assert.equal(git(['init', '-q', '-b', 'main', sharedSeed]).status, 0);
+  git(['-C', sharedSeed, 'config', 'user.name', 't']);
+  git(['-C', sharedSeed, 'config', 'user.email', 't@t']);
+  assert.equal(git(['-C', sharedSeed, 'add', '-A']).status, 0);
+  assert.equal(git(['-C', sharedSeed, 'commit', '-qm', 'seed']).status, 0);
+  assert.equal(git(['init', '-q', '--bare', '-b', 'main', sharedBare]).status, 0);
+  assert.equal(git(['-C', sharedSeed, 'push', '-q', sharedBare, 'main']).status, 0);
+  assert.equal(git(['clone', '-q', sharedBare, sharedDir]).status, 0);
+  git(['-C', sharedDir, 'config', 'user.name', 't']);
+  git(['-C', sharedDir, 'config', 'user.email', 't@t']);
+  r = await postImport(JSON.stringify({ source: sharedDir }));
+  assert.equal(r.status, 200, JSON.stringify(await r.json()));
+  const sharedHomeBefore = join(tmp, 'shared-home-before');
+  const sharedInstallBefore = spawnSync(process.execPath, [join(repoRoot, 'install-user.mjs'), '--home', sharedHomeBefore, '--data', sharedDir], { encoding: 'utf8', env: { ...serverEnv, HOME: sharedHomeBefore, USERPROFILE: sharedHomeBefore }, timeout: 120_000 });
+  assert.equal(sharedInstallBefore.status, 0, `install-user refused the repo before the turn-on: ${String(sharedInstallBefore.stderr).slice(-400)}`);
+  r = await postBundle({ action: 'turn-on' });
+  const sharedBody = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(sharedBody));
+  assert.match(sharedBody.commit, /^[0-9a-f]{40}$/);
+  assert.equal(bundleDisk('bundles/core/skills.txt', sharedDir), '# skills of bundle core\n# one name per line; # comments and blank lines are ignored\ndup\n');
+  const sharedHomeAfter = join(tmp, 'shared-home-after');
+  const sharedInstall = spawnSync(process.execPath, [join(repoRoot, 'install-user.mjs'), '--home', sharedHomeAfter, '--data', sharedDir], { encoding: 'utf8', env: { ...serverEnv, HOME: sharedHomeAfter, USERPROFILE: sharedHomeAfter }, timeout: 120_000 });
+  assert.equal(sharedInstall.status, 0, `install-user refused the turned-on repo: ${String(sharedInstall.stderr).slice(-400)}`);
+  assert.ok(existsSync(join(sharedHomeAfter, '.omp', 'agent', 'skills', 'dup', 'SKILL.md')), 'the omp copy installs at its own path');
+  assert.ok(existsSync(join(sharedHomeAfter, '.agents', 'skills', 'dup', 'SKILL.md')), 'the agents copy installs at its own path');
+
   // Index create and delete through POST /api/entry (specs/index-create-delete.md): each
   // save is one commit that carries the entry and its references, on the path source.
   r = await postImport(JSON.stringify({ source: bundleDir }));

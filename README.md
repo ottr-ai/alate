@@ -161,7 +161,7 @@ Every refusal stops the run in the plan phase, before the first write.
 
 - An unknown skill or plugin name in a `bundles/<name>/` list stops the run. The message names the bundle and the item.
 - An unknown name in a `workers/<p>/skills.txt` or `plugins.txt` stops the run. The message names the project and the item.
-- A skill name in a `bundles/<name>/skills.txt` or a `workers/<p>/skills.txt` that two snapshot skill directories share stops the run. The message names the list, the name, and every matching directory. One name maps to one per-project folder, so the two copies would merge into one folder.
+- A skill name that installs into a per-project folder and that two snapshot skill directories share stops the run. The message names the carrying list, the name, and every matching directory. One name maps to one per-project folder, so the two copies would merge into one folder. A name that core names installs into the home roots at its own paths, so it never stops the run.
 - A `bundles` entry that names no folder under `bundles/` stops the run. The message names the project and the bundle.
 - A file in a bundle folder that is not one of the six list files stops the run. The message names the bundle and the file.
 - A `bundles/<name>` folder that is a directory symlink resolving outside the data repo stops the run before any read of the folder, so no outside content reaches an install or a message. A symlink that resolves inside the data repo is a bundle folder like a real directory. Its lists validate like a real folder's lists.
