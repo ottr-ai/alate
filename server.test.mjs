@@ -548,22 +548,46 @@ assert.equal(setListName('shared # x\nshared\n', 'shared', false), 'shared # x\n
 assert.equal(setListName('alpha # pinned\n', 'alpha', false), 'alpha # pinned\n');
 
 // The Checklist tab's row model: a line the install refuses is a flagged row without a
-// checkbox, outside the ticked names and the count (the installer's parseNameList rule).
+// checkbox, outside the ticked names and the count. The explicit forms cover the shapes
+// the rules name; the seeded property below sweeps grammar-shaped lines over the
+// alphabet the rules know, with parseNameList (the installer itself) as the oracle.
+/** The installer's own verdict for one list line. @param {string} line @param {'skill' | 'plugin'} kind @returns {boolean} */
+const installRefuses = (line, kind) => {
+  try { parseNameList(Buffer.from(line + '\n'), 'x/' + kind + '.txt', kind); return false; } catch { return true; }
+};
 const rows = checklistRows('correct # keep for all\ninterrogate\n', 'skill', ['correct', 'interrogate', 'third-skill']);
 assert.deepEqual([...rows.names], ['interrogate'], 'only the plain name is a tickable entry');
 assert.deepEqual(rows.extra, [], 'both valid names are in the snapshot');
 assert.deepEqual(rows.refused, ['correct # keep for all'], 'the trailing-comment line is the one refused row');
 assert.deepEqual(checklistRows('correct # keep for all\ninterrogate\nghost\n', 'skill', ['correct', 'interrogate']).extra, ['ghost'],
   'a valid name outside the snapshot is an extra checkbox row');
-// The mirror agrees with the installer on every name form the rules know.
-for (const kind of ['skill', 'plugin']) {
-  const forms = kind === 'skill'
-    ? ['ok-name', 'Foo_Bar', 'shared # keep', '9lives', '-lead', 'a']
-    : ['pony-a', 'bad.plug', '@scope/one', 'plug@market', 'plug@Bad', '@Bad/two', 'name # x'];
+const FORMS = {
+  skill: ['ok-name', 'Foo_Bar', 'shared # keep', '9lives', '-lead', 'a', 'FOO', 'foo_bar'],
+  plugin: ['pony-a', 'bad.plug', '@scope/one', 'plug@market', 'plug@__local__', 'plug@Bad', '@Bad/two', '@-x/y', 'name # x'],
+};
+for (const [kind, forms] of Object.entries(FORMS)) {
   for (const form of forms) {
-    assert.equal(checklistRows(form + '\n', kind, []).refused.includes(form),
-      nameListProblems('x/' + kind + '.txt', kind, [form], 0).length > 0, kind + ' ' + form);
+    assert.equal(checklistRows(form + '\n', kind, []).refused.includes(form), installRefuses(form, kind), `${kind} ${form}`);
   }
+}
+// The mirror must agree with the installer on every name form, not only the pinned
+// ones. The same line stream runs under each kind, so a drift mutant dies whatever the
+// kind coin decides; the five drift classes the 17 forms miss all die here (seed 42).
+const ALPHABET = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.@/# \t';
+const FIRST = 'a0-_';
+const MARKET = 'am0._-';
+const BODY = 'ab01_-';
+for (const kind of ['skill', 'plugin']) {
+  forAll(rand => {
+    const chars = (n) => { let out = ''; for (let i = 0; i < n; i++) out += rand() < 0.5 ? ALPHABET[Math.floor(rand() * ALPHABET.length)] : BODY[Math.floor(rand() * BODY.length)]; return out; };
+    let line = chars(1 + Math.floor(rand() * 3));
+    if (rand() < 0.4) line = '@' + FIRST[Math.floor(rand() * FIRST.length)] + chars(1 + Math.floor(rand() * 2)) + '/' + chars(1 + Math.floor(rand() * 3));
+    if (rand() < 0.4) line += '@' + MARKET[Math.floor(rand() * MARKET.length)] + chars(1 + Math.floor(rand() * 3));
+    if (rand() < 0.2) line += ' ' + chars(1 + Math.floor(rand() * 2));
+    return [line];
+  }, ([line]) => {
+    assert.equal(checklistRows(line + '\n', kind, []).refused.includes(line.trim()), installRefuses(line, kind), `${kind} ${JSON.stringify(line)}`);
+  });
 }
 forAll(rand => {
   const pool = ['a', 'b', 'c', 'd'];

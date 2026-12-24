@@ -7,7 +7,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { assertSourceInside, checkDestination, cloneCommand, collectSkillDirs, dataHost, descriptionText, gitAuthEnv, githubHost, originGlob, parseDataSpec, parseGithubHost, parseIndexExec, redactSecrets, serverGitEnv, skillRootAlias, SNAP_AGENTS_DIR } from '../lib/data.mjs';
-import { isBundlesMode, mergeLineSources, mergeNamedSources, mergeToolsSources, nameListProblems, parseNameList, readBundleFolder } from '../lib/bundles.mjs';
+import { isBundlesMode, mergeLineSources, mergeNamedSources, mergeToolsSources, nameListProblems, parseNameList, readBundleFolder, SKILL_NAME, PLUGIN_NAME } from '../lib/bundles.mjs';
 import { composeWorkerAdd, parseWorkerItems, validateWorkerBytes, workerItemKey } from '../lib/worker-lists.mjs';
 
 /** @typedef {import('node:sqlite').DatabaseSync} DashDb */
@@ -1210,12 +1210,12 @@ async function dispatchSave(state, db, ops, token) {
 // ---- Bundle actions (specs/bundles.md "Editing (ALAT-180)"): the bundle board's
 // ---- create/add/remove/move/assign/unassign writes through the editor's save path. ----
 
-// The name rules of lib/bundles.mjs (SKILL_NAME, PLUGIN_NAME), mirrored so a refused
-// name is exactly the one the installer refuses; the folder rule is the skill rule.
-/** @type {RegExp} */
-const bundleFolderName = /^[a-z0-9][a-z0-9-]*$/;
+// The name rules come from lib/bundles.mjs (re-exported from web/diff.mjs, the one
+// source), so a refused name is exactly the one the installer refuses; the folder rule
+// is the skill rule.
+const bundleFolderName = SKILL_NAME;
 /** @param {'skill' | 'plugin'} kind @returns {RegExp} */
-const bundleItemName = kind => (kind === 'skill' ? /^[a-z0-9][a-z0-9-]*$/ : /^(?:@[a-z0-9][a-z0-9-]*\/)?[a-z0-9][a-z0-9-]*(?:@[a-z0-9_.-]+)?$/);
+const bundleItemName = kind => (kind === 'skill' ? SKILL_NAME : PLUGIN_NAME);
 /** @param {'skill' | 'plugin'} kind @returns {string} */
 const bundleListFile = kind => (kind === 'skill' ? 'skills.txt' : 'plugins.txt');
 // The six singular kinds the structured bundle actions accept (specs/bundles.md, Editing).
