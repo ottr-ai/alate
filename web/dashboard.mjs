@@ -839,6 +839,19 @@ function setProtectedImportDirs(dirs) {
   protectedImportDirs = dirs;
 }
 
+// The server's own config and database files ride the op like the directories: a hard
+// link to either inside a source directory carries no link of its own, so the walk's
+// realpath containment passes (the link's own path sits inside the source) and the read
+// would store the linked bytes. The walk matches by identity (dev+ino), which survives
+// saveConfig's rename: every config save writes a fresh inode, so the identity is read
+// from disk right before each walk, never cached from boot.
+/** @type {string[] | null} */
+let protectedImportFiles = null;
+/** @param {string[] | null} files @returns {void} */
+function setProtectedImportFiles(files) {
+  protectedImportFiles = files;
+}
+
 // resolvedIn: an already-resolved { dir, temp, source } to import directly (the editor's
 // clone), so a write never clones twice. Absent: resolveSource resolves spec as usual.
 /**
@@ -871,6 +884,16 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null) {
       }
     }
   }
+  // Identity of the protected files, read now: saveConfig replaces the config inode on
+  // every save, so an identity cached at boot would miss the current file. A missing
+  // file matches nothing.
+  /** @type {[number, number][] | null} */
+  const protectedFileIds = protectedImportFiles === null ? null : protectedImportFiles.flatMap(file => {
+    try {
+      const st = statSync(file);
+      return /** @type {[number, number][]} */ ([[st.dev, st.ino]]);
+    } catch { return []; }
+  });
   // resolved.dir stays the resolved (possibly symlinked) source path: the inventory's
   // live project root derives from its dirname, and a symlinked last component must keep
   // the link's parent, not the target's parent. walkRoot is only the checked and walked
@@ -916,7 +939,16 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null) {
           const fileReal = realpathSync(file);
           if (!fileReal.startsWith(walkRoot + sep)) throw Object.assign(new Error(`snapshot path escapes the checked source: ${rel}`), { status: 400 });
           if (entry.isDirectory()) walk(file, rel);
-          else if (entry.isFile()) insert.run(rel, readFileSync(file));
+          else if (entry.isFile()) {
+            // A hard link to the config or database file realpaths to its own path inside
+            // walkRoot, so the containment check above passes for it; identity is the only
+            // match that catches it (see protectedImportFiles).
+            const st = statSync(file);
+            if (protectedFileIds !== null && protectedFileIds.some(([dev, ino]) => st.dev === dev && st.ino === ino)) {
+              throw Object.assign(new Error(`refusing a source file that is the server config or database file: ${rel}`), { status: 403 });
+            }
+            insert.run(rel, readFileSync(file));
+          }
           else throw Object.assign(new Error(`snapshot path is not a regular file: ${rel}`), { status: 400 });
         }
       };
@@ -1806,4 +1838,4 @@ async function remoteHead(name, ref, token, host = '', recorded = null) {
   });
 }
 
-export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, setCountTokenHost, setProtectedImportDirs, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };
+export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, setCountTokenHost, setProtectedImportDirs, setProtectedImportFiles, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };

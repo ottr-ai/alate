@@ -2,7 +2,7 @@
 // Hermetic: a fixture origin repo, config file and HOME all live in a temp dir; the server runs on an ephemeral port.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { createServer as createStallServer } from 'node:net';
 import { createHash } from 'node:crypto';
@@ -1514,6 +1514,58 @@ try {
         assert.deepEqual(cookieFiles, ['data.bin'], `the cookie import stored only the innocent file: ${JSON.stringify(cookieFiles)}`);
         const cookieFile = await (await kfGet('/api/file?path=server-config.json')).text();
         assert.ok(!cookieFile.includes(leakKey) && !cookieFile.includes(leakToken), 'GET /api/file returns no secret after the cookie imports');
+      }
+      // Gate rows for the editor writes (ALAT-336): a path-source write re-imports the
+      // stored source in the worker (editPathSource calls importSource), so every
+      // dashboard write that reaches one needs the key or a login session on every bind,
+      // like a path import. Each request below carries a same-origin Origin on purpose:
+      // dashGuard passes it, so the 401 comes from the route gate, not the guard. Each
+      // payload is one the route would otherwise apply (a valid base, a legal bundle and
+      // entry action), so a tree without the gate answers 200 and re-imports the source.
+      // A repo-source write stays on the dashGuard rules.
+      const kfWrite = (path, bodyObj, method = 'POST') => fetch(new URL(path, leakBase), { method, headers: { 'Content-Type': 'application/json', origin: leakBase }, body: JSON.stringify(bodyObj) });
+      const assertWriteGate = async (res, what) => {
+        const text = await res.text();
+        assert.equal(res.status, 401, `a key-free ${what} over a path source is refused by the route gate: ${res.status} ${text.slice(0, 200)}`);
+        assert.equal(JSON.parse(text).error, 'unauthorized', `the ${what} gate answers unauthorized`);
+      };
+      const kfHash = async () => (await (await kfGet('/api/file?path=data.bin')).json()).hash;
+      await assertWriteGate(await kfWrite('/api/file', { path: 'data.bin', content: 'key-free put\n', base: await kfHash() }, 'PUT'), 'PUT /api/file');
+      await assertWriteGate(await kfWrite('/api/file', { path: 'data.bin', base: await kfHash() }, 'DELETE'), 'DELETE /api/file');
+      await assertWriteGate(await kfWrite('/api/bundle', { action: 'create', name: 'web' }), 'POST /api/bundle');
+      await assertWriteGate(await kfWrite('/api/entry', { action: 'create', kind: 'rule', name: 'kf-rule', content: '---\ndescription: key-free probe\n---\n\nrule text\n' }), 'POST /api/entry');
+      // None of the four refusals changed the stored snapshot: the walk never ran.
+      const gateFiles = JSON.parse(await (await kfGet('/api/files')).text()).files.map(f => f.path);
+      assert.deepEqual(gateFiles, ['data.bin'], `the refused writes stored nothing: ${JSON.stringify(gateFiles)}`);
+      assert.equal((await kfGet('/api/file?path=server-config.json')).status, 404, 'the config file stays unstored after the refused writes');
+      // Attack move (ALAT-336): a hard link to the config file carries no link of its
+      // own, so the walk's realpath containment passes (the link's own path sits inside
+      // the source) and the keyed edit's re-import walk would store the linked bytes.
+      // The walk matches by identity (dev+ino) and refuses wherever it meets the file.
+      linkSync(join(leakDir, 'server-config.json'), join(leakParent, 'innocent', 'server-config.json'));
+      const keyedPut = bodyObj => fetch(new URL('/api/file', leakBase), { method: 'PUT', headers: { 'Content-Type': 'application/json', origin: leakBase, Authorization: `Bearer ${leakKey}` }, body: JSON.stringify(bodyObj) });
+      {
+        const res = await keyedPut({ path: 'link-probe.md', content: 'keyed create beside the planted link\n', base: null, message: 'test: keyed edit meets the hard link' });
+        const text = await res.text();
+        assert.equal(res.status, 403, `a keyed edit whose re-import walk meets a hard link to the config file is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.ok(!text.includes(leakKey), 'the refusal never echoes the apiKey value');
+        assert.equal((await kfGet('/api/file?path=server-config.json')).status, 404, 'the hard-linked config file is not stored');
+        const filesBody = await (await kfGet('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin'], `the refused walk stored nothing from the link: ${filesBody.slice(0, 200)}`);
+        assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the refused hard-link edit');
+      }
+      // Same refusal for the database file, with the config link gone so this row pins
+      // the dbFile identity on its own.
+      unlinkSync(join(leakParent, 'innocent', 'server-config.json'));
+      linkSync(join(leakParent, 'state-leak.db'), join(leakParent, 'innocent', 'state-leak.db'));
+      {
+        const res = await keyedPut({ path: 'db-link-probe.md', content: 'keyed create beside the planted db link\n', base: null, message: 'test: keyed edit meets the db hard link' });
+        const text = await res.text();
+        assert.equal(res.status, 403, `a keyed edit whose re-import walk meets a hard link to the database file is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.equal((await kfGet('/api/file?path=state-leak.db')).status, 404, 'the hard-linked database file is not stored');
+        const filesBody = await (await kfGet('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin'], `the db-link walk stored nothing: ${filesBody.slice(0, 200)}`);
+        assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the refused db-link edit');
       }
     } finally {
       await stopServer(pLeak);

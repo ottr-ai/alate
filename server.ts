@@ -194,6 +194,10 @@ if (process.platform !== 'win32') chmodSync(dbFile, 0o600)
 // by default, the snapshot database sits beside it. importSource checks the resolved
 // source against them right before its walk, in the worker (web/dashboard.mjs).
 const importGuardDirs = [dirname(CONFIG_FILE), dirname(dbFile)]
+// The two files themselves, not only their directories: a hard link to either inside a
+// source directory passes the walk's realpath containment (the link's own path sits
+// inside the source), so the walk matches by identity (dev+ino), not by name or path.
+const importGuardFiles = [CONFIG_FILE, dbFile]
 db.exec(`
   CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, content BLOB NOT NULL);
@@ -773,7 +777,7 @@ async function selectSource(spec: string, kind?: string, token = dashToken(), fr
       // would answer 409 until restart.
       if (running) throw Object.assign(new Error('provision already running'), { status: 409 })
       importing = true
-      const next = await runImport({ dbFile, state: dashState, spec, kind, token, tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs })
+      const next = await runImport({ dbFile, state: dashState, spec, kind, token, tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles })
       const changed = dashState.source?.spec !== next.source.spec || dashState.source?.kind !== next.source.kind
       const newCommit = next.source.kind === 'repo' && !!next.source.importedSha && next.source.importedSha !== dashState.source?.importedSha
       dashState = next
@@ -1056,9 +1060,17 @@ function writeResult(res: { state: StateDef; commit: string; pushed: boolean; wa
 }
 
 async function fileEdit(req: FastifyRequest, reply: FastifyReply, del: boolean) {
+  // A path-source write re-imports the stored source in the worker (editPathSource), and
+  // a walk's check-then-read on paths cannot be race-free (see /api/import): the key-free
+  // loopback shortcut must not reach a path-source re-import at all, so it needs the key
+  // or a login session on every bind. A repo-source edit walks only its fresh clone and
+  // stays on the dashGuard rules.
+  if (dashState.source?.kind !== 'repo' && !authorized(req) && !cookieAuthed(req)) {
+    return reply.code(401).send({ error: 'unauthorized' })
+  }
   const body = (req.body ?? {}) as FileEditBody
   return queuedDashboardWrite(reply, async () => {
-    const res = await runEdit({ dbFile, state: dashState, edit: { ...body, delete: del }, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs })
+    const res = await runEdit({ dbFile, state: dashState, edit: { ...body, delete: del }, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles })
     return writeResult(res)
   })
 }
@@ -1073,6 +1085,10 @@ app.delete('/api/file', { bodyLimit: 2 * 1024 * 1024, preHandler: dashGuard }, a
 type BundleActionBody = { action?: unknown; name?: unknown; bundle?: unknown; kind?: unknown; from?: unknown; to?: unknown; project?: unknown }
 
 app.post<{ Body: BundleActionBody | undefined }>('/api/bundle', { bodyLimit: 64 * 1024, preHandler: dashGuard }, async (req, reply) => {
+  // Same gate as fileEdit: a bundle action on a path source re-imports the stored source.
+  if (dashState.source?.kind !== 'repo' && !authorized(req) && !cookieAuthed(req)) {
+    return reply.code(401).send({ error: 'unauthorized' })
+  }
   const inventory = dashState.inventory
   if (!dashState.source || !inventory) return reply.code(400).send({ error: 'no data source configured' })
   const known = {
@@ -1081,7 +1097,7 @@ app.post<{ Body: BundleActionBody | undefined }>('/api/bundle', { bodyLimit: 64 
   }
   const body = (req.body ?? {}) as BundleActionBody
   return queuedDashboardWrite(reply, async () => {
-    const res = await runBundleAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs })
+    const res = await runBundleAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs, protectedFiles: importGuardFiles })
     return writeResult(res)
   })
 })
@@ -1089,6 +1105,10 @@ app.post<{ Body: BundleActionBody | undefined }>('/api/bundle', { bodyLimit: 64 
 // Index create and delete (specs/index-create-delete.md): a rule, skill or project with
 // its references (upstreams.json own, bundle lines, projects.json key) in one save.
 app.post<{ Body: Record<string, unknown> | undefined }>('/api/entry', { bodyLimit: 2 * 1024 * 1024, preHandler: dashGuard }, async (req, reply) => {
+  // Same gate as fileEdit: an entry action on a path source re-imports the stored source.
+  if (dashState.source?.kind !== 'repo' && !authorized(req) && !cookieAuthed(req)) {
+    return reply.code(401).send({ error: 'unauthorized' })
+  }
   const inventory = dashState.inventory
   if (!dashState.source || !inventory) return reply.code(400).send({ error: 'no data source configured' })
   const known = {
@@ -1096,7 +1116,7 @@ app.post<{ Body: Record<string, unknown> | undefined }>('/api/entry', { bodyLimi
     plugins: new Set(inventory.user.plugins.map(p => p.name)),
   }
   const body = req.body ?? {}
-  return queuedDashboardWrite(reply, async () => writeResult(await runEntryAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs })))
+  return queuedDashboardWrite(reply, async () => writeResult(await runEntryAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs, protectedFiles: importGuardFiles })))
 })
 
 // Dashboard settings: stored GitHub key (write-only) and auto-update opt-in. Guarded like /api/import.
