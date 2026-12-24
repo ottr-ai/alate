@@ -609,6 +609,11 @@ app.post('/provision', {
   preHandler: keyGuard,
 }, async (_req, reply) => {
   if (running) return reply.code(409).send({ error: 'provision already running' })
+  // A queued or running import or editor write holds the source: the invariant is one
+  // file edit at a time, and never during a provision. The snapshot must not copy a
+  // state a queued op is about to replace, and the scripts must not run against a tree
+  // an edit rewrites; the op settles first and the caller re-provisions.
+  if (writing || opsQueued > 0) return reply.code(409).send({ error: 'import or file write in progress' })
   if (!config.repo && !config.path) return reply.code(400).send({ error: 'no data source configured' })
   running = true
   const ended = Promise.withResolvers<void>()
@@ -761,6 +766,9 @@ async function selectSource(spec: string, kind?: string, token = dashToken(), fr
   noteTokenHost(spec, kind)
   opsQueued++
   const run = importChain.then(async () => {
+    // Same re-check as the editor write: an import queued behind an earlier op must not
+    // switch the source once a provision has started.
+    if (running) throw Object.assign(new Error('provision already running'), { status: 409 })
     importing = true
     try {
       const next = await runImport({ dbFile, state: dashState, spec, kind, token, tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs })
@@ -993,6 +1001,9 @@ async function queuedDashboardWrite(reply: FastifyReply, work: () => Promise<{ [
   // import must run against the state that import stored, never the one it replaced.
   // Reading dashState at dispatch time would commit the edit to the replaced source.
   const run = importChain.then(async () => {
+    // The write lands here, after earlier queued ops; re-check running: a provision
+    // that started since the request passed its own checks must not see this write.
+    if (running) throw Object.assign(new Error('provision already running'), { status: 409 })
     editing = true
     try {
       return await work()

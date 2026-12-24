@@ -10951,11 +10951,11 @@ exit 0
 
   {
     // Provision vs queued ops: an import and a file edit queued before POST /provision
-    // must not change what the provision records. The worker serializes import,
-    // snapshot, edit in dispatch order, so the copied bytes hold the import commit and
-    // the edit lands while the scripts run. provision.sha, --commit and provisionedSha
-    // must name the import commit, and /health must then still report pending for the
-    // edit commit: the board keeps seeing that a provision is needed for what is stored.
+    // must never run mid-provision. The provision refuses with 409 while an import or a
+    // file write is queued or running; the queued ops settle first, and the provision
+    // that follows copies the settled state: provision.sha names the head the snapshot
+    // copied, that head is the stored edit commit, and /health then reports pending
+    // false — what is stored is provisioned.
     const provShaCfg = join(tmp, 'server-config-prov-sha.json');
     writeFileSync(provShaCfg, JSON.stringify({ apiKey: null }));
     // Own fixture: bare upstream behind a GH_BASE rewrite, seeded with a valid data layout.
@@ -10977,51 +10977,96 @@ exit 0
     mkdirSync(join(provShaGh, 'demo3'), { recursive: true });
     assert.equal(git(['init', '-q', '--bare', '-b', 'main', provShaBare]).status, 0);
     assert.equal(git(['-C', provShaSeed, 'push', '-q', provShaBare, 'main']).status, 0);
-    // Own script gate: the provision's first script spins until the queued edit has
-    // landed, so the read order import -> snapshot -> edit -> provision's final reads
-    // is exact and never depends on script wall time.
-    const provShaGate = join(tmp, 'prov-sha-script-gate');
+    // The worker delay holds the queued import and edit in flight while POST /provision
+    // arrives, so the refusal is exact and never depends on script wall time.
     const provShaSrv = spawnServer(['--port', '0', '--config', provShaCfg, '--db', join(tmp, 'state-prov-sha.db')], {
       ...testServerEnv,
       ALATE_TEST_WORKER_DELAY_MS: '400',
       ALATE_TEST_GH_BASE: pathToFileURL(provShaGh).href,
-      ALATE_TEST_SCRIPT_GATE: provShaGate,
     });
     try {
       const { apiKey: provShaKey, base: provShaBase } = await awaitStartup(provShaSrv);
       const provShaAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${provShaKey}` };
       let r = await fetch(new URL(`${provShaBase}/api/import`), { method: 'POST', headers: provShaAuth, body: JSON.stringify({ source: 'https://github.com/demo3/data', kind: 'repo' }) });
       assert.equal(r.status, 200, JSON.stringify(await r.json()));
-      const copiedSha = (await (await fetch(new URL('/api/state', provShaBase))).json()).source.importedSha;
-      assert.match(copiedSha, /^[0-9a-f]{40}$/);
       const notes = await (await fetch(new URL('/api/file?path=notes.md', provShaBase))).json();
-      // The import holds the worker while both callers queue: the edit behind the import,
-      // the provision's snapshot behind the import and ahead of the edit.
+      // The import and the edit hold importChain while POST /provision arrives: the
+      // provision must refuse, never interleave its snapshot and scripts with them.
       const importP = fetch(new URL(`${provShaBase}/api/import`), { method: 'POST', headers: provShaAuth, body: JSON.stringify({ source: 'https://github.com/demo3/data', kind: 'repo' }) });
       const editP = fetch(new URL('/api/file', provShaBase), { method: 'PUT', headers: provShaAuth, body: JSON.stringify({ path: 'notes.md', content: '---\ndescription: queued notes\n---\n\nqueued edit\n', base: notes.hash, message: 'test: edit queued before provision' }) });
-      writeFileSync(provShaGate, '');
       const provP = fetch(new URL('/provision', provShaBase), { method: 'POST', headers: provShaAuth, body: '{}' });
+      const provText = await (await provP).text();
+      assert.equal(JSON.parse(provText).error, 'import or file write in progress', `the provision must refuse while an import or a file write is queued: ${provText}`);
       const editRes = await editP;
       const editText = await editRes.text();
-      assert.equal(editRes.status, 200, `the queued edit must land during the provision: ${editText}`);
+      assert.equal(editRes.status, 200, `the queued edit settles after the refused provision: ${editText}`);
       const edit = JSON.parse(editText);
       assert.equal(edit.pushed, true, 'the queued edit reached the bare upstream');
-      // The edit settled while the provision's first script spins on the gate; release it.
-      rmSync(provShaGate, { force: true });
-      const provRes = await provP;
-      assert.equal(provRes.status, 200, 'the provision answered after the released scripts ran');
-      const provBody = await provRes.json();
-      assert.equal(provBody.ok, true, `the provision scripts must succeed: ${JSON.stringify((provBody.results ?? []).map(r => ({ script: r.script, code: r.code, output: (r.output ?? '').slice(0, 300) })))}`);
       const importRes = await importP;
       assert.equal(importRes.status, 200, 'the import that queued first settled');
       const state = await (await fetch(new URL('/api/state', provShaBase))).json();
       assert.equal(state.source.importedSha, edit.commit, 'the stored source holds the edit commit');
-      assert.match(state.provision.sha, /^[0-9a-f]{40}$/);
-      assert.equal(state.provision.sha, copiedSha, 'provision.sha names the commit the snapshot copied, not the one stored last');
-      assert.notEqual(state.provision.sha, edit.commit);
       const health = await (await fetch(new URL('/health', provShaBase))).json();
       assert.equal(health.pending, true, 'the stored edit commit still needs a provision');
+      // The provision that now runs copies the settled head: provision.sha names the
+      // commit the snapshot copied, and what is stored is provisioned.
+      const provRes = await fetch(new URL('/provision', provShaBase), { method: 'POST', headers: provShaAuth, body: '{}' });
+      const provBodyText = await provRes.text();
+      assert.equal(provRes.status, 200, `the provision answers once the source is quiet: ${provBodyText}`);
+      const provBody = JSON.parse(provBodyText);
+      assert.equal(provBody.ok, true, `the provision scripts must succeed: ${JSON.stringify((provBody.results ?? []).map(r => ({ script: r.script, code: r.code, output: (r.output ?? '').slice(0, 300) })))}`);
+      const after = await (await fetch(new URL('/api/state', provShaBase))).json();
+      assert.match(after.provision.sha, /^[0-9a-f]{40}$/);
+      assert.equal(after.provision.sha, edit.commit, 'provision.sha names the commit the snapshot copied, the settled head');
+      const healthAfter = await (await fetch(new URL('/health', provShaBase))).json();
+      assert.equal(healthAfter.pending, false, 'the settled head is provisioned');
     } finally { await stopServer(provShaSrv); }
+  }
+
+  {
+    // ALAT-322 race: a provision that arrives while a file edit is queued or running
+    // must never see the edit's write land mid-run ("one file edit at a time, and never
+    // during a provision"). The worker delay holds the edit open; the provision that
+    // arrives 0.2 s into it answers at once, so the edit's write lands only after
+    // /provision returned. Samples of /health and the source tree while both requests
+    // are in flight must never hold running:true with the edited file on disk.
+    const raceCfg = join(tmp, 'server-config-prov-edit-race.json');
+    writeFileSync(raceCfg, JSON.stringify({ apiKey: null }));
+    const raceSrc = join(tmp, 'prov-edit-race-src');
+    mkdirSync(raceSrc, { recursive: true });
+    writeFileSync(join(raceSrc, 'seed.md'), '---\ndescription: race seed\n---\n\nrace seed\n');
+    const raceSrv = spawnServer(['--port', '0', '--config', raceCfg, '--db', join(tmp, 'state-prov-edit-race.db')], { ...testServerEnv, ALATE_TEST_WORKER_DELAY_MS: '1500' });
+    try {
+      const { apiKey: raceKey, base: raceBase } = await awaitStartup(raceSrv);
+      const raceAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${raceKey}` };
+      const raceGet = async route => fetch(new URL(route, raceBase), { headers: { Authorization: `Bearer ${raceKey}` } });
+      let r = await fetch(new URL(`${raceBase}/api/import`), { method: 'POST', headers: raceAuth, body: JSON.stringify({ source: raceSrc }) });
+      assert.equal(r.status, 200, JSON.stringify(await r.json()));
+      const raceState = await (await raceGet('/api/state')).json();
+      assert.equal(raceState.source.name, raceSrc, 'the path source is the race fixture dir');
+      const editedFile = join(raceSrc, 'NEW.md');
+      // Fire the edit, then the provision 0.2 s into it.
+      const putP = fetch(new URL('/api/file', raceBase), { method: 'PUT', headers: raceAuth, body: JSON.stringify({ path: 'NEW.md', base: null, content: 'mid-provision probe\n', message: 'test: edit vs provision race' }) });
+      await new Promise(resolve => setTimeout(resolve, 200));
+      const provP = fetch(new URL('/provision', raceBase), { method: 'POST', headers: raceAuth, body: '{}' });
+      // Sample /health and the source tree until both requests settle.
+      const samples = [];
+      let putDone = false, provDone = false;
+      putP.then(() => { putDone = true; }, () => { putDone = true; });
+      provP.then(() => { provDone = true; }, () => { provDone = true; });
+      while (!(putDone && provDone)) {
+        samples.push([(await (await raceGet('/health')).json()).running, existsSync(editedFile)]);
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      const putRes = await putP;
+      const putText = await putRes.text();
+      assert.ok(putRes.status === 200 || putRes.status === 409, `the edit answers 200 or 409: ${putRes.status} ${putText}`);
+      if (putRes.status === 200) assert.equal(existsSync(editedFile), true, 'a 200 edit landed its file');
+      assert.ok(!samples.some(([runningFlag, exists]) => runningFlag && exists), `the write must never land while /health reports running:true: ${JSON.stringify(samples)}`);
+      const provRes = await provP;
+      const provText = await provRes.text();
+      assert.ok(provRes.status === 409 || provRes.status === 200, `the provision answers 409 or 200: ${provRes.status} ${provText}`);
+    } finally { await stopServer(raceSrv); }
   }
 
   {
@@ -11222,13 +11267,16 @@ exit 0
         r = await provP;
         assert.equal(r.status, 200);
         assert.equal((await r.json()).results.length, 3);
-        // The next provision is requested before the queued import answers: it must still
-        // copy the imported commit C, never provision the old commit B again.
+        // A provision requested while the queued import still holds the source refuses:
+        // the op settles first, and the provision that follows copies the imported
+        // commit C, never the old commit B again.
         const prov2P = rjPost('/provision', {});
         r = await impP;
         assert.equal(r.status, 200, 'the queued import succeeds after the provision');
         assert.equal((await r.json()).state.source.importedSha, shaC);
-        r = await prov2P;
+        const prov2Text = await (await prov2P).text();
+        assert.equal(JSON.parse(prov2Text).error, 'import or file write in progress', `the provision refuses while the queued import holds the source: ${prov2Text}`);
+        r = await rjPost('/provision', {});
         assert.equal(r.status, 200);
         assert.equal((await r.json()).results.length, 3);
         state = await rjGet('/api/state');
