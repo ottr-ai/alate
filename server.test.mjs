@@ -9556,6 +9556,182 @@ exit 0
     }
   }
 
+  // Dashboard check: a checklist tick repaints the commit bar (web/app.js) ====
+  // A clean bundle list file starts with Commit and push and Discard changes disabled.
+  // The Checklist tab builds one checkbox per snapshot item; a tick edits the same draft
+  // text as the Text tab, so the paint that unlocks the buttons and marks the index entry
+  // unsaved must fire without a Text-tab visit (ALAT-324).
+  {
+    const globals324 = ['document', 'window', 'Node', 'navigator', 'matchMedia', 'localStorage', 'location', 'setInterval', 'fetch', 'requestAnimationFrame'];
+    const saved324 = Object.fromEntries(globals324.map((g) => [g, Object.getOwnPropertyDescriptor(globalThis, g)]));
+    class StubNode324 {}
+    class StubText324 extends StubNode324 {
+      constructor(text) { super(); this.text = text; }
+      get textContent() { return this.text; }
+    }
+    class StubEl324 extends StubNode324 {
+      constructor(tag) {
+        super();
+        this.tag = tag;
+        this.children = [];
+        this.attrs = {};
+        this.dataset = {};
+        this.style = { setProperty() {} };
+        this.hidden = false;
+        this.scrollTop = 0;
+        this.isConnected = true;
+        this.listeners = {};
+        this._text = null;
+        this._disabled = false;
+        this.disabledFlips = [];
+      }
+      get textContent() { return this._text != null ? this._text : this.children.map((c) => c.textContent).join(''); }
+      set textContent(v) { this._text = String(v); this.children.length = 0; }
+      get className() { return this.attrs.class || ''; }
+      set className(v) { this.attrs.class = v; }
+      // A real classList over attrs.class, so the index dirty marker can be asserted.
+      get classList() {
+        if (!this._classList) {
+          const el = this;
+          const read = () => new Set(String(el.attrs.class || '').split(' ').filter(Boolean));
+          const write = (set) => { el.attrs.class = [...set].join(' '); };
+          this._classList = {
+            toggle(c, on) { const s = read(); if (on === undefined) on = !s.has(c); if (on) s.add(c); else s.delete(c); write(s); },
+            add(...cs) { const s = read(); for (const c of cs) s.add(c); write(s); },
+            remove(...cs) { const s = read(); for (const c of cs) s.delete(c); write(s); },
+            contains(c) { return read().has(c); },
+          };
+        }
+        return this._classList;
+      }
+      get disabled() { return this._disabled; }
+      set disabled(v) { this._disabled = v === true; this.disabledFlips.push(this._disabled); }
+      get value() { return this.attrs.value || ''; }
+      set value(v) { this.attrs.value = String(v); }
+      get firstChild() { return this.children[0]; }
+      get open() { return this.attrs.open !== undefined; }
+      set open(v) { if (v) this.attrs.open = ''; else delete this.attrs.open; }
+      get title() { return this.attrs.title || ''; }
+      set title(v) { this.attrs.title = v; }
+      setAttribute(k, v) { this.attrs[k] = String(v); }
+      getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+      removeAttribute(k) { delete this.attrs[k]; }
+      append(...kids) { for (const k of kids) if (k != null && k !== false) this.children.push(k); }
+      addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+      fire(type, ev) { for (const fn of this.listeners[type] || []) fn(ev || { preventDefault() {} }); }
+      querySelector() { return new StubEl324('span'); }
+      querySelectorAll() { return []; }
+      focus() {}
+      remove() {}
+    }
+    const ids324 = new Map();
+    const document324 = {
+      documentElement: new StubEl324('html'),
+      body: new StubEl324('body'),
+      createElement: (tag) => new StubEl324(tag),
+      createTextNode: (t) => new StubText324(String(t)),
+      createDocumentFragment: () => new StubEl324('#fragment'),
+      getElementById: (id) => {
+        if (!ids324.has(id)) ids324.set(id, new StubEl324('div'));
+        return ids324.get(id);
+      },
+    };
+    const sha324 = 'c'.repeat(64);
+    const now324 = new Date().toISOString();
+    const state324 = {
+      source: { kind: 'repo', name: 'demo/data', ref: 'main', importedSha: sha324, importedAt: now324 },
+      updates: { updates: [], checkedAt: now324 },
+      inventory: {
+        rules: [], warnings: [],
+        user: { configFiles: [], others: [], extensions: [],
+          skills: [
+            { path: 'user/omp/agent/skills/shared/SKILL.md', name: 'shared', description: 'Installs everywhere.', origin: 'https://github.com/demo/shared', bundles: ['core'], shelf: false },
+            { path: 'user/omp/agent/skills/bundled/SKILL.md', name: 'bundled', description: 'Bundle-only skill.', origin: 'https://github.com/demo/bundled', bundles: [], shelf: false },
+          ],
+          plugins: [],
+        },
+        bundles: [{ name: 'core', files: ['skills.txt'], skills: ['shared'], plugins: [], items: { apt: [], tools: [], env: [], requirements: [] } }],
+        projects: { contextFiles: [], named: [] },
+      },
+    };
+    const files324 = [{ path: 'bundles/core/skills.txt', bytes: 8 }];
+    const fetch324 = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/state')) return { ok: true, status: 200, json: async () => state324 };
+      if (u.includes('/api/files')) return { ok: true, status: 200, json: async () => ({ files: files324 }) };
+      if (u.includes('/api/file?path=')) {
+        const p = decodeURIComponent(u.split('path=')[1]);
+        return p === 'bundles/core/skills.txt'
+          ? { ok: true, status: 200, json: async () => ({ hash: 'f'.repeat(64), content: 'shared\n', binary: false, bytes: 8 }) }
+          : { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+      }
+      return { ok: true, status: 200, json: async () => null };
+    };
+    try {
+    const setGlobal324 = (name, value) => {
+      try { globalThis[name] = value; } catch { Object.defineProperty(globalThis, name, { value, configurable: true, writable: true }); }
+    };
+    for (const [k, v] of Object.entries({
+      document: document324,
+      window: { addEventListener() {} },
+      Node: StubNode324,
+      navigator: {},
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      localStorage: { getItem: () => null, setItem() {} },
+      location: { hash: '#/file/bundles/core/skills.txt' },
+      setInterval: () => 0,
+      fetch: fetch324,
+      requestAnimationFrame: (fn) => setTimeout(() => fn(0), 0),
+    })) setGlobal324(k, v);
+      await import('./web/app.js?alat324check');
+      const galley324 = document324.getElementById('galley');
+      const flat324 = (el, out = []) => { out.push(el); for (const c of el.children || []) flat324(c, out); return out; };
+      const settle324 = async (cond) => {
+        for (let i = 0; i < 500 && !cond(); i++) await new Promise((r) => setTimeout(r, 10));
+        return cond();
+      };
+      const press324 = () => flat324(galley324).find((e) => e.attrs && e.attrs['aria-label'] === 'Commit');
+      assert.ok(await settle324(() => press324()), 'the file editor mounted over /api/file');
+      const commit324 = flat324(press324()).find((e) => e.tag === 'button' && e.textContent === 'Commit and push');
+      const discard324 = flat324(press324()).find((e) => e.tag === 'button' && e.textContent === 'Discard changes');
+      assert.ok(commit324 && discard324, 'the commit bar carries both buttons');
+      assert.equal(commit324.disabled, true, 'a clean list file starts with Commit and push disabled');
+      assert.equal(discard324.disabled, true, 'a clean list file starts with Discard changes disabled');
+      // The index entry for the open file exists while the page is still clean, so the
+      // paint after the tick can reach it through updateDirtyMarker.
+      const tree324 = document324.getElementById('tree');
+      const anchor324 = flat324(tree324).find((e) => e.tag === 'a' && e.attrs['aria-current'] === 'page');
+      assert.ok(anchor324 && anchor324.attrs.title === 'bundles/core/skills.txt', 'the index marks the open file');
+      tree324.querySelector = () => anchor324;
+      assert.ok(!anchor324.classList.contains('dirty'), 'the index entry starts clean');
+
+      const tabs324 = flat324(galley324).find((e) => e.attrs && e.attrs['aria-label'] === 'View');
+      const tList324 = tabs324.children.find((e) => e.textContent === 'Checklist');
+      tList324.fire('click');
+      const pane324 = flat324(galley324).find((e) => e.attrs && String(e.attrs.class || '').split(' ').includes('checklist-pane'));
+      const rows324 = flat324(pane324).filter((e) => e.tag === 'label');
+      assert.equal(rows324.length, 2, 'the checklist shows one checkbox per snapshot item');
+      const bundled324 = rows324.find((l) => l.children[1] && l.children[1].textContent === 'bundled');
+      assert.ok(bundled324, 'the unticked snapshot item has its row');
+      const cb324 = bundled324.children[0];
+      assert.equal(cb324.attrs.checked, undefined, 'the bundled row starts unticked');
+      cb324.checked = true;
+      cb324.fire('change');
+      assert.ok(await settle324(() => commit324.disabled === false), 'the tick unlocks Commit and push');
+      assert.equal(discard324.disabled, false, 'the tick unlocks Discard changes');
+      const count324 = flat324(galley324).find((e) => e.attrs && e.attrs.class === 'note');
+      assert.ok(count324.textContent.startsWith('2 of 2'), 'the count line counts the ticked name');
+      assert.ok(anchor324.classList.contains('dirty'), 'the tick marks the index entry unsaved');
+      const marker324 = anchor324.children.find((e) => e.attrs && e.attrs.class === 'visually-hidden');
+      assert.ok(marker324 && marker324.textContent === ' (unsaved)', 'the index entry carries the unsaved note');
+    } finally {
+      for (const [g, d] of Object.entries(saved324)) {
+        if (d) Object.defineProperty(globalThis, g, d);
+        else delete globalThis[g];
+      }
+    }
+  }
+
   // ---- Worker-thread isolation (OTTR-807): imports, provision snapshots and their
   // cleanup run in lib/server-worker.mjs, so GET /health keeps answering while they run. ----
   // Endpoint stubs that refuse fast, so the boot-time update check never leaves loopback

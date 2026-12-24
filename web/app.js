@@ -1025,7 +1025,7 @@ function mountEditor(path, d) {
       list.textContent = '';
       for (const it of [...known, ...extra].sort((a, b) => a.name.localeCompare(b.name))) {
         const cb = h('input', { type: 'checkbox', checked: names.has(it.name) });
-        cb.addEventListener('change', () => { d.text = setListName(d.text, it.name, cb.checked); textarea.value = d.text; setCount(); });
+        cb.addEventListener('change', () => { d.text = setListName(d.text, it.name, cb.checked); textarea.value = d.text; setCount(); schedulePaint(); });
         list.append(h('li', null, h('label', null, cb, h('span', { class: 'name', text: it.name }), it.desc ? h('span', { class: 'desc', text: it.desc }) : null)));
       }
       setCount();
