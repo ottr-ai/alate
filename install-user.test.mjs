@@ -360,7 +360,14 @@ try {
       for (const [name] of malformedSkills) {
         assert.ok(result.stdout.includes(`user/${malformedRel(name)}`), `the run reports ${name}: ${result.stdout}`);
         assert.ok(result.stdout.includes('rejected:'), `the report carries the rule and position for ${name}: ${result.stdout}`);
+        if (name === 'missing-entrypoint') {
+          // The entrypoint is missing, so statSync's regular-file guard never runs: the rule
+          // must carry the real errno (assertSourceInside's realpath ENOENT), never the cast
+          // text the d30e737 interpolation bug printed.
+          assert.ok(result.stdout.includes('cannot read SKILL.md (ENOENT'), `the unreadable SKILL.md rule carries the real errno: ${result.stdout}`);
+        }
       }
+      assert.doesNotMatch(result.stdout, /\*\/ \(err\)/, 'no JSDoc cast text leaks into an item rule');
       for (const value of ['Private body sentinel.', 'Prefix sentinel.', 'Comment sentinel.', 'bad_name', 'café']) {
         assert.ok(!result.stdout.includes(value) && !result.stderr.includes(value), 'diagnostics do not print field or body text');
       }
@@ -545,6 +552,8 @@ try {
   r = run(['--data', data, '--skip-plugins']);
   assert.equal(r.status, 1, 'an unreadable record never licenses an overwrite');
   assert.match(r.stderr, /Ignoring unreadable/);
+  assert.match(r.stderr, /Ignoring unreadable .+ \([A-Z]/, 'the unreadable-record warning carries the real parse error, not the cast text');
+  assert.doesNotMatch(r.stderr, /\*\/ \(err\)/, 'no JSDoc cast text leaks into the warning');
   assert.equal(got(mine), skillText('mine', '# mine, v3\n'));
   r = run(['--data', data, '--force', '--skip-plugins']);
   assert.equal(r.status, 0, r.stderr);
@@ -5607,6 +5616,46 @@ exit 0
       assert.ok(!existsSync(join(realpathSync(join(fHome, '.alate', 'current')), '.omp/agent/skills/forged')), 'the turn-edited skill is absent from the new layer');
     }
     writeStub(0);
+  }
+
+  // The vendored shipped tree drives two more message paths, the per-skill SKILL.md read and
+  // the missing-tree refusal; both must carry the real errno, never the JSDoc cast text
+  // (d30e737). Each section repairs its sandbox rename in finally.
+  {
+    const mdData = join(tmp, 'data-shipped-md');
+    const mdHome = join(tmp, 'home-shipped-md');
+    mkdirSync(join(mdData, 'user/omp/agent'), { recursive: true });
+    writeFileSync(join(mdData, 'user/omp/agent/config.yml'), 'modelRoles:\n  default: zai/glm\n');
+    const retroMd = join(shippedSkillsRoot, 'retro', 'SKILL.md');
+    const backup = `${retroMd}.unreadable-bak`;
+    renameSync(retroMd, backup);
+    try {
+      const r = run(['--data', mdData, '--skip-plugins'], mdHome);
+      assert.equal(r.status, 1, 'a shipped skill without a readable SKILL.md fails the run');
+      assert.ok(r.stdout.includes('user/agents/skills/retro'), `the run reports the rejected shipped skill: ${r.stdout}`);
+      assert.ok(r.stdout.includes('cannot read SKILL.md (ENOENT'), `the shipped-skill rule carries the real errno: ${r.stdout}`);
+      assert.doesNotMatch(r.stdout, /\*\/ \(err\)/, 'no JSDoc cast text leaks into a shipped-skill rule');
+    } finally {
+      renameSync(backup, retroMd);
+    }
+  }
+  {
+    const rfData = join(tmp, 'data-shipped-missing');
+    const rfHome = join(tmp, 'home-shipped-missing');
+    mkdirSync(join(rfData, 'user/omp/agent'), { recursive: true });
+    writeFileSync(join(rfData, 'user/omp/agent/config.yml'), 'modelRoles:\n  default: zai/glm\n');
+    const skillsDir = join(scriptDir, 'shipped', 'ottr', '.agents', 'skills');
+    const backup = `${skillsDir}.missing-bak`;
+    renameSync(skillsDir, backup);
+    try {
+      const r = run(['--data', rfData, '--skip-plugins'], rfHome);
+      assert.equal(r.status, 1, 'a missing vendored shipped tree refuses the run');
+      assert.match(r.stderr, /refusing to install: the vendored shipped skills tree/);
+      assert.ok(r.stderr.includes('(ENOENT'), `the refusal carries the real errno: ${r.stderr}`);
+      assert.doesNotMatch(r.stderr, /\*\/ \(err\)/, 'no JSDoc cast text leaks into the refusal');
+    } finally {
+      renameSync(backup, skillsDir);
+    }
   }
 
   console.log('install-user.mjs ok');

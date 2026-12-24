@@ -1415,7 +1415,7 @@ try {
       if (!statSync(entrypoint).isFile()) throw new Error('SKILL.md must be a regular file');
       text = readFileSync(entrypoint, 'utf8');
     } catch (err) {
-      problems.push(`${label}: cannot read SKILL.md (/** @type {Error} */ (err).message)`);
+      problems.push(`${label}: cannot read SKILL.md (${/** @type {Error} */ (err).message})`);
     }
     if (text !== undefined) problems.push(...skillProblems(label, text));
     if (problems.length) {
@@ -1635,7 +1635,7 @@ try {
     try {
       last = JSON.parse(lastBytes.toString('utf8'));
     } catch (err) {
-      console.error(`Ignoring unreadable ${lastManifest} (/** @type {Error} */ (err).message): every file that differs from the snapshot counts as changed here.`);
+      console.error(`Ignoring unreadable ${lastManifest} (${/** @type {Error} */ (err).message}): every file that differs from the snapshot counts as changed here.`);
     }
   }
   // The machine file's fingerprint, the same comparison the install plan uses: config.yml's
@@ -2126,7 +2126,7 @@ try {
   try {
     shippedList = shippedSkills(toolRoot);
   } catch (err) {
-    throw new Error(`refusing to install: the vendored shipped skills tree ${SHIPPED_TREE}/${SHIPPED_SKILLS_DIR} is missing or unreadable (/** @type {Error} */ (err).message); a run without it would delete the shipped skills already in the home`);
+    throw new Error(`refusing to install: the vendored shipped skills tree ${SHIPPED_TREE}/${SHIPPED_SKILLS_DIR} is missing or unreadable (${/** @type {Error} */ (err).message}); a run without it would delete the shipped skills already in the home`);
   }
   if (!shippedList.length) {
     notes.push(`shipped skills: the vendored tree ${SHIPPED_TREE}/${SHIPPED_SKILLS_DIR} holds no skill folders; nothing shipped installs`);
@@ -2145,7 +2145,7 @@ try {
       if (!statSync(entrypoint).isFile()) throw new Error('SKILL.md must be a regular file');
       text = readFileSync(entrypoint, 'utf8');
     } catch (err) {
-      problems.push(`${label}: cannot read SKILL.md (/** @type {Error} */ (err).message)`);
+      problems.push(`${label}: cannot read SKILL.md (${/** @type {Error} */ (err).message})`);
     }
     if (text !== undefined) problems.push(...skillProblems(label, text));
     if (problems.length) {

@@ -280,7 +280,7 @@ const vendoredShipped = () => {
   try {
     shippedDirs = new Map(shippedSkills(toolRoot).map(s => [s.name, s.dir]));
   } catch (err) {
-    shippedProblem = `~/.${SHIPPED_SKILLS_DIR}: the vendored shipped skills tree is missing or unreadable (/** @type {Error} */ (err).message); copying .agents/skills back would capture the shipped skills into the data repo, and a provision with upstreams.json would then delete them from the home`;
+    shippedProblem = `~/.${SHIPPED_SKILLS_DIR}: the vendored shipped skills tree is missing or unreadable (${/** @type {Error} */ (err).message}); copying .agents/skills back would capture the shipped skills into the data repo, and a provision with upstreams.json would then delete them from the home`;
   }
   return shippedDirs;
 };

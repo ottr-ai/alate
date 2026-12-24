@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
-import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1330,6 +1330,28 @@ try {
     r3 = bRun();
     assert.equal(r3.status, 0, r3.stderr);
     assert.equal(readFileSync(bState, 'utf8'), 'not json', 'a corrupt baseline file is left as-is');
+  }
+
+  // An unreadable vendored shipped tree must refuse the capture with the real errno, never
+  // the JSDoc cast text (d30e737). The isolated home and data keep the shared fixture home
+  // untouched for the sections above, and the sandbox rename repairs itself in finally.
+  {
+    const skillsDir = join(repo, 'shipped', 'ottr', '.agents', 'skills');
+    const backup = `${skillsDir}.missing-bak`;
+    const probeHome = join(tmp, 'home-shipped-missing');
+    const probeData = join(tmp, 'data-shipped-missing');
+    mkdirSync(join(probeHome, '.agents/skills/probe'), { recursive: true });
+    writeFileSync(join(probeHome, '.agents/skills/probe/SKILL.md'), skillText('probe'));
+    mkdirSync(probeData, { recursive: true });
+    renameSync(skillsDir, backup);
+    try {
+      const r = spawnSync(process.execPath, [join(repo, 'sync-user.mjs'), '--home', probeHome, '--data', probeData], { encoding: 'utf8' });
+      assert.equal(r.status, 1, 'an unreadable vendored shipped tree refuses the capture');
+      assert.match(r.stderr, /the vendored shipped skills tree is missing or unreadable \(ENOENT/);
+      assert.doesNotMatch(r.stderr, /\*\/ \(err\)/, 'no JSDoc cast text leaks into the capture refusal');
+    } finally {
+      renameSync(backup, skillsDir);
+    }
   }
 
   console.log('sync-user.mjs ok');

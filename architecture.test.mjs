@@ -71,6 +71,100 @@ const absent = p => assert(!existsSync(p), `must not exist: ${p}`);
 const present = p => assert(existsSync(p), `must exist: ${p}`);
 const sameBytes = (a, b, what) => assert(Buffer.compare(bytes(a), bytes(b)) === 0, `${what}: bytes differ`);
 
+// ---- static guard: no JSDoc cast sits in template-literal text ---------------------------
+// d30e737 replaced the `${err.message}` interpolation with a bare cast, so five refusal and
+// warning messages printed the cast text where the errno belonged. The scanner walks each
+// source file once and tracks template literals, their interpolations, comments, strings,
+// and regexes; a cast sequence in template text renders literally, so the file is refused.
+// The interpolation form and the plain-code cast stay legal.
+/** @param {string} source @returns {number[]} offsets of JSDoc casts inside template text */
+const templateTextCasts = source => {
+  /** @type {number[]} */
+  const hits = [];
+  // 'tpl' = template text, 'expr' = code inside an interpolation; empty = plain code.
+  /** @type {Array<'tpl' | 'expr'>} */
+  const stack = [];
+  const keywordBefore = i =>
+    /(?:^|[^$\w])(?:return|typeof|instanceof|in|of|new|delete|void|case|do|else|yield|await|throw)$/.test(source.slice(0, i).trimEnd());
+  // True when a value can sit before the slash, so the slash is division, not a regex.
+  const valueBefore = i => {
+    let j = i - 1;
+    while (j >= 0 && /\s/.test(source[j])) j--;
+    if (j < 0 || keywordBefore(j + 1)) return false;
+    return !/[(,=:[!&|?{};+*/%<>~^-]/.test(source[j]);
+  };
+  for (let i = 0; i < source.length; i++) {
+    if (stack[stack.length - 1] === 'tpl') {
+      const c = source[i];
+      if (c === '\\') { i++; continue; }
+      if (c === '`') { stack.pop(); continue; }
+      if (c === '$' && source[i + 1] === '{') { stack.push('expr'); i++; continue; }
+      if (source.startsWith('(/** @type', i)) hits.push(i);
+      continue;
+    }
+    const c = source[i];
+    if (c === '/' && source[i + 1] === '/') { while (i < source.length && source[i] !== '\n') i++; continue; }
+    if (c === '/' && source[i + 1] === '*') {
+      i += 2;
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i++;
+      continue;
+    }
+    if (c === '\'' || c === '"') {
+      i++;
+      while (i < source.length && source[i] !== c && source[i] !== '\n') { if (source[i] === '\\') i++; i++; }
+      continue;
+    }
+    if (c === '`') { stack.push('tpl'); continue; }
+    if (c === '/') {
+      // Regex literal or division: a regex starts where no value can sit before the slash.
+      if (valueBefore(i)) continue;
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < source.length && source[j] !== '\n') {
+        const r = source[j];
+        if (r === '\\') { j += 2; continue; }
+        if (inClass) { if (r === ']') inClass = false; }
+        else if (r === '[') inClass = true;
+        else if (r === '/') { closed = true; break; }
+        j++;
+      }
+      if (closed) i = j; // the flag letters after the closing slash stay plain code
+      continue;
+    }
+    if (c === '}' && stack[stack.length - 1] === 'expr') stack.pop();
+  }
+  return hits;
+};
+{
+  // The snippets assemble the cast from string pieces, so this file never holds the
+  // sequence inside a template of its own — the walk below scans this file too.
+  const piece = '(' + '/** @type {Error} */ (err).message)';
+  const tick = '`';
+  assert.deepEqual(templateTextCasts(tick + 'x ' + piece + tick), [3], 'the scanner flags a cast in template text');
+  assert.deepEqual(templateTextCasts(tick + 'x ${' + piece + '}' + tick), [], 'the interpolation form stays legal');
+  assert.deepEqual(templateTextCasts('const m = ' + piece + ';'), [], 'a plain-code cast stays legal');
+  assert.deepEqual(templateTextCasts('// `x (cast)`\n'), [], 'a backtick in a comment never toggles template state');
+  assert.deepEqual(templateTextCasts('const s = "`x`";'), [], 'a backtick in a string never toggles template state');
+  assert.deepEqual(templateTextCasts('const r = /a"b/; ' + tick + 'x' + tick), [], 'a quote in a regex never toggles template state');
+  const skipDirs = new Set(['.git', 'node_modules', 'shipped', 'examples', 'docs', '.worktrees', '.stryker-tmp', 'coverage']);
+  /** @type {string[]} */
+  const codeFiles = [];
+  const visit = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (entry.isDirectory()) { if (!skipDirs.has(entry.name)) visit(join(dir, entry.name)); continue; }
+      if (/\.(?:mjs|cjs|js|ts)$/.test(entry.name)) codeFiles.push(join(dir, entry.name));
+    }
+  };
+  visit(TOOL);
+  for (const file of codeFiles) {
+    const hits = templateTextCasts(readFileSync(file, 'utf8'));
+    assert.deepEqual(hits, [], `${file}: a JSDoc cast sits in template text without an interpolation, so the message prints the cast instead of the error; write the cast inside an interpolation`);
+  }
+  console.log(`template-cast guard: ${codeFiles.length} source files scanned`);
+}
+
 // ---- fixture builders ----------------------------------------------------
 
 const ruleMd = desc => `---\n${desc}\n---\nbody text\n`;
