@@ -1,7 +1,7 @@
 // Self-check for sync-projects.mjs: node sync-projects.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -260,6 +260,78 @@ try {
     assert.match(rH.stdout, /refreshed projects\/eta\/AGENTS\.md into .+ \(the snapshot changed elsewhere; the machine copy was unchanged\)/);
     assert.equal(readFileSync(machineH, 'utf8'), '# eta v2 board\n');
     assert.equal(JSON.parse(readFileSync(stateH, 'utf8'))['eta/AGENTS.md'], fpH('# eta v2 board\n'), 'the baseline adopts the clean snapshot');
+  }
+
+  // ALAT-326: a refresh must never write through a hard link. The plan checks the machine
+  // file only with assertSourceInside, a realpath check that passes a multiply-linked file,
+  // and writeFileSync would follow the link into the second name — here a file outside the
+  // workspace, the shape install-projects.mjs refuses with checkDestination before every
+  // destination write. The write-time guard refuses the file, the outside file keeps its
+  // bytes, and the run exits 1 without a refreshed line or a baseline update.
+  {
+    const dataL = join(tmp, 'dataL');
+    const wsL = join(tmp, 'wsL');
+    const outL = join(tmp, 'outL'); // a sibling of the workspace: outside the capture root
+    mkdirSync(join(dataL, 'projects', 'hl'), { recursive: true });
+    mkdirSync(join(wsL, 'hl'), { recursive: true });
+    mkdirSync(outL, { recursive: true });
+    writeFileSync(join(dataL, 'projects/projects.json'), JSON.stringify({ contextFiles: ['AGENTS.md'], projects: { hl: [] } }, null, 2) + '\n');
+    const runL = () => spawnSync(process.execPath, [join(repo, 'sync-projects.mjs'), '--root', wsL, '--data', dataL], { encoding: 'utf8' });
+    const machineL = join(wsL, 'hl', 'AGENTS.md');
+    const outsideL = join(outL, 'outside.md');
+    const snapL = join(dataL, 'projects', 'hl', 'AGENTS.md');
+    const stateL = join(wsL, '.alate', 'captured-projects.json');
+    const fpL = text => fingerprint('hl/AGENTS.md', Buffer.from(text));
+    const v1L = '# hl v1\n';
+    writeFileSync(machineL, v1L);
+    linkSync(machineL, outsideL); // two names, one inode; the second name is outside the workspace
+    mkdirSync(join(wsL, '.alate'), { recursive: true });
+    writeFileSync(stateL, JSON.stringify({ 'hl/AGENTS.md': fpL(v1L) })); // seeded baseline
+    writeFileSync(snapL, '# hl v2 board\n'); // snapshot changed elsewhere -> refresh action
+    const rL = runL();
+    assert.equal(rL.status, 1, `a hard-linked machine file must refuse the refresh: ${rL.stdout}`);
+    assert.match(rL.stderr, /has 2 hard links; refusing to write it/);
+    assert.equal(readFileSync(machineL, 'utf8'), v1L, 'the refused refresh leaves the machine copy alone');
+    assert.equal(readFileSync(outsideL, 'utf8'), v1L, 'the file outside the workspace keeps its bytes');
+    assert.equal(readFileSync(snapL, 'utf8'), '# hl v2 board\n', 'the refusal leaves the snapshot alone');
+    assert.equal(JSON.parse(readFileSync(stateL, 'utf8'))['hl/AGENTS.md'], fpL(v1L), 'a refused refresh leaves the baseline alone');
+    assert.doesNotMatch(rL.stdout, /refreshed/, 'the refused refresh is not counted or logged as one');
+  }
+
+  // ALAT-326: a leaf symlink the plan accepted is refused at the write. The machine copy
+  // was a regular file when the capture seeded the baseline; the swap to a symlink stands
+  // in for a swap that lands after the plan pass (the plan-time checks pass it: statSync
+  // follows it, and the realpath target sits inside the project). Only a write-time guard
+  // can see it; writeFileSync would follow the link, writeFileInside refuses the leaf.
+  {
+    const dataK = join(tmp, 'dataK');
+    const wsK = join(tmp, 'wsK');
+    mkdirSync(join(dataK, 'projects', 'kappa'), { recursive: true });
+    mkdirSync(join(wsK, 'kappa'), { recursive: true });
+    writeFileSync(join(dataK, 'projects/projects.json'), JSON.stringify({ contextFiles: ['AGENTS.md'], projects: { kappa: [] } }, null, 2) + '\n');
+    const runK = () => spawnSync(process.execPath, [join(repo, 'sync-projects.mjs'), '--root', wsK, '--data', dataK], { encoding: 'utf8' });
+    const machineK = join(wsK, 'kappa', 'AGENTS.md');
+    const targetK = join(wsK, 'kappa', 'real-rules.md');
+    const snapK = join(dataK, 'projects', 'kappa', 'AGENTS.md');
+    const stateK = join(wsK, '.alate', 'captured-projects.json');
+    const fpK = text => fingerprint('kappa/AGENTS.md', Buffer.from(text));
+    const v1K = '# kappa v1\n';
+    writeFileSync(machineK, v1K);
+    const rK0 = runK(); // the capture seeds the baseline while the file is still a regular file
+    assert.equal(rK0.status, 0, rK0.stderr);
+    assert.equal(JSON.parse(readFileSync(stateK, 'utf8'))['kappa/AGENTS.md'], fpK(v1K), 'the first capture records its baseline');
+    writeFileSync(targetK, v1K);
+    rmSync(machineK);
+    symlinkSync(targetK, machineK); // swapped in after the plan pass: same name, not a regular file
+    writeFileSync(snapK, '# kappa v2 board\n');
+    const rK = runK();
+    assert.equal(rK.status, 1, `a swapped-in symlink must refuse the refresh: ${rK.stdout}`);
+    assert.match(rK.stderr, /exists and is not a regular file/);
+    assert.equal(readFileSync(machineK, 'utf8'), v1K, 'the read through the refused link still sees the old bytes');
+    assert.equal(readFileSync(targetK, 'utf8'), v1K, 'the link target keeps its bytes');
+    assert.equal(readFileSync(snapK, 'utf8'), '# kappa v2 board\n', 'the refusal leaves the snapshot alone');
+    assert.equal(JSON.parse(readFileSync(stateK, 'utf8'))['kappa/AGENTS.md'], fpK(v1K), 'a refused refresh leaves the baseline alone');
+    assert.doesNotMatch(rK.stdout, /refreshed/, 'the refused refresh is not counted or logged as one');
   }
 
   // Canonical capture (specs/canonical-form.md): CRLF machine text lands as LF in the data
