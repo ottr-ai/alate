@@ -1297,6 +1297,77 @@ try {
     assert.equal(res.status, 421, 'malformed Host header is refused');
   }
 
+  // 2g. A key-free loopback path import must not read the server's own config or database
+  // directory into the snapshot (ALAT-319): a path import stores every regular file under
+  // the source in the snapshot db, and GET /api/file serves stored bytes key-free on a
+  // loopback bind, so an import whose source is or contains the config or db directory
+  // hands the provision key and the stored token to every local process. The import
+  // refuses, and no later key-free read returns the key.
+  {
+    const leakParent = mkdtempSync(join(tmp, 'leak-parent-'));
+    const leakDir = join(leakParent, 'conf');
+    mkdirSync(leakDir, { recursive: true });
+    const leakKey = 'alat319-leak-key-7f4a2c9e1b8d5a3f6c0e2d4b9a7f5c3e';
+    const leakToken = 'alat319-leak-token-5d3c1b9a7e4f2c8d6a3b9c1e7f4d2a8';
+    writeFileSync(join(leakDir, 'server-config.json'), JSON.stringify({ apiKey: leakKey, token: leakToken }));
+    mkdirSync(join(leakDir, 'sub'), { recursive: true });
+    writeFileSync(join(leakDir, 'sub', 'note.md'), 'a file under the config directory\n');
+    const pLeak = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(leakDir, 'server-config.json'), '--db', join(leakParent, 'state-leak.db'), '--interval', '100000']);
+    try {
+      const leakBase = await new Promise((resolve, reject) => {
+        let buf = '';
+        pLeak.stdout.on('data', chunk => {
+          buf += chunk;
+          const l = /alate server on (http:\/\/\S+)\n/.exec(buf);
+          if (l) resolve(l[1]);
+        });
+        pLeak.once('exit', code => reject(new Error(`leak server exited early (${code}): ${buf.slice(-300)}`)));
+        setTimeout(() => reject(new Error(`leak server did not start: ${buf.slice(-300)}`)), 10_000).unref();
+      });
+      const kfPost = (path, bodyObj) => fetch(new URL(path, leakBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: leakBase }, body: JSON.stringify(bodyObj) });
+      const kfGet = path => fetch(new URL(path, leakBase));
+      // The URL ends its line at every import call: zero-deps.test.mjs reads `import'`
+      // plus a later quote on one line as a module specifier.
+      const importBody = src => ({ source: src, kind: 'path' });
+      const label = src => src === leakDir ? 'the config directory' : 'a parent of it';
+      for (const source of [leakDir, leakParent]) {
+        const res = await kfPost('/api/import',
+          importBody(source));
+        const text = await res.text();
+        assert.ok(res.status >= 400, `a key-free path import over ${label(source)} is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.ok(!text.includes(leakKey), `the ${label(source)} refusal never echoes the apiKey value`);
+        // Each stored-bytes route stays clean: the refused import stored nothing.
+        const fileRes = await kfGet('/api/file?path=server-config.json');
+        const fileBody = await fileRes.text();
+        assert.ok(fileRes.status >= 400, `GET /api/file does not serve the config file after the refused ${label(source)} import: ${fileRes.status} ${fileBody.slice(0, 120)}`);
+        assert.ok(!fileBody.includes(leakKey) && !fileBody.includes(leakToken), 'GET /api/file never returns the apiKey or token value');
+        const filesBody = await (await kfGet('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files, [], `GET /api/files lists no stored file after the refused ${label(source)} import: ${filesBody.slice(0, 200)}`);
+        assert.ok(!filesBody.includes(leakKey), 'GET /api/files never returns the apiKey value');
+        const stateBody = await (await kfGet('/api/state')).text();
+        assert.equal(JSON.parse(stateBody).source, null, `GET /api/state keeps no source after the refused ${label(source)} import: ${stateBody.slice(0, 200)}`);
+        assert.ok(!stateBody.includes(leakKey), 'GET /api/state never returns the apiKey value');
+      }
+      // A source that only sits under a protected directory stays importable: its walk
+      // cannot reach the config file or the database, and a data repo beside the config
+      // file is a legitimate source. The import succeeds and still stores no secret.
+      {
+        const res = await kfPost('/api/import',
+          importBody(join(leakDir, 'sub')));
+        const text = await res.text();
+        assert.equal(res.status, 200, `a path import under the config directory stays importable: ${res.status} ${text.slice(0, 200)}`);
+        const filesBody = await (await kfGet('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['note.md'], `only the subdirectory's own file is stored: ${filesBody.slice(0, 200)}`);
+        assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the under-directory import');
+        assert.equal((await kfGet('/api/file?path=server-config.json')).status, 404, 'the config file is not stored by the under-directory import');
+        const stateBody = await (await kfGet('/api/state')).text();
+        assert.ok(!stateBody.includes(leakKey) && !stateBody.includes(leakToken), 'GET /api/state returns no secret after the under-directory import');
+      }
+    } finally {
+      await stopServer(pLeak);
+    }
+  }
+
   // 5. Update loop: poll lastChecked, then provision refreshes shas, then a new origin commit flips behind.
   await waitFor(async () => {
     body = await (await get('/health')).json();

@@ -2,10 +2,10 @@
 // Run directly: node server.ts (Node type stripping, no build step).
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { AddressInfo } from 'node:net'
@@ -926,6 +926,31 @@ app.post<{ Body: ImportBody | undefined }>('/api/import', { bodyLimit: 64 * 1024
   const body = req.body ?? ({} as ImportBody)
   if (typeof body.source !== 'string' || body.source === '') return reply.code(400).send({ error: 'source required' })
   if (body.kind !== undefined && body.kind !== 'path' && body.kind !== 'repo') return reply.code(400).send({ error: 'kind must be "path" or "repo"' })
+  // A path import walks every regular file under the source and stores it in the snapshot
+  // database, and GET /api/file serves stored bytes key-free on a loopback bind. The config
+  // directory holds server-config.json (the provision key, the stored token) and, by
+  // default, the snapshot database itself, so a source that is or contains either directory
+  // would hand the provision credential to every local process and replace the operator's
+  // snapshot (ALAT-319). resolveSource also treats an absent kind over an existing path as
+  // a path import, so the check gates every non-repo kind. A source that only sits under
+  // either directory stays importable: its walk cannot reach the protected files, and a
+  // data repo beside the config file (a compose /state mount, a checkout layout) is a
+  // legitimate source. Realpaths on both sides close the symlink and relative-path gaps; a
+  // missing protected directory has no stored bytes to leak yet, and a missing source keeps
+  // failing in the worker import as before.
+  if (body.kind !== 'repo') {
+    let sourceReal: string | null = null
+    try { sourceReal = realpathSync(body.source) } catch { /* a vanished source fails in the worker import */ }
+    if (sourceReal !== null) {
+      for (const dir of new Set([dirname(CONFIG_FILE), dirname(dbFile)])) {
+        let dirReal: string
+        try { dirReal = realpathSync(dir) } catch { continue } // not on disk yet: nothing stored there to leak
+        if (sourceReal === dirReal || dirReal.startsWith(sourceReal + sep)) {
+          return reply.code(403).send({ error: 'refusing a path import over the server config or database directory' })
+        }
+      }
+    }
+  }
   // An import requested during a provision waits for it and starts before any later
   // provision can: provisionEnded settles before the handler answers, and selectSource
   // queues the import synchronously, ahead of the next request.
