@@ -78,6 +78,19 @@ works for a dry run).
   Only reviews (the Review button and every release) and explicit architecture
   work run it. Architecture work asks to review the architecture or test
   quality, or uses the codebase-design or ponytail-audit skill.
+  `npm run test:mutation:delta -- <ref>` is the release-review mutation gate: it runs both Stryker
+  configs with `--mutate` set to the line ranges that `git diff -U0 <ref>` shows as changed (worktree
+  diff; ranges are 1-based and inclusive). The server config runs first, then the CLI config; the gate
+  runs the second config even when the first failed, so one run collects the findings of both halves. A
+  config whose mutate set holds no changed line since the ref is skipped with a printed notice. A run
+  fails when the changed lines' mutation score sits below that config's break threshold: that failure is
+  the finding. A delta run shares the configs' incremental files.
+  Measured wall time, proof range `ae2a7ac` (server.ts +41/-14, 70 mutants; the CLI config had no
+  changed lines in its mutate set and skips in that case): the 2026-12-24 proof run spent 4m14s on the
+  dry run and tested 46 of 70 mutants in the next 13.8 minutes (11 survived at that cut), then hit the
+  release turn's 20-minute slot cap. From that pace the full proof range projects to about 26 minutes;
+  the projection is unmeasured. A delta over the full v0.4.0 release range (+6650/-733 lines in the
+  mutate sets) is unmeasured and exceeds a release turn: budget near the full-gate times above.
   A gate-restoration card states the measured score, the target, and the kill gap. The turn confirms the target with the user before the first full batch run.
   Run one full foreground `npx stryker run` for each batch of survivor clusters (a full server run takes about 4 h). The final acceptance run covers the whole tree.
   - A Stryker gate run never runs as a background job. Start it as one
