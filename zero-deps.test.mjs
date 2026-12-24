@@ -1,6 +1,8 @@
 // Declared-dependency gate: only the root manifest/lockfile, no other manifests, no undeclared bare imports. node zero-deps.test.mjs
 // The repo scan enumerates `git ls-files` output, so untracked local noise (a stray bun.lock,
 // a .worktrees/ checkout) cannot fail the gate; staged or committed files always do.
+// Outside a git repo (the Stryker sandbox has no .git), the enumeration falls back to
+// the filesystem walk with the same ignore rules, so the checks still run there.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -71,9 +73,17 @@ const walkRels = (dir, base = '') => {
   return out;
 };
 
-// Repo enumeration: tracked paths only, NUL-separated so odd names survive.
-const trackedPaths = root =>
-  execFileSync('git', ['ls-files', '-z'], { cwd: root }).toString().split('\0').filter(Boolean);
+// Repo enumeration: tracked paths inside a git repo, NUL-separated so odd names
+// survive. Outside a git repo — the Stryker sandbox has no .git — fall back to the
+// filesystem walk with the same ignore rules, so the checks still run there. Inside a
+// repo nothing changes: untracked local noise stays invisible.
+const repoRels = root => {
+  try {
+    return execFileSync('git', ['ls-files', '-z'], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] }).toString().split('\0').filter(Boolean);
+  } catch {
+    return walkRels(root);
+  }
+};
 
 let tmp;
 try {
@@ -122,11 +132,22 @@ try {
   git('commit', '-qm', 'init');
   writeFileSync(join(gitRepo, 'bun.lock'), '{}'); // untracked stray lockfile
   writeFileSync(join(gitRepo, 'evil.mjs'), EVIL_IMPORT); // untracked stray code
-  assert.deepEqual(scan(gitRepo, trackedPaths(gitRepo)), [], 'untracked files must stay invisible');
+  assert.deepEqual(scan(gitRepo, repoRels(gitRepo)), [], 'untracked files must stay invisible');
   git('add', 'bun.lock', 'evil.mjs'); // staged content is repo content
-  assert.deepEqual(scan(gitRepo, trackedPaths(gitRepo)).length, 2,
-    `expected staged lockfile + bare import, got: ${scan(gitRepo, trackedPaths(gitRepo)).join('; ')}`);
+  assert.deepEqual(scan(gitRepo, repoRels(gitRepo)).length, 2,
+    `expected staged lockfile + bare import, got: ${scan(gitRepo, repoRels(gitRepo)).join('; ')}`);
   rmSync(gitRepo, { recursive: true, force: true });
+
+  // Outside a git repo the enumeration falls back to the filesystem walk: a non-repo
+  // root yields the same rels the tracked list would, so the checks still run in the
+  // Stryker sandbox.
+  const nongit = mkdtempSync(join(tmpdir(), 'alate-zero-deps-nongit-'));
+  writeFileSync(join(nongit, 'package.json'), '{}');
+  writeFileSync(join(nongit, 'ok.mjs'), 'import fs ' + "fro" + "m 'node:fs';\n");
+  mkdirSync(join(nongit, 'sub'));
+  writeFileSync(join(nongit, 'sub', 'a.ts'), '');
+  assert.deepEqual(repoRels(nongit).sort(), ['ok.mjs', 'package.json', 'sub/a.ts']);
+  rmSync(nongit, { recursive: true, force: true });
 
   // Property: whatever the path mix, the scan reports exactly the manifest-named files
   // outside the root manifest/lockfile pair, at any depth.
@@ -155,7 +176,7 @@ try {
   });
 
   const repo = fileURLToPath(new URL('./', import.meta.url));
-  const found = scan(repo, trackedPaths(repo));
+  const found = scan(repo, repoRels(repo));
   assert.deepEqual(found, [], `undeclared dependencies found:\n${found.join('\n')}`);
   console.log('zero-deps ok');
 } finally {
