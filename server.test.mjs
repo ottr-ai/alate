@@ -1361,6 +1361,16 @@ try {
         assert.equal(JSON.parse(text).error, 'unauthorized', 'the gate answers unauthorized');
         await assertCleanSnapshot(kfGet, `after the key-free ${label(source)} import`);
       }
+      // Gate row, kind omitted (ALAT-319 review): resolveSource treats an absent kind over
+      // an existing path as a path import, and the gate keys on kind !== 'repo', so a
+      // key-free kind-less import is refused like a kind-path one.
+      for (const source of [join(leakParent, 'innocent'), leakDir]) {
+        const res = await post('/api/import', { source }, false);
+        const text = await res.text();
+        assert.equal(res.status, 401, `a key-free kind-less path import is refused by the auth gate: ${res.status} ${text.slice(0, 200)}`);
+        assert.equal(JSON.parse(text).error, 'unauthorized', 'the kind-less gate row answers unauthorized');
+        await assertCleanSnapshot(kfGet, `after the key-free kind-less import of ${label(source)}`);
+      }
       // A keyed import reaches the worker containment: the config directory and a parent
       // of it refuse with 403 before anything is stored.
       for (const source of [leakDir, leakParent]) {
@@ -1369,6 +1379,30 @@ try {
         assert.equal(res.status, 403, `a keyed path import over ${label(source)} is refused by the worker containment: ${res.status} ${text.slice(0, 200)}`);
         assert.ok(!text.includes(leakKey), `the ${label(source)} refusal never echoes the apiKey value`);
         await assertCleanSnapshot(kfGet, `after the refused keyed ${label(source)} import`);
+      }
+      // Containment row, contains (ALAT-319 review): this server's db sits outside the
+      // config directory's parent, so a keyed import of that parent is refused only by
+      // the ancestor branch (dirReal starts with walkRoot), never by walkRoot === dirReal.
+      {
+        const npRoot = mkdtempSync(join(tmp, 'leak-np-'));
+        const npConf = join(npRoot, 'conf');
+        mkdirSync(npConf, { recursive: true });
+        writeFileSync(join(npConf, 'server-config.json'), JSON.stringify({ apiKey: leakKey, token: leakToken }));
+        const pNp = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(npConf, 'server-config.json'), '--db', join(tmp, 'state-leak-np.db'), '--interval', '100000']);
+        try {
+          const npBase = await waitListen(pNp, 'no-parent-db server');
+          const npPost = (path, bodyObj) => fetch(new URL(path, npBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: npBase, Authorization: `Bearer ${leakKey}` }, body: JSON.stringify(bodyObj) });
+          const npGet = path => fetch(new URL(path, npBase));
+          const res = await npPost('/api/import', importBody(npRoot));
+          const text = await res.text();
+          assert.equal(res.status, 403, `a keyed import of a parent that only contains the config directory is refused by the contains clause: ${res.status} ${text.slice(0, 200)}`);
+          const npFiles = JSON.parse(await (await npGet('/api/files')).text()).files.map(f => f.path);
+          assert.deepEqual(npFiles, [], `the parent import stored nothing: ${JSON.stringify(npFiles)}`);
+          const npFile = await (await npGet('/api/file?path=conf/server-config.json')).text();
+          assert.ok(!npFile.includes(leakKey) && !npFile.includes(leakToken), 'GET /api/file returns no secret after the refused parent import');
+        } finally {
+          await stopServer(pNp);
+        }
       }
       // Attack move: a symlinked source keeps the path. The source realpath names the
       // config directory, so the keyed import refuses.
@@ -1458,6 +1492,28 @@ try {
         assert.equal((await kfGet('/api/file?path=server-config.json')).status, 404, 'the config file is not stored by the under-directory import');
         const stateBody = await (await kfGet('/api/state')).text();
         assert.ok(!stateBody.includes(leakKey) && !stateBody.includes(leakToken), 'GET /api/state returns no secret after the under-directory import');
+      }
+      // Gate row, session cookie (ALAT-319 review): the browser cannot set Authorization,
+      // so a cookie path import with a same-origin Origin imports, and the same cookie
+      // with a cross-site Origin is refused.
+      {
+        const loginRes = await fetch(new URL('/api/login', leakBase), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: leakKey }) });
+        assert.equal(loginRes.status, 200, 'the login exchanges the key for a session cookie');
+        const cookie = loginRes.headers.get('set-cookie').split(';')[0];
+        const cookieImport = origin => fetch(new URL('/api/import', leakBase), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: origin },
+          body: JSON.stringify(importBody(join(leakParent, 'innocent'))),
+        });
+        const okRes = await cookieImport(leakBase);
+        const okText = await okRes.text();
+        assert.equal(okRes.status, 200, `a cookie path import with a same-origin Origin imports: ${okRes.status} ${okText.slice(0, 200)}`);
+        const evilRes = await cookieImport('https://evil.example');
+        assert.equal(evilRes.status, 401, `a cookie path import with a cross-site Origin is refused: ${evilRes.status}`);
+        const cookieFiles = JSON.parse(await (await kfGet('/api/files')).text()).files.map(f => f.path);
+        assert.deepEqual(cookieFiles, ['data.bin'], `the cookie import stored only the innocent file: ${JSON.stringify(cookieFiles)}`);
+        const cookieFile = await (await kfGet('/api/file?path=server-config.json')).text();
+        assert.ok(!cookieFile.includes(leakKey) && !cookieFile.includes(leakToken), 'GET /api/file returns no secret after the cookie imports');
       }
     } finally {
       await stopServer(pLeak);
