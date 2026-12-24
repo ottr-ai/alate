@@ -7,7 +7,7 @@ import { createServer, request } from 'node:http';
 import { createServer as createStallServer } from 'node:net';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { forAll, keepTemp } from './lib/data.mjs';
@@ -1301,8 +1301,13 @@ try {
   // directory into the snapshot (ALAT-319): a path import stores every regular file under
   // the source in the snapshot db, and GET /api/file serves stored bytes key-free on a
   // loopback bind, so an import whose source is or contains the config or db directory
-  // hands the provision key and the stored token to every local process. The import
-  // refuses, and no later key-free read returns the key.
+  // hands the provision key and the stored token to every local process. The containment
+  // check runs in the import worker on the resolved dir right before the walk, and the
+  // walk reads that realpath. The moves below must all refuse: the plain sources (the
+  // config directory, a parent of it), a symlinked source, a checkout-relative spec with
+  // a server cwd outside the checkout, and a symlink swap that lands while the worker is
+  // busy with an earlier import. A source that only sits under a protected directory
+  // stays importable, and no refused or allowed import stores a secret.
   {
     const leakParent = mkdtempSync(join(tmp, 'leak-parent-'));
     const leakDir = join(leakParent, 'conf');
@@ -1314,39 +1319,111 @@ try {
     writeFileSync(join(leakDir, 'sub', 'note.md'), 'a file under the config directory\n');
     const pLeak = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(leakDir, 'server-config.json'), '--db', join(leakParent, 'state-leak.db'), '--interval', '100000']);
     try {
-      const leakBase = await new Promise((resolve, reject) => {
+      const waitListen = (p, label) => new Promise((resolve, reject) => {
         let buf = '';
-        pLeak.stdout.on('data', chunk => {
+        p.stdout.on('data', chunk => {
           buf += chunk;
           const l = /alate server on (http:\/\/\S+)\n/.exec(buf);
           if (l) resolve(l[1]);
         });
-        pLeak.once('exit', code => reject(new Error(`leak server exited early (${code}): ${buf.slice(-300)}`)));
-        setTimeout(() => reject(new Error(`leak server did not start: ${buf.slice(-300)}`)), 10_000).unref();
+        p.once('exit', code => reject(new Error(`${label} exited early (${code}): ${buf.slice(-300)}`)));
+        setTimeout(() => reject(new Error(`${label} did not start: ${buf.slice(-300)}`)), 10_000).unref();
       });
+      const leakBase = await waitListen(pLeak, 'leak server');
       const kfPost = (path, bodyObj) => fetch(new URL(path, leakBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: leakBase }, body: JSON.stringify(bodyObj) });
       const kfGet = path => fetch(new URL(path, leakBase));
       // The URL ends its line at every import call: zero-deps.test.mjs reads `import'`
       // plus a later quote on one line as a module specifier.
       const importBody = src => ({ source: src, kind: 'path' });
       const label = src => src === leakDir ? 'the config directory' : 'a parent of it';
+      const assertCleanSnapshot = async (get, why) => {
+        const fileRes = await get('/api/file?path=server-config.json');
+        const fileBody = await fileRes.text();
+        assert.ok(fileRes.status >= 400, `GET /api/file does not serve the config file ${why}: ${fileRes.status} ${fileBody.slice(0, 120)}`);
+        assert.ok(!fileBody.includes(leakKey) && !fileBody.includes(leakToken), `GET /api/file returns no secret ${why}`);
+        const filesBody = await (await get('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files, [], `GET /api/files lists no stored file ${why}: ${filesBody.slice(0, 200)}`);
+        assert.ok(!filesBody.includes(leakKey), `GET /api/files returns no secret ${why}`);
+        const stateBody = await (await get('/api/state')).text();
+        assert.equal(JSON.parse(stateBody).source, null, `GET /api/state keeps no source ${why}: ${stateBody.slice(0, 200)}`);
+        assert.ok(!stateBody.includes(leakKey), `GET /api/state returns no secret ${why}`);
+      };
       for (const source of [leakDir, leakParent]) {
-        const res = await kfPost('/api/import',
-          importBody(source));
+        const res = await kfPost('/api/import', importBody(source));
         const text = await res.text();
         assert.ok(res.status >= 400, `a key-free path import over ${label(source)} is refused: ${res.status} ${text.slice(0, 200)}`);
         assert.ok(!text.includes(leakKey), `the ${label(source)} refusal never echoes the apiKey value`);
-        // Each stored-bytes route stays clean: the refused import stored nothing.
-        const fileRes = await kfGet('/api/file?path=server-config.json');
-        const fileBody = await fileRes.text();
-        assert.ok(fileRes.status >= 400, `GET /api/file does not serve the config file after the refused ${label(source)} import: ${fileRes.status} ${fileBody.slice(0, 120)}`);
-        assert.ok(!fileBody.includes(leakKey) && !fileBody.includes(leakToken), 'GET /api/file never returns the apiKey or token value');
-        const filesBody = await (await kfGet('/api/files')).text();
-        assert.deepEqual(JSON.parse(filesBody).files, [], `GET /api/files lists no stored file after the refused ${label(source)} import: ${filesBody.slice(0, 200)}`);
-        assert.ok(!filesBody.includes(leakKey), 'GET /api/files never returns the apiKey value');
-        const stateBody = await (await kfGet('/api/state')).text();
-        assert.equal(JSON.parse(stateBody).source, null, `GET /api/state keeps no source after the refused ${label(source)} import: ${stateBody.slice(0, 200)}`);
-        assert.ok(!stateBody.includes(leakKey), 'GET /api/state never returns the apiKey value');
+        await assertCleanSnapshot(kfGet, `after the refused ${label(source)} import`);
+      }
+      // Attack move: a symlinked source keeps the path. The source realpath names the
+      // config directory, so the import refuses.
+      symlinkSync(leakDir, join(leakParent, 'link'));
+      {
+        const res = await kfPost('/api/import',
+          importBody(join(leakParent, 'link')));
+        const text = await res.text();
+        assert.ok(res.status >= 400, `a key-free path import of a symlink to the config directory is refused: ${res.status} ${text.slice(0, 200)}`);
+        await assertCleanSnapshot(kfGet, 'after the refused symlinked-source import');
+      }
+      // Attack move: a symlink swap keeps the path. The first import holds the worker
+      // (ALATE_TEST_WORKER_DELAY_MS), the second names an empty source dir, and the test
+      // swaps that dir for a symlink to the config directory while the worker is busy.
+      // The worker must check the resolved dir again right before its walk.
+      {
+        const swapParent = mkdtempSync(join(tmp, 'leak-swap-'));
+        const swapConf = join(swapParent, 'conf');
+        mkdirSync(swapConf, { recursive: true });
+        writeFileSync(join(swapConf, 'server-config.json'), JSON.stringify({ apiKey: leakKey, token: leakToken }));
+        const benignSrc = join(swapParent, 'benign');
+        mkdirSync(benignSrc, { recursive: true });
+        writeFileSync(join(benignSrc, 'note.md'), 'a benign snapshot source\n');
+        const swapSrc = join(swapParent, 'evil');
+        mkdirSync(swapSrc, { recursive: true });
+        const pSwap = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(swapConf, 'server-config.json'), '--db', join(swapParent, 'state-swap.db'), '--interval', '100000'], { ...serverEnv, ALATE_TEST_WORKER_DELAY_MS: '1500' });
+        try {
+          const swapBase = await waitListen(pSwap, 'swap server');
+          const swapPost = (path, bodyObj) => fetch(new URL(path, swapBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: swapBase }, body: JSON.stringify(bodyObj) });
+          const swapGet = path => fetch(new URL(path, swapBase));
+          const benign = swapPost('/api/import', importBody(benignSrc));
+          const swap = swapPost('/api/import', importBody(swapSrc));
+          await new Promise(r => setTimeout(r, 300));
+          rmSync(swapSrc, { recursive: true, force: true });
+          symlinkSync(swapConf, swapSrc);
+          const benignRes = await benign;
+          assert.equal(benignRes.status, 200, 'the benign import that holds the worker succeeds');
+          const swapRes = await swap;
+          const swapText = await swapRes.text();
+          assert.ok(swapRes.status >= 400, `a key-free path import whose source was swapped for a symlink to the config directory is refused: ${swapRes.status} ${swapText.slice(0, 200)}`);
+          const swapFiles = JSON.parse(await (await swapGet('/api/files')).text()).files.map(f => f.path);
+          assert.deepEqual(swapFiles, ['note.md'], `the swapped-source import stored nothing from the config directory: ${JSON.stringify(swapFiles)}`);
+          const swapFile = await (await swapGet('/api/file?path=server-config.json')).text();
+          assert.ok(!swapFile.includes(leakKey) && !swapFile.includes(leakToken), 'GET /api/file returns no secret after the swapped-source import');
+          const swapState = await (await swapGet('/api/state')).text();
+          assert.ok(!swapState.includes(leakKey), 'GET /api/state returns no secret after the swapped-source import');
+        } finally {
+          await stopServer(pSwap);
+        }
+      }
+      // Attack move: a relative source keeps the resolution. resolveSource also accepts a
+      // spec that exists only under the checkout dir (resolve(repoRoot, spec)), while a
+      // request-side realpath would resolve the raw spec against the process cwd. This
+      // server runs with a cwd outside the checkout, so the two resolutions disagree.
+      {
+        const relCwd = join(tmp, 'leak-cwd');
+        mkdirSync(relCwd, { recursive: true });
+        const pRel = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(leakDir, 'server-config.json'), '--db', join(leakParent, 'state-leak-rel.db'), '--interval', '100000'], serverEnv, { cwd: relCwd });
+        try {
+          const relBase = await waitListen(pRel, 'relative-spec server');
+          const relPost = (path, bodyObj) => fetch(new URL(path, relBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: relBase }, body: JSON.stringify(bodyObj) });
+          const relGet = path => fetch(new URL(path, relBase));
+          const res = await relPost('/api/import',
+            importBody(relative(repoRoot, leakDir)));
+          const text = await res.text();
+          assert.ok(res.status >= 400, `a key-free path import of a checkout-relative config-directory spec is refused: ${res.status} ${text.slice(0, 200)}`);
+          await assertCleanSnapshot(relGet, 'after the refused relative-spec import');
+        } finally {
+          await stopServer(pRel);
+        }
       }
       // A source that only sits under a protected directory stays importable: its walk
       // cannot reach the config file or the database, and a data repo beside the config

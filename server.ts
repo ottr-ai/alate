@@ -2,10 +2,10 @@
 // Run directly: node server.ts (Node type stripping, no build step).
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { dirname, join, resolve, sep } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { AddressInfo } from 'node:net'
@@ -189,6 +189,11 @@ db.exec('PRAGMA journal_mode = WAL')
 // a sidecar that grows with the snapshot size.
 db.exec('PRAGMA journal_size_limit = 67108864')
 if (process.platform !== 'win32') chmodSync(dbFile, 0o600)
+// The server-owned directories a path import must never read into the snapshot: the
+// config directory holds server-config.json (the provision key, the stored token) and,
+// by default, the snapshot database sits beside it. importSource checks the resolved
+// source against them right before its walk, in the worker (web/dashboard.mjs).
+const importGuardDirs = [dirname(CONFIG_FILE), dirname(dbFile)]
 db.exec(`
   CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, content BLOB NOT NULL);
@@ -758,7 +763,7 @@ async function selectSource(spec: string, kind?: string, token = dashToken(), fr
   const run = importChain.then(async () => {
     importing = true
     try {
-      const next = await runImport({ dbFile, state: dashState, spec, kind, token, tokenHost: config.tokenHost, trustedDir: getTrustedPathSource() })
+      const next = await runImport({ dbFile, state: dashState, spec, kind, token, tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs })
       const changed = dashState.source?.spec !== next.source.spec || dashState.source?.kind !== next.source.kind
       const newCommit = next.source.kind === 'repo' && !!next.source.importedSha && next.source.importedSha !== dashState.source?.importedSha
       dashState = next
@@ -926,31 +931,13 @@ app.post<{ Body: ImportBody | undefined }>('/api/import', { bodyLimit: 64 * 1024
   const body = req.body ?? ({} as ImportBody)
   if (typeof body.source !== 'string' || body.source === '') return reply.code(400).send({ error: 'source required' })
   if (body.kind !== undefined && body.kind !== 'path' && body.kind !== 'repo') return reply.code(400).send({ error: 'kind must be "path" or "repo"' })
-  // A path import walks every regular file under the source and stores it in the snapshot
-  // database, and GET /api/file serves stored bytes key-free on a loopback bind. The config
-  // directory holds server-config.json (the provision key, the stored token) and, by
-  // default, the snapshot database itself, so a source that is or contains either directory
-  // would hand the provision credential to every local process and replace the operator's
-  // snapshot (ALAT-319). resolveSource also treats an absent kind over an existing path as
-  // a path import, so the check gates every non-repo kind. A source that only sits under
-  // either directory stays importable: its walk cannot reach the protected files, and a
-  // data repo beside the config file (a compose /state mount, a checkout layout) is a
-  // legitimate source. Realpaths on both sides close the symlink and relative-path gaps; a
-  // missing protected directory has no stored bytes to leak yet, and a missing source keeps
-  // failing in the worker import as before.
-  if (body.kind !== 'repo') {
-    let sourceReal: string | null = null
-    try { sourceReal = realpathSync(body.source) } catch { /* a vanished source fails in the worker import */ }
-    if (sourceReal !== null) {
-      for (const dir of new Set([dirname(CONFIG_FILE), dirname(dbFile)])) {
-        let dirReal: string
-        try { dirReal = realpathSync(dir) } catch { continue } // not on disk yet: nothing stored there to leak
-        if (sourceReal === dirReal || dirReal.startsWith(sourceReal + sep)) {
-          return reply.code(403).send({ error: 'refusing a path import over the server config or database directory' })
-        }
-      }
-    }
-  }
+  // Containment for path imports runs in the import worker on the resolved dir
+  // (importSource against importGuardDirs), not here: resolveSource also accepts a spec
+  // that exists only under the checkout dir, while a request-side realpath would resolve
+  // the raw spec against this process's cwd, and a request-time check races the queued
+  // imports ahead of this one — a source swapped for a symlink while the worker is busy
+  // would be walked unchecked (ALAT-319 review). The worker check walks the realpath it
+  // approved, and a source that only sits under a protected directory stays importable.
   // An import requested during a provision waits for it and starts before any later
   // provision can: provisionEnded settles before the handler answers, and selectSource
   // queues the import synchronously, ahead of the next request.
@@ -1044,7 +1031,7 @@ function writeResult(res: { state: StateDef; commit: string; pushed: boolean; wa
 async function fileEdit(req: FastifyRequest, reply: FastifyReply, del: boolean) {
   const body = (req.body ?? {}) as FileEditBody
   return queuedDashboardWrite(reply, async () => {
-    const res = await runEdit({ dbFile, state: dashState, edit: { ...body, delete: del }, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource() })
+    const res = await runEdit({ dbFile, state: dashState, edit: { ...body, delete: del }, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs })
     return writeResult(res)
   })
 }
@@ -1067,7 +1054,7 @@ app.post<{ Body: BundleActionBody | undefined }>('/api/bundle', { bodyLimit: 64 
   }
   const body = (req.body ?? {}) as BundleActionBody
   return queuedDashboardWrite(reply, async () => {
-    const res = await runBundleAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known })
+    const res = await runBundleAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs })
     return writeResult(res)
   })
 })
@@ -1082,7 +1069,7 @@ app.post<{ Body: Record<string, unknown> | undefined }>('/api/entry', { bodyLimi
     plugins: new Set(inventory.user.plugins.map(p => p.name)),
   }
   const body = req.body ?? {}
-  return queuedDashboardWrite(reply, async () => writeResult(await runEntryAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known })))
+  return queuedDashboardWrite(reply, async () => writeResult(await runEntryAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs })))
 })
 
 // Dashboard settings: stored GitHub key (write-only) and auto-update opt-in. Guarded like /api/import.

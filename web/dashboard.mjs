@@ -827,6 +827,18 @@ export async function remoteAhead(name, base, head, token, host, tokenHost = nul
   }
 }
 
+// Server-owned directories a path import must never read into the snapshot: the config
+// directory holds server-config.json with the provision key and the stored token, and by
+// default the snapshot database sits beside it. The server sets them per op; this module
+// runs in the worker thread, which holds its own copy, and one worker runs one op at a
+// time, so the per-op set cannot race.
+/** @type {string[] | null} */
+let protectedImportDirs = null;
+/** @param {string[] | null} dirs @returns {void} */
+function setProtectedImportDirs(dirs) {
+  protectedImportDirs = dirs;
+}
+
 // resolvedIn: an already-resolved { dir, temp, source } to import directly (the editor's
 // clone), so a write never clones twice. Absent: resolveSource resolves spec as usual.
 /**
@@ -840,6 +852,26 @@ export async function remoteAhead(name, base, head, token, host, tokenHost = nul
  */
 async function importSource(state, spec, kind, token, db, resolvedIn = null) {
   const resolved = resolvedIn ?? resolveSource(spec, kind, token);
+  // Containment runs here in the worker on the resolved dir, not at the request route:
+  // resolveSource also accepts a spec that exists only under the checkout dir
+  // (resolve(repoRoot, spec)), while a request-side realpath would resolve the raw spec
+  // against the process cwd, and a request-time check races every queued import ahead of
+  // this one — a source swapped for a symlink to a protected directory while the worker
+  // is busy would be walked unchecked. walkRoot names the exact tree every read below
+  // uses, so the walked bytes are the checked bytes. A protected directory that is not
+  // on disk has nothing stored to leak yet, and a source under one stays importable: its
+  // walk cannot reach the protected files (ALAT-319 review).
+  const walkRoot = realpathSync(resolved.dir);
+  if (protectedImportDirs !== null) {
+    for (const dir of protectedImportDirs) {
+      let dirReal = null;
+      try { dirReal = realpathSync(dir); } catch { continue; }
+      if (walkRoot === dirReal || dirReal.startsWith(walkRoot + sep)) {
+        throw Object.assign(new Error('refusing a path import over the server config or database directory'), { status: 403 });
+      }
+    }
+  }
+  resolved.dir = walkRoot;
   // A repo clone is shallow (no history to count), so its label reads the source host's
   // API; a path source counts its own checkout. Both store the display string next to
   // importedSha.
@@ -874,7 +906,12 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null) {
           const rel = sub ? `${sub}/${entry.name}` : entry.name;
           if (entry.isSymbolicLink() || /[\\:\0]/.test(rel)) throw Object.assign(new Error(`unsafe snapshot path: ${rel}`), { status: 400 });
           const file = join(dir, entry.name);
-          assertSourceInside(resolved.dir, file);
+          // assertSourceInside re-realpaths the root per call, so a top-level symlink
+          // swap during the walk would pass it — both realpaths then name the swapped
+          // target. walkRoot is the realpath the containment check approved: every
+          // stored file must still realpath under that exact tree.
+          const fileReal = realpathSync(file);
+          if (!fileReal.startsWith(walkRoot + sep)) throw Object.assign(new Error(`snapshot path escapes the checked source: ${rel}`), { status: 400 });
           if (entry.isDirectory()) walk(file, rel);
           else if (entry.isFile()) insert.run(rel, readFileSync(file));
           else throw Object.assign(new Error(`snapshot path is not a regular file: ${rel}`), { status: 400 });
@@ -1766,4 +1803,4 @@ async function remoteHead(name, ref, token, host = '', recorded = null) {
   });
 }
 
-export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, setCountTokenHost, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };
+export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, setCountTokenHost, setProtectedImportDirs, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };
