@@ -361,7 +361,7 @@ try {
   // cache records only true token-keyed entries, and the scanner child env is the allowlist.
   const homeP1 = freshHome('cache-fresh');
   rmSync(envlog, { force: true });
-  const runP1 = runInstall({ home: homeP1, data: dataCache });
+  const runP1 = runInstall({ home: homeP1, data: dataCache, env: { __STRYKER_ACTIVE_MUTANT__: '424242' } });
   assert.equal(runP1.status, 0, `cache run P1 failed: ${runP1.stderr}`);
   assert.ok(!runP1.stdout.includes('is unreadable'), 'a missing cache must not log unreadable (698)');
   assert.ok(!runP1.stdout.includes('is malformed'), 'a missing cache must not log malformed (707)');
@@ -383,6 +383,9 @@ try {
       ['TMP', 'GATETMP'], ['TMPDIR', scanTmpDir], ['LANG', 'GATELANG'], ['LC_ALL', 'GATELC'], ['TZ', 'GATETZ'],
       ['SystemRoot', 'GATESYSROOT'], ['SystemDrive', 'GATESYSDRIVE'], ['ComSpec', 'GATECOMSPEC'], ['PATHEXT', 'GATEPATHEXT'],
       ['PYTHONNOUSERSITE', '1'],
+      // The active-mutant marker rides the allowlist so the CLI gate's mutants activate
+      // in the nested sync.mjs spawn of the layer build (CHILD_ENV_KEYS).
+      ['__STRYKER_ACTIVE_MUTANT__', '424242'],
     ]) assert.ok(log.includes(`${key}=${value}`), `scanner env must pass ${key} (CHILD_ENV_KEYS/scannerEnv mutant)`);
     assert.ok(!log.includes('GATE-SECRET-CANARY'), 'scanner env must never carry the server canary');
   }

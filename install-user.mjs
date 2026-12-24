@@ -362,7 +362,12 @@ const gatedConfig = text => {
 // secret never crosses a spawn boundary (specs/skillspector-scanner-trust.md, contract 5).
 // Scanner children additionally force PYTHONNOUSERSITE=1 (scannerEnv); it is never passed
 // through from the parent, so it is not in this allowlist.
-const CHILD_ENV_KEYS = ['PATH', 'HOME', 'USERPROFILE', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ', 'SystemRoot', 'SystemDrive', 'ComSpec', 'PATHEXT'];
+// CHILD_ENV_KEYS is the allowlist every install-user child gets. __STRYKER_ACTIVE_MUTANT__
+// rides along so the CLI mutation gate's mutants activate in the nested sync.mjs spawn of
+// the layer build: without it, a guard mutant whose behavior only differs with pin
+// arguments can never fail a test and the gate records a false survivor. The variable is
+// unset outside a Stryker run, so production children see no change.
+const CHILD_ENV_KEYS = ['PATH', 'HOME', 'USERPROFILE', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ', 'SystemRoot', 'SystemDrive', 'ComSpec', 'PATHEXT', '__STRYKER_ACTIVE_MUTANT__'];
 /** @param {string[]} [extra] @returns {Record<string, string>} */
 const childEnv = extra => {
   /** @type {Record<string, string>} */
