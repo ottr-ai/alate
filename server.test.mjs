@@ -1643,6 +1643,31 @@ try {
     } finally {
       await stopServer(p3);
     }
+
+    // The second 403 class at boot (main's hard-link identity check): a data source
+    // whose config and database directories both sit outside can still hold a hard
+    // link to the config file. Moving the config out would not clear it, so the line
+    // carries the link advice, not the directory advice.
+    {
+      const linkSource = mkdtempSync(join(tmp, 'boot-guard-link-'));
+      linkSync(join(bootConf, 'server-config.json'), join(linkSource, 'linked-config.json'));
+      const outcome4 = await new Promise((resolve, reject) => {
+        let buf = '';
+        const p4 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(bootConf, 'server-config.json'), '--db', join(outsideDb, 'linked.db'), '--data', linkSource, '--interval', '100000']);
+        p4.stdout?.on('data', chunk => { buf += chunk; });
+        p4.stderr?.on('data', chunk => { buf += chunk; });
+        p4.once('close', (code, signal) => resolve({ code, signal, buf }));
+        setTimeout(() => reject(new Error(`hard-link boot-guard server did not exit: ${buf.slice(-300)}`)), 10_000).unref();
+      });
+      assert.equal(outcome4.code, 1, `the hard-link boot refuses: code ${outcome4.code} signal ${outcome4.signal} output ${JSON.stringify(outcome4.buf.slice(-400))}`);
+      assert.ok(!outcome4.buf.includes('alate server on '), 'the hard-link boot never serves');
+      const lines4 = outcome4.buf.split('\n').filter(l => l.trim() !== '');
+      assert.equal(lines4.length, 1, `the hard-link boot prints exactly one line: ${JSON.stringify(outcome4.buf)}`);
+      assert.ok(lines4[0].includes('is the server config or database file'), `the hard-link refusal names the identity class: ${JSON.stringify(lines4[0])}`);
+      assert.ok(lines4[0].includes('remove the named file from the data source'), `the hard-link refusal carries the link advice: ${JSON.stringify(lines4[0])}`);
+      assert.ok(!lines4[0].includes('move the config and the database out of the data directory'), `the hard-link refusal carries no directory advice: ${JSON.stringify(lines4[0])}`);
+      assert.ok(!outcome4.buf.split('\n').some(l => /^\s+at /.test(l)), `no stack trace in the hard-link refusal: ${JSON.stringify(outcome4.buf)}`);
+    }
   }
 
   // 2h. A symlinked source keeps the live project root the link's parent (ALAT-319

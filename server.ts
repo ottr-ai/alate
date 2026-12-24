@@ -1230,9 +1230,16 @@ if (dashState.source) {
       if (!(err && typeof err === 'object' && 'status' in err && err.status === 403)) throw err
       const offender = bootProtectedDir(source)
       const message = err instanceof Error ? err.message : String(err)
+      // Two 403 classes reach the boot import (web/dashboard.mjs): the directory
+      // containment and the hard-link identity check. Each gets advice that clears it:
+      // moving the config and database out does not remove a planted hard link, and
+      // removing a link does not move a directory out. bootProtectedDir is non-null
+      // only for the directory class, because the file check runs after containment
+      // passed.
+      const fileRefusal = message.startsWith('refusing a source file that is the server config or database file')
       console.error(offender
         ? `refusing to start: the data source ${source} holds the protected directory ${offender}; move the config and the database out of the data directory`
-        : `refusing to start: ${redactSecrets(message, dashToken())}; move the config and the database out of the data directory`)
+        : `refusing to start: ${redactSecrets(message, dashToken())}; ${fileRefusal ? 'remove the named file from the data source' : 'move the config and the database out of the data directory'}`)
       process.exit(1)
     }
   }
