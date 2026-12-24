@@ -41,3 +41,27 @@ export function setListName(text, name, on) {
   if (on) return (text === '' || text.endsWith('\n') ? text : text + '\n') + name + '\n';
   return text.split('\n').filter((line) => listEntry(line) !== name).join('\n');
 }
+
+// The name rules of lib/bundles.mjs (SKILL_NAME, PLUGIN_NAME), mirrored because the
+// browser loads only the served web/ modules; the Checklist tab must not tick or count
+// a line the installer refuses, so it needs the same rule.
+const NAME_RE = {
+  skill: /^[a-z0-9][a-z0-9-]*$/,
+  plugin: /^(?:@[a-z0-9][a-z0-9-]*\/)?[a-z0-9][a-z0-9-]*(?:@[a-z0-9_.-]+)?$/,
+};
+// The Checklist tab's row model for a bundle name list. `names` holds the valid names
+// (a row is ticked iff listed here, and the count is names.size of known.length);
+// `extra` holds valid names the snapshot does not know (checkbox rows); `refused` holds
+// the raw lines the install refuses (parseNameList's rule, flagged rows without a
+// checkbox, outside the count). server.test.mjs pins the mirror against nameListProblems.
+export function checklistRows(text, kind, knownNames) {
+  const re = NAME_RE[kind] ?? NAME_RE.skill;
+  const entries = [...listNames(text)];
+  const names = new Set(entries.filter((n) => re.test(n)));
+  const known = new Set(knownNames);
+  return {
+    names,
+    extra: [...names].filter((n) => !known.has(n)),
+    refused: entries.filter((n) => !re.test(n)),
+  };
+}

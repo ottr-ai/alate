@@ -2,7 +2,7 @@
 // Only relative imports: the repo gate bans bare specifiers, and server.ts serves this page same-origin.
 // All dynamic text goes through textContent/createTextNode, never innerHTML.
 
-import { diffLines, listNames, setListName } from './diff.mjs';
+import { checklistRows, diffLines, listNames, setListName } from './diff.mjs';
 
 // ---------- DOM helpers ----------
 
@@ -1018,15 +1018,18 @@ function mountEditor(path, d) {
     const list = h('ul', { class: 'checklist' });
     checklist = h('div', { class: 'paper-scroll checklist-pane' }, count, list);
     refreshList = () => {
-      const names = listNames(d.text);
+      const kind = listKind === 'plugins' ? 'plugin' : 'skill';
       const known = arrayOf(state.inventory?.user?.[listKind]).map((s) => ({ name: String(s.name ?? ''), desc: s.description || s.version || '' })).filter((s) => s.name);
-      const extra = [...names].filter((n) => !known.some((k) => k.name === n)).map((n) => ({ name: n, desc: 'Not in this snapshot.' }));
-      const setCount = () => { count.textContent = listNames(d.text).size + ' of ' + known.length + ' ' + listKind + ' in this bundle. Each change shows as a proof mark on the Text tab. Commit below.'; };
+      const rows = checklistRows(d.text, kind, known.map((k) => k.name));
+      const setCount = () => { const now = checklistRows(d.text, kind, known.map((k) => k.name)); count.textContent = now.names.size + ' of ' + known.length + ' ' + listKind + ' in this bundle.' + (now.refused.length ? ' The install refuses ' + (now.refused.length === 1 ? '1 line' : now.refused.length + ' lines') + ' of this list.' : '') + ' Each change shows as a proof mark on the Text tab. Commit below.'; };
       list.textContent = '';
-      for (const it of [...known, ...extra].sort((a, b) => a.name.localeCompare(b.name))) {
-        const cb = h('input', { type: 'checkbox', checked: names.has(it.name) });
+      for (const it of [...known, ...rows.extra.map((n) => ({ name: n, desc: 'Not in this snapshot.' }))].sort((a, b) => a.name.localeCompare(b.name))) {
+        const cb = h('input', { type: 'checkbox', checked: rows.names.has(it.name) });
         cb.addEventListener('change', () => { d.text = setListName(d.text, it.name, cb.checked); textarea.value = d.text; setCount(); schedulePaint(); });
         list.append(h('li', null, h('label', null, cb, h('span', { class: 'name', text: it.name }), it.desc ? h('span', { class: 'desc', text: it.desc }) : null)));
+      }
+      for (const line of rows.refused.sort()) {
+        list.append(h('li', { class: 'refused' }, h('span', { class: 'name', text: line }), h('span', { class: 'desc', text: 'The install refuses this line. Fix it on the Text tab.' })));
       }
       setCount();
     };

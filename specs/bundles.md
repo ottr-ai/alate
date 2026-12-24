@@ -404,6 +404,9 @@ notes and the refresh behave as for a file edit.
   as links into the file editor. The Overview has no per-item controls:
   skills and plugins of a bundle are edited on the Checklist tab of its
   `skills.txt` or `plugins.txt`, and the four worker lists in their files.
+  A line the install refuses (for example a trailing `#` comment after a
+  name) shows flagged on the Checklist tab, outside the checkbox count, and
+  the tab cannot toggle it.
   The `add`, `remove` and `move` actions stay in the API. The section "Not in
   any bundle" lists the shelf skills and plugins, each with an "Add to
   bundle" picker. Without `bundles/` in the data repo these surfaces render

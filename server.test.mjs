@@ -12,9 +12,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { forAll, keepTemp } from './lib/data.mjs';
 
-import { diffLines, listNames, setListName } from './web/diff.mjs';
+import { checklistRows, diffLines, listNames, setListName } from './web/diff.mjs';
 import { gitSpawnDeadline, originCovers, withoutOrigin, withOwnText } from './web/dashboard.mjs';
-import { mergeLineSources, mergeNamedSources } from './lib/bundles.mjs';
+import { mergeLineSources, mergeNamedSources, parseNameList } from './lib/bundles.mjs';
 import { checkUpdates, cmpVer, initUpdates, isValidUpdateRecord, loadUpdates, rowErrorText } from './lib/updates.mjs';
 import { SHIPPED_REPO, SHIPPED_PIN, shippedSkills } from './lib/shipped.mjs';
 import { makeServerFixture } from './lib/server-fixture.mjs';
@@ -546,6 +546,25 @@ assert.deepEqual([...listNames('shared # x\n')], ['shared # x'], 'the raw line s
 assert.equal(setListName('shared # x\n', 'shared', true), 'shared # x\nshared\n', 'toggling on adds a clean name line');
 assert.equal(setListName('shared # x\nshared\n', 'shared', false), 'shared # x\n', 'toggling off removes only the clean name line');
 assert.equal(setListName('alpha # pinned\n', 'alpha', false), 'alpha # pinned\n');
+
+// The Checklist tab's row model: a line the install refuses is a flagged row without a
+// checkbox, outside the ticked names and the count (the installer's parseNameList rule).
+const rows = checklistRows('correct # keep for all\ninterrogate\n', 'skill', ['correct', 'interrogate', 'third-skill']);
+assert.deepEqual([...rows.names], ['interrogate'], 'only the plain name is a tickable entry');
+assert.deepEqual(rows.extra, [], 'both valid names are in the snapshot');
+assert.deepEqual(rows.refused, ['correct # keep for all'], 'the trailing-comment line is the one refused row');
+assert.deepEqual(checklistRows('correct # keep for all\ninterrogate\nghost\n', 'skill', ['correct', 'interrogate']).extra, ['ghost'],
+  'a valid name outside the snapshot is an extra checkbox row');
+// The mirror agrees with the installer on every name form the rules know.
+for (const kind of ['skill', 'plugin']) {
+  const forms = kind === 'skill'
+    ? ['ok-name', 'Foo_Bar', 'shared # keep', '9lives', '-lead', 'a']
+    : ['pony-a', 'bad.plug', '@scope/one', 'plug@market', 'plug@Bad', '@Bad/two', 'name # x'];
+  for (const form of forms) {
+    assert.equal(checklistRows(form + '\n', kind, []).refused.includes(form),
+      nameListProblems('x/' + kind + '.txt', kind, [form], 0).length > 0, kind + ' ' + form);
+  }
+}
 forAll(rand => {
   const pool = ['a', 'b', 'c', 'd'];
   const pick = () => pool[Math.floor(rand() * pool.length)];
