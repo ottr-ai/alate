@@ -44,7 +44,10 @@ export default {
   // lib/server-worker.mjs runs the dashboard import/edit/bundle actions in a worker
   // thread (server.ts:15); the same server suite exercises it through the dashboard API.
   tempDirName: join(tmpdir(), "alate-stryker"),
-  mutate: ["server.ts", "web/dashboard.mjs", "lib/updates.mjs", "lib/server-worker.mjs"],
+  // web/diff.mjs holds the shared name rules and the Checklist row model (f79ec54 moved
+  // them out of lib/bundles.mjs and web/dashboard.mjs); server.test.mjs reaches the
+  // module directly, so its mutants face the server suite.
+  mutate: ["server.ts", "web/dashboard.mjs", "lib/updates.mjs", "lib/server-worker.mjs", "web/diff.mjs"],
   reporters: ["clear-text", "progress"],
   // The break threshold holds the score of a green gate: 90. The user ruled on
   // 2026-11-09 that a break threshold never goes above 90, and that a threshold

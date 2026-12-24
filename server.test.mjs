@@ -1412,6 +1412,7 @@ try {
           importBody(join(leakParent, 'link')), true);
         const text = await res.text();
         assert.equal(res.status, 403, `a keyed path import of a symlink to the config directory is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.match(text, /refusing a path import over the server config or database directory/, 'the 403 body names the containment refusal');
         await assertCleanSnapshot(kfGet, 'after the refused symlinked-source import');
       }
       // Attack move: a symlink swap keeps the path. The first keyed import holds the
@@ -1443,6 +1444,7 @@ try {
           const swapRes = await swap;
           const swapText = await swapRes.text();
           assert.equal(swapRes.status, 403, `a keyed path import whose source was swapped for a symlink to the config directory is refused: ${swapRes.status} ${swapText.slice(0, 200)}`);
+          assert.match(swapText, /refusing a path import over the server config or database directory/, 'the 403 body names the containment refusal');
           const swapFiles = JSON.parse(await (await swapGet('/api/files')).text()).files.map(f => f.path);
           assert.deepEqual(swapFiles, ['note.md'], `the swapped-source import stored nothing from the config directory: ${JSON.stringify(swapFiles)}`);
           const swapFile = await (await swapGet('/api/file?path=server-config.json')).text();
@@ -1451,6 +1453,40 @@ try {
           assert.ok(!swapState.includes(leakKey), 'GET /api/state returns no secret after the swapped-source import');
         } finally {
           await stopServer(pSwap);
+        }
+      }
+      // Attack move: the edit path re-imports the stored source after its write, and that
+      // re-import runs the same containment check with the dirs the edit op carries
+      // (server-worker sets them per op). The source is swapped for a symlink to the
+      // server's config directory between the import and the edit: the save writes through
+      // the link, and the re-import must refuse before it walks the config tree.
+      {
+        const edParent = mkdtempSync(join(tmp, 'edit-swap-'));
+        const edConf = join(edParent, 'conf');
+        mkdirSync(edConf, { recursive: true });
+        writeFileSync(join(edConf, 'server-config.json'), JSON.stringify({ apiKey: leakKey, token: leakToken }));
+        const edSrc = join(edParent, 'benign');
+        mkdirSync(edSrc, { recursive: true });
+        writeFileSync(join(edSrc, 'note.md'), 'a benign edit source\n');
+        const edSrv = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(edConf, 'server-config.json'), '--db', join(edParent, 'state-ed.db'), '--interval', '100000'], { ...serverEnv, ALATE_TEST_WORKER_DELAY_MS: '1500' });
+        try {
+          const edBase = await waitListen(edSrv, 'edit-swap server');
+          const edPost = (path, bodyObj) => fetch(new URL(path, edBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: edBase, Authorization: `Bearer ${leakKey}` }, body: JSON.stringify(bodyObj) });
+          const edGet = path => fetch(new URL(path, edBase));
+          const edImport = await edPost('/api/import', importBody(edSrc));
+          assert.equal(edImport.status, 200, 'the benign edit-source import succeeds');
+          rmSync(edSrc, { recursive: true, force: true });
+          symlinkSync(edConf, edSrc);
+          const edPut = await fetch(new URL('/api/file', edBase), { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${leakKey}` }, body: JSON.stringify({ path: 'rule.md', base: null, content: '---\ndescription: edit-path swap\n---\n\nBody\n', message: 'test: edit-path swap' }) });
+          const edPutText = await edPut.text();
+          assert.equal(edPut.status, 403, `an edit whose re-import walks the config directory is refused: ${edPut.status} ${edPutText.slice(0, 200)}`);
+          assert.match(edPutText, /refusing a path import over the server config or database directory/, 'the refusal names the containment check');
+          const edFiles = JSON.parse(await (await edGet('/api/files')).text()).files.map(f => f.path);
+          assert.deepEqual(edFiles, ['note.md'], `the swapped-source edit stored nothing from the config directory: ${JSON.stringify(edFiles)}`);
+          const edFile = await (await edGet('/api/file?path=server-config.json')).text();
+          assert.ok(!edFile.includes(leakKey) && !edFile.includes(leakToken), 'GET /api/file returns no secret after the swapped-source edit');
+        } finally {
+          await stopServer(edSrv);
         }
       }
       // Attack move: a relative source keeps the resolution. resolveSource also accepts a
@@ -4641,6 +4677,18 @@ exit 0
   assert.equal(bundleCommitCount(), commitsAtRefusal, 'the turn-on refusals make no commit');
   assert.equal(bundleDisk('bundles/core/skills.txt'), coreSkillsBeforeRefusal, 'the turn-on refusal wrote nothing');
 
+  // q. the kind picks the name rule (bundleItemName): a scope'd installed-plugin name is
+  // a valid plugin line and an invalid skill line, so both sides of the kind ternary are
+  // observable through the API.
+  r = await postBundle({ action: 'add', bundle: 'web', kind: 'plugin', name: '@scope/plug' });
+  body = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(body));
+  assert.equal(body.pushed, true);
+  assert.equal(bundleRemoteText('bundles/web/plugins.txt'), '# plugins of bundle web\n# one name per line; # comments and blank lines are ignored\n@scope/plug\n');
+  r = await postBundle({ action: 'add', bundle: 'web', kind: 'skill', name: '@scope/plug' });
+  assert.equal(r.status, 400);
+  assert.equal((await r.json()).error, 'bundles/web/skills.txt: "@scope/plug" is not a valid skill name');
+
   // k. worker add (apt): an existing file takes the line as its last line without a
   // header, and the response inventory shows both lines in file order.
   r = await postBundle({ action: 'add', bundle: 'toolsonly', kind: 'apt', item: 'curl' });
@@ -4990,6 +5038,33 @@ exit 0
   assert.ok(existsSync(join(sharedHomeAfter, '.omp', 'agent', 'skills', 'dup', 'SKILL.md')), 'the omp copy installs at its own path');
   assert.ok(existsSync(join(sharedHomeAfter, '.agents', 'skills', 'dup', 'SKILL.md')), 'the agents copy installs at its own path');
 
+  // The pushed flag of the shared write path: a source with no upstream commits locally,
+  // so both write routes answer pushed false with the no-upstream warning. The upstream
+  // side of the same mapping is asserted on every earlier bundle action and on the entry
+  // create below.
+  {
+    const localSeed = join(tmp, 'no-upstream-seed');
+    mkdirSync(join(localSeed, 'user', 'omp', 'agent', 'rules'), { recursive: true });
+    writeFileSync(join(localSeed, 'user', 'omp', 'agent', 'rules', 'local-rule.md'), fm('local rule'));
+    assert.equal(git(['init', '-q', '-b', 'main', localSeed]).status, 0);
+    git(['-C', localSeed, 'config', 'user.name', 't']);
+    git(['-C', localSeed, 'config', 'user.email', 't@t']);
+    assert.equal(git(['-C', localSeed, 'add', '-A']).status, 0);
+    assert.equal(git(['-C', localSeed, 'commit', '-qm', 'seed']).status, 0);
+    r = await postImport(JSON.stringify({ source: localSeed }));
+    assert.equal(r.status, 200, JSON.stringify(await r.json()));
+    r = await postBundle({ action: 'create', name: 'localonly' });
+    body = await r.json();
+    assert.equal(r.status, 200, JSON.stringify(body));
+    assert.equal(body.pushed, false, 'the bundle commit stayed local without an upstream');
+    assert.equal(body.warning, 'no upstream configured; the commit stayed local');
+    const postEntryProbe = b => fetch(new URL('/api/entry', base), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` }, body: JSON.stringify(b) });
+    r = await postEntryProbe({ action: 'create', kind: 'rule', name: 'local-rule-two', content: fm('local rule two') });
+    body = await r.json();
+    assert.equal(r.status, 200, JSON.stringify(body));
+    assert.equal(body.pushed, false, 'the entry commit stayed local without an upstream');
+  }
+
   // Index create and delete through POST /api/entry (specs/index-create-delete.md): each
   // save is one commit that carries the entry and its references, on the path source.
   r = await postImport(JSON.stringify({ source: bundleDir }));
@@ -5000,6 +5075,7 @@ exit 0
   r = await postEntry({ action: 'create', kind: 'rule', name: 'rule-one', content: fm('rule one') });
   body = await r.json();
   assert.equal(r.status, 200, JSON.stringify(body));
+  assert.equal(body.pushed, true, 'the entry commit pushed to the bare remote');
   assert.deepEqual(bundleStatFiles(body.commit), ['rule-one.md', 'upstreams.json'], 'one commit: the rule and its origin');
   assert.deepEqual(ownOf(), ['rule-one.md']);
   // A skill with a bundle: SKILL.md, the exact own path, and the bundle line in one commit.
@@ -11367,6 +11443,139 @@ exit 0
       const health = await (await fetch(new URL('/health', chkBase))).json();
       assert.equal(health.pending, false, 'the provisioned commit is not pending');
     } finally { await stopServer(chkSrv); chkApi.close(); }
+  }
+
+  {
+    // The import guard: selectSource holds `importing` true around the worker op, and the
+    // periodic check must not even reach the remote while it holds: a check that starts
+    // mid-import fetches the ahead state and writes beside the worker's write transaction
+    // (OTTR-807). A 50 ms tick fires dashCheck through a worker-delayed re-import, and the
+    // remote moves ahead inside the window, so an unguarded check reaches the compare
+    // endpoint while the guarded one never fetches.
+    const defCfg = join(tmp, 'server-config-import-guard.json');
+    writeFileSync(defCfg, JSON.stringify({ apiKey: null, autoUpdate: false }));
+    const defWork = join(tmp, 'import-guard-seed');
+    const defGh = join(tmp, 'import-guard-gh');
+    const defBare = join(defGh, 'demo5', 'data');
+    mkdirSync(defWork, { recursive: true });
+    mkdirSync(join(defWork, 'user', 'omp', 'agent', 'rules'), { recursive: true });
+    writeFileSync(join(defWork, 'user', 'omp', 'agent', 'rules', 'demo-rule.md'), '---\ndescription: demo rule\n---\n\nBody\n');
+    assert.equal(git(['init', '-q', '-b', 'main', defWork]).status, 0);
+    git(['-C', defWork, 'config', 'user.name', 't']);
+    git(['-C', defWork, 'config', 'user.email', 't@t']);
+    assert.equal(git(['-C', defWork, 'add', '-A']).status, 0);
+    assert.equal(git(['-C', defWork, 'commit', '-qm', 'seed']).status, 0);
+    mkdirSync(join(defGh, 'demo5'), { recursive: true });
+    assert.equal(git(['init', '-q', '--bare', '-b', 'main', defBare]).status, 0);
+    assert.equal(git(['-C', defWork, 'push', '-q', defBare, 'main']).status, 0);
+    // The compare endpoint answers every dashCheck ahead lookup; the import's own label
+    // fetch (a different endpoint shape) answers with an empty label. remoteHead is git.
+    const compareHits = [];
+    const defApi = createServer((req, res) => {
+      if (/^\/repos\/demo5\/data\/compare\//.test(req.url ?? '')) {
+        compareHits.push(Date.now());
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ahead_by: 1 }));
+        return;
+      }
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify([{ sha: '' }]));
+    });
+    await new Promise(resolve => defApi.listen(0, '127.0.0.1', resolve));
+    const defSrv = spawnServer(['--port', '0', '--config', defCfg, '--db', join(tmp, 'state-import-guard.db'), '--interval', '1'], {
+      ...testServerEnv,
+      ALATE_TEST_GH_BASE: pathToFileURL(defGh).href,
+      ALATE_TEST_GITHUB_API_BASE: `http://127.0.0.1:${defApi.address().port}`,
+      ALATE_TEST_WORKER_DELAY_MS: '1200',
+    });
+    try {
+      const { apiKey: defKey, base: defBase } = await awaitStartup(defSrv);
+      const defAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${defKey}` };
+      let r = await fetch(new URL(`${defBase}/api/import`), { method: 'POST', headers: defAuth, body: JSON.stringify({ source: 'https://github.com/demo5/data', kind: 'repo' }) });
+      assert.equal(r.status, 200, JSON.stringify(await r.json()));
+      const shaA = (await (await fetch(new URL('/api/state', defBase))).json()).source.importedSha;
+      assert.match(shaA, /^[0-9a-f]{40}$/);
+      compareHits.length = 0;
+      // The re-import holds the worker; the remote moves ahead inside the window, so only
+      // an unguarded mid-import check can see the ahead state.
+      const reImp = fetch(new URL(`${defBase}/api/import`), { method: 'POST', headers: defAuth, body: JSON.stringify({ source: 'https://github.com/demo5/data', kind: 'repo' }) });
+      await new Promise(resolve => setTimeout(resolve, 150));
+      assert.equal(git(['-C', defWork, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '--allow-empty', '-qm', 'ahead']).status, 0);
+      assert.equal(git(['-C', defWork, 'push', '-q', defBare, 'main']).status, 0);
+      const reRes = await reImp;
+      assert.equal(reRes.status, 200, JSON.stringify(await reRes.json()));
+      assert.equal(compareHits.length, 0, `no periodic check may fetch during an import: hits ${JSON.stringify(compareHits)}`);
+    } finally { await stopServer(defSrv); defApi.close(); }
+  }
+
+  {
+    // The local git deadline rides ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: a commit that hangs in
+    // a pre-commit hook dies by SIGTERM at the 300 ms override, so the edit fails with
+    // git's own refusal. The seed holds no identity, so identArgs prepends the -c pairs
+    // and the deadline args lead with them: the subcommand scan must skip them to find
+    // `commit`, and a mutant that walks the pairs backwards hangs the spawn outright.
+    const pcCfg = join(tmp, 'server-config-commit-deadline.json');
+    writeFileSync(pcCfg, JSON.stringify({ apiKey: null }));
+    const pcSeed = join(tmp, 'commit-deadline-seed');
+    mkdirSync(pcSeed, { recursive: true });
+    writeFileSync(join(pcSeed, 'rule.md'), '---\ndescription: commit deadline rule\n---\n\nBody\n');
+    assert.equal(git(['init', '-q', '-b', 'main', pcSeed]).status, 0);
+    assert.equal(git(['-C', pcSeed, 'add', '-A']).status, 0);
+    mkdirSync(join(pcSeed, '.git', 'hooks'), { recursive: true });
+    writeFileSync(join(pcSeed, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nsleep 2\nexit 0\n');
+    chmodSync(join(pcSeed, '.git', 'hooks', 'pre-commit'), 0o755);
+    const pcSrv = spawnServer(['--port', '0', '--config', pcCfg, '--db', join(tmp, 'state-commit-deadline.db')], {
+      ...testServerEnv,
+      ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: '300',
+    });
+    try {
+      const { apiKey: pcKey, base: pcBase } = await awaitStartup(pcSrv);
+      const pcAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${pcKey}` };
+      let r = await fetch(new URL(`${pcBase}/api/import`), { method: 'POST', headers: pcAuth, body: JSON.stringify({ source: pcSeed }) });
+      assert.equal(r.status, 200, JSON.stringify(await r.json()));
+      r = await fetch(new URL('/api/file', pcBase), { method: 'PUT', headers: pcAuth, body: JSON.stringify({ path: 'added.md', base: null, content: '---\ndescription: commit deadline added\n---\n\nBody\n', message: 'test: commit deadline' }) });
+      const pcText = await r.text();
+      assert.equal(r.status, 400, `the commit dies at the 300 ms override: ${r.status} ${pcText.slice(0, 300)}`);
+      assert.match(pcText, /git commit failed/, 'the refusal names the commit');
+    } finally { await stopServer(pcSrv); }
+  }
+
+  {
+    // A push is a network subcommand: it keeps the 15 s SIGKILL cap, so a slow pre-push
+    // hook still finishes inside it and the edit lands on the bare remote. A mutant that
+    // misclassifies the subcommand (the scan's start index, its -c comparison or the
+    // exhausted-scan return) gives the push the local deadline instead, and the 300 ms
+    // local override kills the hook mid-push, so the edit fails where it must succeed.
+    const ppCfg = join(tmp, 'server-config-push-deadline.json');
+    writeFileSync(ppCfg, JSON.stringify({ apiKey: null }));
+    const ppSeed = join(tmp, 'push-deadline-seed');
+    mkdirSync(ppSeed, { recursive: true });
+    writeFileSync(join(ppSeed, 'rule.md'), '---\ndescription: push deadline rule\n---\n\nBody\n');
+    assert.equal(git(['init', '-q', '-b', 'main', ppSeed]).status, 0);
+    assert.equal(git(['-C', ppSeed, '-c', 'user.name=t', '-c', 'user.email=t', 'add', '-A']).status, 0);
+    assert.equal(git(['-C', ppSeed, '-c', 'user.name=t', '-c', 'user.email=t', 'commit', '-qm', 'seed']).status, 0);
+    const ppBare = join(tmp, 'push-deadline.git');
+    assert.equal(git(['init', '-q', '--bare', '-b', 'main', ppBare]).status, 0);
+    git(['-C', ppSeed, 'remote', 'add', 'origin', ppBare]);
+    assert.equal(git(['-C', ppSeed, 'push', '-q', '-u', 'origin', 'main']).status, 0);
+    mkdirSync(join(ppSeed, '.git', 'hooks'), { recursive: true });
+    writeFileSync(join(ppSeed, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsleep 2\nexit 0\n');
+    chmodSync(join(ppSeed, '.git', 'hooks', 'pre-push'), 0o755);
+    const ppSrv = spawnServer(['--port', '0', '--data', realpathSync(ppSeed), '--config', ppCfg, '--db', join(tmp, 'state-push-deadline.db')], {
+      ...testServerEnv,
+      ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: '300',
+    });
+    try {
+      const { apiKey: ppKey, base: ppBase } = await awaitStartup(ppSrv);
+      const ppAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${ppKey}` };
+      // The --data boot trusts the source (ALAT-305), so every editor git call carries the
+      // -c safe.directory pair ahead of its subcommand, and the deadline args lead with it.
+      let r = await fetch(new URL('/api/file', ppBase), { method: 'PUT', headers: ppAuth, body: JSON.stringify({ path: 'added.md', base: null, content: '---\ndescription: push deadline added\n---\n\nEdited body\n', message: 'test: push deadline class' }) });
+      const ppBody = await r.json();
+      assert.equal(r.status, 200, `the push rides the network deadline: ${r.status} ${JSON.stringify(ppBody)}`);
+      assert.equal(ppBody.pushed, true, 'the edit pushed to the upstream');
+      assert.ok(git(['--git-dir', ppBare, 'show', 'main:added.md'], { encoding: 'utf8' }).stdout.includes('Edited body'), 'the push reached the bare remote');
+    } finally { await stopServer(ppSrv); }
   }
 
   {
