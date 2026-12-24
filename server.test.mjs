@@ -881,7 +881,10 @@ const sha1 = ghSha();
 // pinned version (read from install-user.mjs so the pair cannot drift) and accepts every
 // scan with a clean JSON report (the gate reads `--format json` stdout); SKILLSPECTOR_VENV
 // points nowhere, so resolution lands on this PATH stub.
-const SKILLSPECTOR_REF = /^const SKILLSPECTOR_REF = '([^']+)';/m.exec(readFileSync(join(repoRoot, 'install-user.mjs'), 'utf8'))[1];
+// The sandbox copy is Stryker-instrumented when the CLI config mutates install-user.mjs:
+// the pin literal keeps its single quotes behind the stryMutAct/stryCov wrappers, so the
+// match tolerates any wrapper expression before it. A real checkout matches unchanged.
+const SKILLSPECTOR_REF = /^const SKILLSPECTOR_REF = .*?'([^']+)'/m.exec(readFileSync(join(repoRoot, 'install-user.mjs'), 'utf8'))[1];
 const scannerStubDir = join(tmp, 'scanner-stub');
 mkdirSync(scannerStubDir, { recursive: true });
 writeFileSync(join(scannerStubDir, 'skillspector'), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'SkillSpector v${SKILLSPECTOR_REF.slice(1)}'; exit 0; fi\necho '{"issues":[],"suppressed":[],"suppressed_count":0}'\nexit 0\n`, { mode: 0o755 });
