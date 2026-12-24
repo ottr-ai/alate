@@ -1,9 +1,11 @@
 // Self-check for scripts/mutation-delta.mjs: node scripts/mutation-delta.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { buildMutateSpecs, matchGlob, mergeRanges, parseUnifiedDiffZero, selectFiles } from './mutation-delta.mjs';
+import { buildMutateSpecs, matchGlob, mergeRanges, parseUnifiedDiffZero, selectFiles, worktreeDiff } from './mutation-delta.mjs';
 
 // Diff fixtures parse to the exact expected entries (compared as entry arrays in
 // diff order).
@@ -171,14 +173,15 @@ assert.deepEqual(parse([
   '+d',
 ].join('\n')), [['adjacent.mjs', [[4, 7]]]]);
 
-// git-quoted path with a space.
+// git-quoted path with a space: git quotes the whole header argument, so the decoded
+// name still carries the b/ prefix and the parser strips it.
 assert.deepEqual(parse([
   'diff --git a/with space.md b/with space.md',
   '--- a/with space.md',
   '+++ "b/with space.md"',
   '@@ -2 +2 @@',
   '+quoted',
-].join('\n')), [['b/with space.md', [[2, 2]]]]);
+].join('\n')), [['with space.md', [[2, 2]]]]);
 
 // Unparsable hunk header after a +++ line: fails loud, naming the line.
 assert.throws(
@@ -253,6 +256,33 @@ assert.deepEqual([...selectFiles(new Map([['server.ts', [[10, 20]]]]), serverCfg
 assert.equal(selectFiles(new Map([['README.md', [[1, 2]]]]), serverCfg.mutate).size, 0);
 assert.deepEqual([...selectFiles(new Map([['install-user.mjs', [[1, 9]]]]), cliCfg.mutate).entries()], [['install-user.mjs', [[1, 9]]]]);
 assert.equal(selectFiles(new Map([['README.md', [[1, 2]]]]), cliCfg.mutate).size, 0);
+
+// Prefix hardening: a reviewer's diff.noprefix or diff.mnemonicPrefix must not change
+// the parsed keys, so the gate's diff forces the a/ and b/ prefixes and overrides both
+// settings. The fixture is a scratch repo whose worktree change touches a real
+// mutate-set name (server.ts): the pipeline below selects the file and prints its
+// range where the unfixed parser only produced keys that select nothing.
+const prefixRoot = mkdtempSync(join(tmpdir(), 'alat-delta-prefix-'));
+writeFileSync(join(prefixRoot, 'package.json'), '{}');
+writeFileSync(join(prefixRoot, 'server.ts'), 'const a = 1;\nconst b = 2;\n');
+const gitp = (...args) => spawnSync('git', args, { cwd: prefixRoot, encoding: 'utf8' });
+gitp('init', '-q');
+gitp('config', 'user.email', 'gate@example.com');
+gitp('config', 'user.name', 'prefix gate');
+gitp('add', '.');
+gitp('commit', '-qm', 'init');
+writeFileSync(join(prefixRoot, 'server.ts'), 'const a = 1;\nconst b = 22;\n');
+for (const [setting, value] of [['diff.mnemonicPrefix', 'true'], ['diff.noprefix', 'true']]) {
+  gitp('config', setting, value);
+  const diff = worktreeDiff('HEAD', prefixRoot);
+  assert.equal(diff.status, 0, diff.stderr);
+  const changed = parseUnifiedDiffZero(diff.stdout);
+  assert.deepEqual([...changed.keys()], ['server.ts'], `${setting}: keys must stay plain, got: ${[...changed.keys()].join(', ')}`);
+  const selected = selectFiles(changed, serverCfg.mutate);
+  assert.deepEqual([...selected.keys()], ['server.ts'], `${setting}: the mutate-set file must stay selected`);
+  assert.equal(buildMutateSpecs(selected), 'server.ts:2-2', `${setting}: the range must survive the forced prefixes`);
+}
+rmSync(prefixRoot, { recursive: true, force: true });
 
 // Property test with a self-contained seeded generator: no lib/data.mjs import here —
 // this file must not reach a mutated file. mulberry32, fixed seed, runs via PROP_RUNS.

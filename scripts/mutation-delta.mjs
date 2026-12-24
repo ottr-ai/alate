@@ -5,7 +5,9 @@
 //
 // The diff is git diff -U0 <ref>: the single-endpoint form diffs against the WORKTREE,
 // so the ranges always match the tree Stryker will sandbox, including uncommitted
-// edits. The optional second ref <head-ref> is the release-review two-ref form: it
+// edits. The a/ and b/ prefixes are forced (diff.noprefix and diff.mnemonicPrefix are
+// overridden), so the parsed keys never depend on the reviewer's git config. The
+// optional second ref <head-ref> is the release-review two-ref form: it
 // must resolve to HEAD, because the gate diffs the worktree and ranges that do not
 // match it would mutate the wrong lines; any other commit exits 2 before the diff. A CLI --mutate value replaces the config's mutate array, and Stryker unions
 // comma-split range patterns for the same file, so every spec repeats the exact
@@ -79,7 +81,8 @@ export const parseUnifiedDiffZero = text => {
 
 /**
  * parsePlusPath: the new-side path from a `+++ ` header body, or null for /dev/null.
- * Cuts a trailing tab field, strips the b/ prefix, and decodes git's C-style quoting;
+ * Cuts a trailing tab field, strips the b/ prefix — the quoted branch included, git
+ * quotes the prefix with the path — and decodes git's C-style quoting;
  * a quoted path JSON.parse cannot decode, or whose decode still looks octal-escaped,
  * fails loud — core.quotepath=off keeps real UTF-8 names raw, so octal escapes in a
  * quoted name mean an unreadable path.
@@ -101,7 +104,10 @@ const parsePlusPath = raw => {
     }
     if (path === null) throw new Error(`unparsable quoted path in diff header: ${segment}`);
     if (/\\[0-7]{3}/.test(path)) throw new Error(`octal-escaped path in diff header: ${segment}`);
-    return path === '' ? null : path;
+    // git quotes the whole header argument, prefix included, so the decoded name can
+    // still carry the b/ prefix: strip it like the unquoted branch does.
+    const unprefixed = path.startsWith('b/') ? path.slice(2) : path;
+    return unprefixed === '' ? null : unprefixed;
   }
   if (segment === '/dev/null') return null;
   if (segment.startsWith('b/')) return segment.slice(2);
@@ -237,6 +243,22 @@ const loadConfig = async (root, file) => {
 };
 
 /**
+ * worktreeDiff: the gate's `git diff -U0` of the worktree against a base. The explicit
+ * a/ and b/ prefixes with the diff.noprefix=false and diff.mnemonicPrefix=false
+ * overrides keep a reviewer's git config from changing the header paths: a w/ or
+ * prefixless path would parse to a key no mutate entry matches, and the gate would go
+ * green with zero mutants selected.
+ * @param {string} base
+ * @param {string} cwd
+ * @returns {import('node:child_process').SpawnSyncReturns<string>}
+ */
+export const worktreeDiff = (base, cwd) =>
+  spawnSync('git', [
+    '-c', 'core.quotepath=off', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false',
+    'diff', '-U0', '--no-color', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/', base,
+  ], { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+
+/**
  * main: verify the base ref, diff the worktree against it, and run each Stryker config
  * on the changed lines of its mutate set. An optional second argument names the head
  * ref and must resolve to HEAD, or the run exits 2 before the diff. Usage and
@@ -299,11 +321,7 @@ export const main = async () => {
     if (status.stdout.trim() !== '') {
       console.log('[mutation-delta] note: the worktree has uncommitted changes; ranges derive from the worktree diff');
     }
-    const diff = spawnSync('git', ['-c', 'core.quotepath=off', 'diff', '-U0', '--no-color', '--no-ext-diff', ref], {
-      cwd: root,
-      encoding: 'utf8',
-      maxBuffer: 256 * 1024 * 1024,
-    });
+    const diff = worktreeDiff(ref, root);
     if (diff.error || diff.status !== 0) {
       console.error(`mutation-delta: git failed: ${(diff.error?.message ?? diff.stderr ?? '').trim()}`);
       process.exitCode = 2;
