@@ -1574,9 +1574,10 @@ try {
 
   // 2g-boot. A --data source that holds the config or database directory refuses at boot
   // (ALAT-344): the boot import runs as a top-level await with no route to answer, so the
-  // server prints one line that names the protected directory and the fix and exits 1,
-  // instead of crashing with a worker stack trace that a compose restart loop repeats.
-  // The boot never serves.
+  // server prints one line that names the data source, the protected directory and the
+  // fix, and exits 1, instead of crashing with a worker stack trace that a compose
+  // restart loop repeats. The fix line's premise is pinned below: one move out of the
+  // data source keeps the refusal, both moves let the server bind.
   {
     const bootParent = mkdtempSync(join(tmp, 'boot-guard-'));
     const bootConf = join(bootParent, 'conf');
@@ -1599,9 +1600,49 @@ try {
     assert.ok(!outcome.buf.includes('alate server on '), 'the guarded boot never serves');
     const lines = outcome.buf.split('\n').filter(l => l.trim() !== '');
     assert.equal(lines.length, 1, `the guarded boot prints exactly one line: ${JSON.stringify(outcome.buf)}`);
-    assert.ok(lines[0].includes(bootConfReal), `the refusal names the protected directory: ${JSON.stringify(lines[0])}`);
-    assert.ok(lines[0].includes('move the config or the database out of the data directory'), `the refusal names the fix: ${JSON.stringify(lines[0])}`);
+    assert.ok(lines[0].includes(`the data source ${bootParent} holds`), `the refusal names the data source path: ${JSON.stringify(lines[0])}`);
+    assert.ok(lines[0].includes(`holds the protected directory ${bootConfReal}`), `the refusal names the protected directory path: ${JSON.stringify(lines[0])}`);
+    assert.ok(lines[0].includes('move the config and the database out of the data directory'), `the refusal names the fix: ${JSON.stringify(lines[0])}`);
     assert.ok(!outcome.buf.split('\n').some(l => /^\s+at /.test(l)), `no stack trace in the boot refusal: ${JSON.stringify(outcome.buf)}`);
+    // The fix line's premise: the worker refuses when any protected directory sits
+    // inside the data source, so one move is not enough. With only the database moved
+    // out, the config directory is still inside and the boot refuses again. With both
+    // out, the boot import runs and the server binds.
+    const outsideDb = join(tmp, 'boot-guard-outside-db');
+    const outcome2 = await new Promise((resolve, reject) => {
+      let buf = '';
+      const p2 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(bootConf, 'server-config.json'), '--db', join(outsideDb, 'a.db'), '--data', bootParent, '--interval', '100000']);
+      p2.stdout?.on('data', chunk => { buf += chunk; });
+      p2.stderr?.on('data', chunk => { buf += chunk; });
+      p2.once('close', (code, signal) => resolve({ code, signal, buf }));
+      setTimeout(() => reject(new Error(`one-move boot-guard server did not exit: ${buf.slice(-300)}`)), 10_000).unref();
+    });
+    assert.equal(outcome2.code, 1, `with only the database moved out, the boot still refuses: code ${outcome2.code} signal ${outcome2.signal} output ${JSON.stringify(outcome2.buf.slice(-400))}`);
+    assert.ok(!outcome2.buf.includes('alate server on '), 'the one-move boot never serves');
+    const lines2 = outcome2.buf.split('\n').filter(l => l.trim() !== '');
+    assert.equal(lines2.length, 1, `the one-move boot prints exactly one line: ${JSON.stringify(outcome2.buf)}`);
+    assert.ok(lines2[0].includes(`holds the protected directory ${bootConfReal}`), `the one-move refusal names the config directory: ${JSON.stringify(lines2[0])}`);
+    assert.ok(lines2[0].includes('move the config and the database out of the data directory'), `the one-move refusal repeats the fix: ${JSON.stringify(lines2[0])}`);
+
+    const outsideConf = join(tmp, 'boot-guard-outside-conf');
+    mkdirSync(outsideConf, { recursive: true });
+    writeFileSync(join(outsideConf, 'server-config.json'), JSON.stringify({ apiKey: bootKey }));
+    const p3 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(outsideConf, 'server-config.json'), '--db', join(outsideDb, 'cleared.db'), '--data', bootParent, '--interval', '100000']);
+    try {
+      const bound = await new Promise((resolve, reject) => {
+        let buf = '';
+        p3.stdout.on('data', chunk => {
+          buf += chunk;
+          if (buf.includes('alate server on ')) resolve(buf);
+        });
+        p3.once('exit', code => reject(new Error(`the both-moves boot exited early (${code}): ${buf.slice(-300)}`)));
+        setTimeout(() => reject(new Error(`the both-moves boot did not start: ${buf.slice(-300)}`)), 10_000).unref();
+      });
+      assert.ok(bound.includes('alate server on '), 'with both the config and the database moved out, the server binds');
+      assert.ok(!bound.includes('refusing to start'), 'the cleared layout prints no refusal');
+    } finally {
+      await stopServer(p3);
+    }
   }
 
   // 2h. A symlinked source keeps the live project root the link's parent (ALAT-319
