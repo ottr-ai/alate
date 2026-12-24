@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // Release-review mutation gate: builds Stryker --mutate line-range specs from the lines
 // changed since a git ref and runs both mutation configs on only those lines.
-// Plain node only. Usage: node scripts/mutation-delta.mjs <git-ref>
+// Plain node only. Usage: node scripts/mutation-delta.mjs <git-ref> [<head-ref>]
 //
 // The diff is git diff -U0 <ref>: the single-endpoint form diffs against the WORKTREE,
 // so the ranges always match the tree Stryker will sandbox, including uncommitted
-// edits. A CLI --mutate value replaces the config's mutate array, and Stryker unions
+// edits. The optional second ref <head-ref> is the release-review two-ref form: it
+// must resolve to HEAD, because the gate diffs the worktree and ranges that do not
+// match it would mutate the wrong lines; any other commit exits 2 before the diff. A CLI --mutate value replaces the config's mutate array, and Stryker unions
 // comma-split range patterns for the same file, so every spec repeats the exact
 // repo-relative path per range. Stryker never errors pre-dry-run on an empty mutate
 // list, so a config whose selected intersection is empty is skipped here instead.
@@ -235,31 +237,56 @@ const loadConfig = async (root, file) => {
 };
 
 /**
- * main: verify the ref, diff the worktree against it, and run each Stryker config on
- * the changed lines of its mutate set. Usage and environment errors exit 2; a failed
- * Stryker run marks exit 1 after both configs ran.
+ * main: verify the base ref, diff the worktree against it, and run each Stryker config
+ * on the changed lines of its mutate set. An optional second argument names the head
+ * ref and must resolve to HEAD, or the run exits 2 before the diff. Usage and
+ * environment errors exit 2; a failed Stryker run marks exit 1 after both configs ran.
  * @returns {Promise<void>}
  */
 export const main = async () => {
   const args = process.argv.slice(2);
-  if (args.length !== 1) {
-    console.error('usage: node scripts/mutation-delta.mjs <git-ref>');
+  if (args.length < 1 || args.length > 2) {
+    console.error('usage: node scripts/mutation-delta.mjs <git-ref> [<head-ref>]');
     process.exitCode = 2;
     return;
   }
-  const [ref] = args;
+  const [ref, headRef] = args;
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   try {
-    const head = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: root, encoding: 'utf8' });
-    if (head.error) {
-      console.error(`mutation-delta: git failed: ${head.error.message}`);
+    const baseRev = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: root, encoding: 'utf8' });
+    if (baseRev.error) {
+      console.error(`mutation-delta: git failed: ${baseRev.error.message}`);
       process.exitCode = 2;
       return;
     }
-    if (head.status !== 0) {
+    if (baseRev.status !== 0) {
       console.error(`mutation-delta: unknown ref ${ref}`);
       process.exitCode = 2;
       return;
+    }
+    if (headRef !== undefined) {
+      const headRev = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${headRef}^{commit}`], { cwd: root, encoding: 'utf8' });
+      if (headRev.error) {
+        console.error(`mutation-delta: git failed: ${headRev.error.message}`);
+        process.exitCode = 2;
+        return;
+      }
+      if (headRev.status !== 0) {
+        console.error(`mutation-delta: unknown head ref ${headRef}`);
+        process.exitCode = 2;
+        return;
+      }
+      const headCommit = spawnSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { cwd: root, encoding: 'utf8' });
+      if (headCommit.error || headCommit.status !== 0) {
+        console.error(`mutation-delta: git failed: ${(headCommit.error?.message ?? headCommit.stderr ?? '').trim()}`);
+        process.exitCode = 2;
+        return;
+      }
+      if (headRev.stdout.trim() !== headCommit.stdout.trim()) {
+        console.error(`mutation-delta: head ref ${headRef} is not HEAD (resolves to ${headRev.stdout.trim()}, HEAD is ${headCommit.stdout.trim()}); the delta gate diffs the worktree, so the second ref must resolve to HEAD`);
+        process.exitCode = 2;
+        return;
+      }
     }
     const status = spawnSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' });
     // spawnSync leaves error undefined (not null) on success, so every check here is

@@ -407,19 +407,28 @@ for (let i = 1; i <= runs; i++) {
 
 console.log(`EVIDENCE seed=${SEED} runs=${runs} ok`);
 
-// CLI behavior: usage and unknown-ref failures exit 2 before any Stryker spawn, so
-// these spawns are chain-safe. A successful full run is never spawned here.
+// CLI behavior: usage, unknown-ref and non-HEAD head-ref failures exit 2 before any
+// Stryker spawn, so these spawns are chain-safe. A successful full run is never spawned
+// here; the accepted two-ref form only runs through the guarded skip path below.
 const root = fileURLToPath(new URL('..', import.meta.url)).replace(/\/+$/, '');
 const script = join(root, 'scripts', 'mutation-delta.mjs');
 let cli = spawnSync(process.execPath, [script], { cwd: root, encoding: 'utf8' });
 assert.equal(cli.status, 2, cli.stderr);
 assert.ok(cli.stderr.includes('usage'), cli.stderr);
-cli = spawnSync(process.execPath, [script, 'a-ref', 'another-ref'], { cwd: root, encoding: 'utf8' });
+cli = spawnSync(process.execPath, [script, 'a-ref', 'another-ref', 'a-third'], { cwd: root, encoding: 'utf8' });
 assert.equal(cli.status, 2, cli.stderr);
 assert.ok(cli.stderr.includes('usage'), cli.stderr);
 cli = spawnSync(process.execPath, [script, 'no-such-ref-xyz'], { cwd: root, encoding: 'utf8' });
 assert.equal(cli.status, 2, cli.stderr);
 assert.ok(cli.stderr.includes('no-such-ref-xyz'), cli.stderr);
+// The two-ref release-review form: a head ref that resolves to another commit, and one
+// that resolves nowhere, both refuse with exit 2 and a message naming the head ref.
+cli = spawnSync(process.execPath, [script, 'HEAD', 'HEAD~1'], { cwd: root, encoding: 'utf8' });
+assert.equal(cli.status, 2, cli.stderr);
+assert.ok(cli.stderr.includes('HEAD~1') && cli.stderr.includes('not HEAD'), cli.stderr);
+cli = spawnSync(process.execPath, [script, 'HEAD', 'no-such-head-ref-xyz'], { cwd: root, encoding: 'utf8' });
+assert.equal(cli.status, 2, cli.stderr);
+assert.ok(cli.stderr.includes('no-such-head-ref-xyz'), cli.stderr);
 
 // Skip path: a ref whose worktree diff touches no mutate-set file runs no Stryker and
 // exits 0 with a skip line per config. Guarded: a tree with uncommitted mutate-set
@@ -433,6 +442,12 @@ if (!dirtyMutated.error && dirtyMutated.status === 0 && dirtyMutated.stdout.trim
   assert.ok(cli.stdout.includes('server config: no changed lines in its mutate set since HEAD; skipped'), cli.stdout);
   assert.ok(cli.stdout.includes('cli config: no changed lines in its mutate set since HEAD; skipped'), cli.stdout);
   assert.ok(cli.stdout.includes('total wall'), cli.stdout);
+  // The two-ref form starts the selection the same way: base HEAD with head HEAD diffs
+  // the empty worktree diff, so both configs print their skip line and exit 0.
+  cli = spawnSync(process.execPath, [script, 'HEAD', 'HEAD'], { cwd: root, encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.ok(cli.stdout.includes('server config: no changed lines in its mutate set since HEAD; skipped'), cli.stdout);
+  assert.ok(cli.stdout.includes('cli config: no changed lines in its mutate set since HEAD; skipped'), cli.stdout);
 } else {
   console.log('note: skipped the skip-path CLI case; the worktree diff touches mutate-set files');
 }

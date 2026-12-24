@@ -80,7 +80,10 @@ works for a dry run).
   quality, or uses the codebase-design or ponytail-audit skill.
   `npm run test:mutation:delta -- <ref>` is the release-review mutation gate: it runs both Stryker
   configs with `--mutate` set to the line ranges that `git diff -U0 <ref>` shows as changed (worktree
-  diff; ranges are 1-based and inclusive). The server config runs first, then the CLI config; the gate
+  diff; ranges are 1-based and inclusive). The release-review prompt passes two refs,
+  `npm run test:mutation:delta -- <base> <head>`: the script refuses (exit 2) a second ref that does
+  not resolve to HEAD, and with `<head> = HEAD` it diffs `<base>` against the worktree as in the
+  one-ref form. The server config runs first, then the CLI config; the gate
   runs the second config even when the first failed, so one run collects the findings of both halves. A
   config whose mutate set holds no changed line since the ref is skipped with a printed notice. A run
   fails when the changed lines' mutation score sits below that config's break threshold: that failure is

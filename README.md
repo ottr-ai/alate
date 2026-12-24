@@ -282,7 +282,7 @@ The guard also ignores `plugins/cache` and `plugins/node_modules` under `.omp`, 
 The platform seed rewrites plugin dependency shims there. Other paths under `plugins/` stay watched.
 
 `npm test` runs this chain's checks after an `npm ci`.
-`npm run test:mutation:delta -- <ref>` runs the two Stryker configs with `--mutate` limited to the lines changed since `<ref>`. AGENTS.md Commands documents it as the release-review mutation gate, with its measured wall time.
+`npm run test:mutation:delta -- <ref>` runs the two Stryker configs with `--mutate` limited to the lines changed since `<ref>`. It also takes the release-review two-ref form: `npm run test:mutation:delta -- <base> <head>` diffs `<base>` against the worktree, and the script refuses a `<head>` that does not resolve to HEAD. AGENTS.md Commands documents it as the release-review mutation gate, with its measured wall time.
 
 CI runs this chain on every push. `release.yml` builds a multi-arch Docker image and publishes it to `ghcr.io/ottr-ai/alate` on each GitHub release, tagged `latest`, `vX.Y.Z` and `X.Y.Z`.
 
