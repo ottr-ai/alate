@@ -263,6 +263,34 @@ try {
   assert.match(r.stdout, /projects\/delta\/AGENTS\.MD — rejected: hidden character U\+202E at .+/, r.stdout);
   assert.match(r.stdout, /projects\/delta\/notes\.Mdc — rejected: hidden character U\+202E at .+/, r.stdout);
 
+  // (l2) A refused run writes nothing, and the plan pass's removal decision for a laced
+  // checkout copy is no exception: the unlink waits for the write pass, after every path
+  // guard passed. A laced AGENTS.md whose checkout copy matches the snapshot (ours to
+  // remove) is followed by an item whose snapshot source is a symlink that escapes the
+  // snapshot; the guard refuses the whole run, and the checkout AGENTS.md keeps its
+  // original bytes. Fails on a7dbbde, which unlinked the checkout copy in the plan pass
+  // before the later item's guard refused the run.
+  {
+    const wsR = join(tmp, 'ws-refusal');
+    mkdirSync(join(wsR, 'epsilon'), { recursive: true });
+    const laced = '# epsilon \u200B rules\n';
+    manifest({ contextFiles: ['AGENTS.md'], projects: { epsilon: ['link.txt'] } });
+    put(data, 'projects/epsilon/AGENTS.md', laced);
+    writeFileSync(join(wsR, 'epsilon', 'AGENTS.md'), laced); // identical checkout copy: ours to remove
+    writeFileSync(join(tmp, 'link-target'), 'target\n');
+    symlinkSync(join(tmp, 'link-target'), snapOf('epsilon', 'link.txt')); // escapes the snapshot
+    const resultsR = join(tmp, 'results-r.json');
+    r = run(['--data', data, '--root', wsR], { env: { ...process.env, ALATE_PROVISION_RESULTS: resultsR } });
+    assert.equal(r.status, 1, `the escaping symlink must refuse the run: ${r.stdout}`);
+    assert.match(r.stderr, /Source .*link\.txt is outside/, r.stderr);
+    assert.ok(!r.stdout.includes('removed projects/epsilon/AGENTS.md'), `a refusal removed a checkout file during the plan pass: ${r.stdout}`);
+    assert.equal(readFileSync(join(wsR, 'epsilon', 'AGENTS.md'), 'utf8'), laced, 'a refused run must leave the checkout file with its original bytes');
+    const parsedR = JSON.parse(readFileSync(resultsR, 'utf8'));
+    assert.equal(parsedR.fatal, true, 'the guard refusal is a whole-run refusal');
+    assert.match(parsedR.error, /is outside/);
+    assert.deepEqual(parsedR.items.map(it => [it.item, it.status]), [['projects/epsilon/AGENTS.md', 'rejected']], `unexpected results items: ${r.stdout}`);
+  }
+
   // (j) No --root: the exact note on both streams, exit 0.
   r = run(['--data', data]);
   assert.equal(r.status, 0, r.stderr);

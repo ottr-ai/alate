@@ -83,9 +83,12 @@ function install(root, manifestPath) {
     console.log(`note: ${statePath} is not a valid capture baseline (${/** @type {Error} */ (err).message}); every file counts as having no baseline`);
   }
 
-  // Plan pass: guards and decisions only, so a refusal happens before any write.
+  // Plan pass: guards and decisions only, so a refusal happens before any write. Removal
+  // decisions are recorded, never executed here: the unlink runs in the write pass below.
   /** @type {Plan[]} */
   const plan = [];
+  /** @type {{ key: string, dest: string }[]} */
+  const removals = [];
   /** @type {Set<string>} */
   const touched = new Set();
   let absentContext = 0;
@@ -136,8 +139,7 @@ function install(root, manifestPath) {
           entry.report = report.length > 4000 ? `${report.slice(0, 4000)}…` : report;
           items.push(entry);
           if (machine && (fpMachine === fpSnap || (base !== null && fpMachine === base))) {
-            unlinkSync(dest);
-            console.log(`removed projects/${key} from ${dest} (the snapshot copy installed here before is rejected now)`);
+            removals.push({ key, dest }); // recorded here; the write pass unlinks it after every guard passed
           } else if (machine) {
             console.log(`kept projects/${key} at ${dest} (the machine copy changed since the last capture; it is not ours to delete)`);
           }
@@ -177,6 +179,11 @@ function install(root, manifestPath) {
   // the chmodSync enforces it on an existing dest: when the truth is known, a filesystem
   // 0777 never survives a write. Keys already hold forward slashes.
   const execPaths = resolveExecPaths(data.dir);
+  // The plan pass passed every guard: run the recorded removals now, before any write.
+  for (const removal of removals) {
+    unlinkSync(removal.dest);
+    console.log(`removed projects/${removal.key} from ${removal.dest} (the snapshot copy installed here before is rejected now)`);
+  }
   let added = 0, updated = 0, unchanged = 0;
   /** @type {Record<string, string>} */
   const updates = {};
