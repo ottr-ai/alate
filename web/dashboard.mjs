@@ -630,6 +630,34 @@ const remoteUrl = (name, host = '') => (existsSync(name) ? name : `${GH_BASE ?? 
 // bounds the whole call, so a slow-dribble transfer or a non-http stall ends too.
 const GIT_NET_TIMEOUT_MS = 15000;
 
+// Local git children (add, commit with the repo's own hooks, config, rev-parse) get a
+// much larger deadline with SIGTERM instead of SIGKILL: a hook-heavy commit may run for
+// minutes, and SIGTERM lets git run its own lockfile cleanup first, so a deadline kill
+// cannot strand .git/index.lock in the operator's work tree (SIGKILL strands it, and
+// every later git call there fails on the stale lock). Network subcommands keep the
+// short SIGKILL cap above: a stalled remote holds no operator lock. The override keeps
+// the SIGTERM path testable without a real long hook (ALATE_TEST_FETCH_TIMEOUT_MS form).
+const GIT_LOCAL_TIMEOUT_MS = 120000;
+/** @returns {number} */
+const gitLocalTimeoutMs = () => { const n = Number(process.env.ALATE_TEST_GIT_LOCAL_TIMEOUT_MS); return n > 0 ? n : GIT_LOCAL_TIMEOUT_MS; };
+
+// The git subcommand of runGit-style args: identity pins (-c k=v) may precede it.
+/** @param {string[]} args @returns {string} */
+const gitSubcommand = args => {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '-c') { i++; continue; }
+    return args[i];
+  }
+  return '';
+};
+
+// Deadline and signal of a git spawn: the four network subcommands keep the short
+// SIGKILL cap, every local subcommand gets the longer SIGTERM deadline.
+/** @param {string[]} args @returns {{ timeout: number, killSignal: NodeJS.Signals }} */
+const gitSpawnDeadline = args => (['clone', 'ls-remote', 'fetch', 'push'].includes(gitSubcommand(args))
+  ? { timeout: GIT_NET_TIMEOUT_MS, killSignal: 'SIGKILL' }
+  : { timeout: gitLocalTimeoutMs(), killSignal: 'SIGTERM' });
+
 // Host of a git URL; '' for a local path (gitAuthEnv attaches no auth there either way).
 /** @param {string} url @returns {string} */
 const urlHost = url => { try { return new URL(url).host; } catch { return ''; } };
@@ -652,14 +680,14 @@ function cloneRepo(spec, parsed, token) {
   const active = token ?? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN;
   const dir = mkdtempSync(join(tmpdir(), 'alate-dashboard-'));
   const { args: gitArgs, env } = cloneCommand(url, parsed.ref, gitTokenFor(active, url), dir, repoGitBase());
-  const git = spawnSync('git', gitArgs, { env, stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8', timeout: GIT_NET_TIMEOUT_MS, killSignal: 'SIGKILL' });
+  const git = spawnSync('git', gitArgs, { env, stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8', ...gitSpawnDeadline(gitArgs) });
   if (git.status !== 0) {
     rmSync(dir, { recursive: true, force: true }); // our own fresh temp dir only
     const stderr = redactSecrets(git.stderr ?? '', active).trim();
     throw Object.assign(new Error(`git clone failed for ${parsed.name}${parsed.ref ? `@${parsed.ref}` : ''}${stderr ? `: ${stderr}` : ''}`), { status: 400 });
   }
   // HEAD sha at clone time: the baseline the periodic remote check compares against.
-  const head = spawnSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { env: serverGitEnv(), stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', timeout: GIT_NET_TIMEOUT_MS, killSignal: 'SIGKILL' });
+  const head = spawnSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { env: serverGitEnv(), stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', ...gitSpawnDeadline(['rev-parse', 'HEAD']) });
   if (head.status !== 0) {
     rmSync(dir, { recursive: true, force: true });
     throw new Error(`cannot read cloned HEAD for ${parsed.name}`);
@@ -1001,7 +1029,7 @@ function runGit(dir, args, env = serverGitEnv()) {
   try {
     if (trustedSourceDir !== null && realpathSync(dir) === trustedSourceDir) safe = ['-c', `safe.directory=${trustedSourceDir}`];
   } catch { /* a missing dir is git's own error */ }
-  return spawnSync('git', ['-C', dir, ...safe, ...args], { env, encoding: 'utf8', timeout: GIT_NET_TIMEOUT_MS, killSignal: 'SIGKILL' });
+  return spawnSync('git', ['-C', dir, ...safe, ...args], { env, encoding: 'utf8', ...gitSpawnDeadline(args) });
 }
 
 // Repo-source git (alate's own temp clone, ls-remote, push with the token): the isolated
@@ -1728,8 +1756,7 @@ async function remoteHead(name, ref, token, host = '', recorded = null) {
     const git = spawn('git', ['ls-remote', url, ref || 'HEAD'], {
       env: gitAuthEnv(url, gitTokenFor(token ?? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN, url, recorded), repoGitBase()),
       stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: GIT_NET_TIMEOUT_MS,
-      killSignal: 'SIGKILL',
+      ...gitSpawnDeadline(['ls-remote']),
     });
     let out = '';
     git.stdout.on('data', chunk => { out += chunk; });

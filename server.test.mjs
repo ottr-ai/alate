@@ -10421,6 +10421,65 @@ exit 0
   }
 
   {
+    // A pre-commit hook that outlasts a git deadline. The local commit deadline must
+    // never SIGKILL git: SIGKILL strands .git/index.lock in the operator's work tree,
+    // and every later git call there fails on the stale lock. The local deadline kills
+    // with SIGTERM, so git runs its own lockfile cleanup first: a slow hook either
+    // finishes inside the cap (the commit lands) or the edit fails clean (no lock
+    // left). POSIX-only: the hook is an sh script.
+    if (process.platform !== 'win32') {
+      const hookSrc = join(tmp, 'hook-cap-source');
+      assert.equal(git(['init', '-q', '-b', 'main', hookSrc]).status, 0);
+      writeFileSync(join(hookSrc, 'notes.md'), 'seed notes\n');
+      git(['-C', hookSrc, 'config', 'user.name', 't']);
+      git(['-C', hookSrc, 'config', 'user.email', 't@t']);
+      assert.equal(git(['-C', hookSrc, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', hookSrc, 'commit', '-qm', 'seed']).status, 0);
+      const hookStarted = join(tmp, 'hook-cap-started');
+      const hookFile = join(hookSrc, '.git', 'hooks', 'pre-commit');
+      writeFileSync(hookFile, `#!/bin/sh\ntouch '${hookStarted}'\nsleep 20\n`, { mode: 0o755 });
+      const hookLock = join(hookSrc, '.git', 'index.lock');
+      // A fresh config per server: the first boot writes its generated key into the
+      // config file, and a second boot of the same file would print no key line.
+      const hookEdit = async (content, dbName, override) => {
+        const hookCfg = join(tmp, `server-config-hook-cap-${dbName}.json`);
+        writeFileSync(hookCfg, JSON.stringify({ apiKey: null }));
+        const env = { ...testServerEnv, ...(override ? { ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: override } : {}) };
+        const srv = spawnServer(['--port', '0', '--config', hookCfg, '--db', join(tmp, dbName)], env);
+        try {
+          const { apiKey: key, base: srvBase } = await awaitStartup(srv);
+          const auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
+          const ir = await fetch(new URL(`${srvBase}/api/import`), { method: 'POST', headers: auth, body: JSON.stringify({ source: hookSrc }) });
+          assert.equal(ir.status, 200, JSON.stringify(await ir.json()));
+          const before = await (await fetch(new URL('/api/file?path=notes.md', srvBase), { headers: auth })).json();
+          const er = await fetch(new URL('/api/file', srvBase), { method: 'PUT', headers: auth, body: JSON.stringify({ path: 'notes.md', content, base: before.hash, message: 'test: slow pre-commit hook' }) });
+          return { status: er.status, body: await er.json() };
+        } finally { await stopServer(srv); }
+      };
+      // A hook that finishes inside the default local deadline: the commit succeeds and
+      // leaves no lock. The 20 s sleep also pins the default deadline to outlast a real
+      // hook, which the old 15 s network cap did not.
+      const slowOk = await hookEdit('seed notes\nslow hook inside the cap\n', 'state-hook-cap-ok.db');
+      assert.equal(slowOk.status, 200, JSON.stringify(slowOk.body));
+      assert.ok(slowOk.body.commit, 'the commit finished inside the local deadline');
+      assert.equal(existsSync(hookStarted), true, 'the pre-commit hook ran');
+      assert.equal(existsSync(hookLock), false, 'the finished commit left no .git/index.lock');
+      // A hook beyond an injected local deadline: git dies by SIGTERM, its own lockfile
+      // cleanup removes .git/index.lock, and the edit fails client-safe.
+      rmSync(hookStarted, { force: true });
+      const slowRefused = await hookEdit('seed notes\nslow hook beyond the cap\n', 'state-hook-cap-term.db', '400');
+      assert.equal(slowRefused.status, 400, JSON.stringify(slowRefused.body));
+      assert.match(String(slowRefused.body.error ?? ''), /^git commit failed/);
+      assert.equal(existsSync(hookStarted), true, 'the pre-commit hook started before the deadline');
+      assert.equal(existsSync(hookLock), false, 'the SIGTERM deadline left no .git/index.lock');
+      // The work tree stays usable: a later commit runs because the lock is gone (the
+      // hook goes first, so its own sleep cannot stall this probe).
+      rmSync(hookFile, { force: true });
+      assert.equal(git(['-C', hookSrc, 'commit', '--allow-empty', '-qm', 'after the deadline']).status, 0, 'a later commit succeeds after the deadline kill');
+    }
+  }
+
+  {
     // An edit queued behind an in-flight import runs against the state that import
     // stored: the base hash read from the replaced source must be refused, and the
     // import's source must survive. An edit dispatched outside importChain carried a
