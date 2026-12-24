@@ -27,8 +27,10 @@ export function diffLines(a, b) {
   return hunks;
 }
 
-// A bundle name list (skills.txt, plugins.txt): one name per line; `#` starts a comment.
-const listEntry = (line) => line.replace(/#.*/, '').trim();
+// A bundle name list (skills.txt, plugins.txt): one name per line; `#` comments and
+// blank lines. A `#` after a name is not a comment: parseNameList refuses that line,
+// so the editor keeps the raw line and does not tick the name.
+const listEntry = (line) => { const t = line.trim(); return t.startsWith('#') ? '' : t; };
 export function listNames(text) {
   return new Set(text.split('\n').map(listEntry).filter(Boolean));
 }

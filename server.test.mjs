@@ -539,7 +539,13 @@ assert.deepEqual(diffLines(['a'], ['a']), []);
 assert.equal(setListName('# core\nalpha\n\nbeta\n', 'gamma', true), '# core\nalpha\n\nbeta\ngamma\n');
 assert.equal(setListName('# core\nalpha\n\nbeta\n', 'alpha', false), '# core\n\nbeta\n');
 assert.equal(setListName('alpha', 'beta', true), 'alpha\nbeta\n');
-assert.equal(setListName('alpha # pinned\n', 'alpha', false), '');
+// A trailing `#` is not a comment: parseNameList refuses the line, so the editor keeps
+// it and does not tick the name; a toggle only adds or removes a clean name line.
+assert.ok(!listNames('shared # x\n').has('shared'), 'a trailing comment must not tick the name');
+assert.deepEqual([...listNames('shared # x\n')], ['shared # x'], 'the raw line stays the one entry');
+assert.equal(setListName('shared # x\n', 'shared', true), 'shared # x\nshared\n', 'toggling on adds a clean name line');
+assert.equal(setListName('shared # x\nshared\n', 'shared', false), 'shared # x\n', 'toggling off removes only the clean name line');
+assert.equal(setListName('alpha # pinned\n', 'alpha', false), 'alpha # pinned\n');
 forAll(rand => {
   const pool = ['a', 'b', 'c', 'd'];
   const pick = () => pool[Math.floor(rand() * pool.length)];
