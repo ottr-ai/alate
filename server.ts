@@ -766,11 +766,13 @@ async function selectSource(spec: string, kind?: string, token = dashToken(), fr
   noteTokenHost(spec, kind)
   opsQueued++
   const run = importChain.then(async () => {
-    // Same re-check as the editor write: an import queued behind an earlier op must not
-    // switch the source once a provision has started.
-    if (running) throw Object.assign(new Error('provision already running'), { status: 409 })
-    importing = true
     try {
+      // Same re-check as the editor write: an import queued behind an earlier op must
+      // not switch the source once a provision has started. Inside the try: the refusal
+      // must release the queue counter in the finally below, or every later provision
+      // would answer 409 until restart.
+      if (running) throw Object.assign(new Error('provision already running'), { status: 409 })
+      importing = true
       const next = await runImport({ dbFile, state: dashState, spec, kind, token, tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs })
       const changed = dashState.source?.spec !== next.source.spec || dashState.source?.kind !== next.source.kind
       const newCommit = next.source.kind === 'repo' && !!next.source.importedSha && next.source.importedSha !== dashState.source?.importedSha
@@ -960,7 +962,10 @@ app.post<{ Body: ImportBody | undefined }>('/api/import', { bodyLimit: 64 * 1024
   // An import requested during a provision waits for it and starts before any later
   // provision can: provisionEnded settles before the handler answers, and selectSource
   // queues the import synchronously, ahead of the next request.
-  while (running) await provisionEnded
+  // Test seam: ALATE_TEST_IMPORT_RUNNING_WAIT_OFF drops this wait, so a test can queue
+  // an import while a provision holds running true — the one state where the chain
+  // callback's re-check fires. The seam pins the queue-counter release on that refusal.
+  while (running && process.env.ALATE_TEST_IMPORT_RUNNING_WAIT_OFF !== '1') await provisionEnded
   let queuedCheck = false
   try {
     queuedCheck = await selectSource(body.source, body.kind as string | undefined)

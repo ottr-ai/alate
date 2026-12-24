@@ -11070,6 +11070,46 @@ exit 0
   }
 
   {
+    // The running re-check inside selectSource must release the queue counter when it
+    // refuses. A refusal that skipped the callback's finally would leave opsQueued above
+    // zero forever: every later POST /provision would answer 409 `import or file write
+    // in progress` until restart, and dashCheck plus the deferred check would return
+    // early for good. The wait-off seam queues an /api/import while the provision gate
+    // holds running true — the one state where the re-check fires — and the follow-up
+    // provision must run clean.
+    const leakCfg = join(tmp, 'server-config-sel-leak.json');
+    writeFileSync(leakCfg, JSON.stringify({ apiKey: null }));
+    const leakDir = join(tmp, 'sel-leak-src');
+    mkdirSync(leakDir, { recursive: true });
+    writeFileSync(join(leakDir, 'rule.md'), '---\ndescription: leak rule\n---\n\nBody\n');
+    const leakGate = join(tmp, 'sel-leak-provision-gate');
+    const leakSrv = spawnServer(['--port', '0', '--config', leakCfg, '--db', join(tmp, 'state-sel-leak.db')], { ...testServerEnv, ALATE_TEST_PROVISION_GATE: leakGate, ALATE_TEST_IMPORT_RUNNING_WAIT_OFF: '1' });
+    try {
+      const { apiKey: leakKey, base: leakBase } = await awaitStartup(leakSrv);
+      const leakAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${leakKey}` };
+      const leakGet = async route => fetch(new URL(route, leakBase), { headers: { Authorization: `Bearer ${leakKey}` } });
+      let r = await fetch(new URL(`${leakBase}/api/import`), { method: 'POST', headers: leakAuth, body: JSON.stringify({ source: leakDir }) });
+      assert.equal(r.status, 200, JSON.stringify(await r.json()));
+      // The provision holds running true on the gate while the import queues behind it.
+      writeFileSync(leakGate, '');
+      const provP = fetch(new URL('/provision', leakBase), { method: 'POST', headers: leakAuth, body: '{}' });
+      await waitFor(async () => (await (await leakGet('/health')).json()).running === true, 10_000);
+      const impRes = await fetch(new URL(`${leakBase}/api/import`), { method: 'POST', headers: leakAuth, body: JSON.stringify({ source: leakDir }) });
+      const impText = await impRes.text();
+      assert.equal(impRes.status, 409, `the queued import refuses while the provision runs: ${impText}`);
+      assert.equal(JSON.parse(impText).error, 'provision already running', 'the refusal comes from the chain re-check, not the wait');
+      rmSync(leakGate, { force: true });
+      const provRes = await provP;
+      assert.equal(provRes.status, 200, 'the provision completes after the gate release');
+      // The refusal released the queue counter: the next provision runs, it does not
+      // answer the leaked-counter 409.
+      r = await fetch(new URL('/provision', leakBase), { method: 'POST', headers: leakAuth, body: '{}' });
+      const afterText = await r.text();
+      assert.equal(r.status, 200, `the queue counter must be released after the refused import: ${r.status} ${afterText}`);
+    } finally { await stopServer(leakSrv); }
+  }
+
+  {
     // dashCheck's re-check after the ahead lookup must honor `running`: a provision that
     // starts while the lookup awaits the count API drops the check. Without the guard the
     // resumed check writes its update state mid-provision and autoUpdate imports during it.
