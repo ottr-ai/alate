@@ -1766,4 +1766,4 @@ async function remoteHead(name, ref, token, host = '', recorded = null) {
   });
 }
 
-export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, setCountTokenHost, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource };
+export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, setCountTokenHost, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };

@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { forAll, keepTemp } from './lib/data.mjs';
 
 import { diffLines, listNames, setListName } from './web/diff.mjs';
-import { originCovers, withoutOrigin, withOwnText } from './web/dashboard.mjs';
+import { gitSpawnDeadline, originCovers, withoutOrigin, withOwnText } from './web/dashboard.mjs';
 import { mergeLineSources, mergeNamedSources } from './lib/bundles.mjs';
 import { checkUpdates, cmpVer, initUpdates, isValidUpdateRecord, loadUpdates, rowErrorText } from './lib/updates.mjs';
 import { SHIPPED_REPO, SHIPPED_PIN, shippedSkills } from './lib/shipped.mjs';
@@ -10421,6 +10421,25 @@ exit 0
   }
 
   {
+    // The closed network set (clone, ls-remote, fetch, push) keeps the 15 s SIGKILL cap
+    // and every local subcommand takes the 120 s SIGTERM deadline. Direct classifier
+    // asserts: fetch has no caller to drive, and each element of the card's closed set
+    // needs its own pin, so a mutant that drops one from the list cannot pass
+    // (ALAT-327 send-back).
+    const net327 = { timeout: 15000, killSignal: 'SIGKILL' };
+    const local327 = { timeout: 120000, killSignal: 'SIGTERM' };
+    assert.deepEqual(gitSpawnDeadline(['clone', '--quiet', '--depth', '1', 'https://x/own/data', '/tmp/d']), net327, 'clone keeps the network cap');
+    assert.deepEqual(gitSpawnDeadline(['ls-remote', 'https://x/own/data', 'HEAD']), net327, 'ls-remote keeps the network cap');
+    assert.deepEqual(gitSpawnDeadline(['fetch', 'origin']), net327, 'fetch keeps the network cap');
+    assert.deepEqual(gitSpawnDeadline(['push']), net327, 'push keeps the network cap');
+    assert.deepEqual(gitSpawnDeadline(['push', 'origin', 'HEAD:main']), net327, 'the repo-source push form keeps the network cap');
+    assert.deepEqual(gitSpawnDeadline(['-c', 'user.name=alate', '-c', 'user.email=alate@localhost', 'commit', '-m', 'x', '--', 'notes.md']), local327, 'a commit behind identity pins takes the local deadline');
+    for (const args327 of [['add', '-A', '--', 'notes.md'], ['config', 'user.email'], ['rev-parse', '--is-inside-work-tree'], ['rev-list', '--count', 'HEAD'], ['ls-files', '--stage', '-z']]) {
+      assert.deepEqual(gitSpawnDeadline(args327), local327, `the local subcommand ${args327[0]} takes the local deadline`);
+    }
+  }
+
+  {
     // A pre-commit hook that outlasts a git deadline. The local commit deadline must
     // never SIGKILL git: SIGKILL strands .git/index.lock in the operator's work tree,
     // and every later git call there fails on the stale lock. The local deadline kills
@@ -10441,7 +10460,7 @@ exit 0
       const hookLock = join(hookSrc, '.git', 'index.lock');
       // A fresh config per server: the first boot writes its generated key into the
       // config file, and a second boot of the same file would print no key line.
-      const hookEdit = async (content, dbName, override) => {
+      const hookEdit = async (editSrc, content, dbName, override) => {
         const hookCfg = join(tmp, `server-config-hook-cap-${dbName}.json`);
         writeFileSync(hookCfg, JSON.stringify({ apiKey: null }));
         const env = { ...testServerEnv, ...(override ? { ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: override } : {}) };
@@ -10449,7 +10468,7 @@ exit 0
         try {
           const { apiKey: key, base: srvBase } = await awaitStartup(srv);
           const auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
-          const ir = await fetch(new URL(`${srvBase}/api/import`), { method: 'POST', headers: auth, body: JSON.stringify({ source: hookSrc }) });
+          const ir = await fetch(new URL(`${srvBase}/api/import`), { method: 'POST', headers: auth, body: JSON.stringify({ source: editSrc }) });
           assert.equal(ir.status, 200, JSON.stringify(await ir.json()));
           const before = await (await fetch(new URL('/api/file?path=notes.md', srvBase), { headers: auth })).json();
           const er = await fetch(new URL('/api/file', srvBase), { method: 'PUT', headers: auth, body: JSON.stringify({ path: 'notes.md', content, base: before.hash, message: 'test: slow pre-commit hook' }) });
@@ -10459,7 +10478,7 @@ exit 0
       // A hook that finishes inside the default local deadline: the commit succeeds and
       // leaves no lock. The 20 s sleep also pins the default deadline to outlast a real
       // hook, which the old 15 s network cap did not.
-      const slowOk = await hookEdit('seed notes\nslow hook inside the cap\n', 'state-hook-cap-ok.db');
+      const slowOk = await hookEdit(hookSrc, 'seed notes\nslow hook inside the cap\n', 'state-hook-cap-ok.db');
       assert.equal(slowOk.status, 200, JSON.stringify(slowOk.body));
       assert.ok(slowOk.body.commit, 'the commit finished inside the local deadline');
       assert.equal(existsSync(hookStarted), true, 'the pre-commit hook ran');
@@ -10467,7 +10486,7 @@ exit 0
       // A hook beyond an injected local deadline: git dies by SIGTERM, its own lockfile
       // cleanup removes .git/index.lock, and the edit fails client-safe.
       rmSync(hookStarted, { force: true });
-      const slowRefused = await hookEdit('seed notes\nslow hook beyond the cap\n', 'state-hook-cap-term.db', '400');
+      const slowRefused = await hookEdit(hookSrc, 'seed notes\nslow hook beyond the cap\n', 'state-hook-cap-term.db', '400');
       assert.equal(slowRefused.status, 400, JSON.stringify(slowRefused.body));
       assert.match(String(slowRefused.body.error ?? ''), /^git commit failed/);
       assert.equal(existsSync(hookStarted), true, 'the pre-commit hook started before the deadline');
@@ -10476,6 +10495,98 @@ exit 0
       // hook goes first, so its own sleep cannot stall this probe).
       rmSync(hookFile, { force: true });
       assert.equal(git(['-C', hookSrc, 'commit', '--allow-empty', '-qm', 'after the deadline']).status, 0, 'a later commit succeeds after the deadline kill');
+      // The deadline must also fire during git add: add holds .git/index.lock the same
+      // way commit does. A clean filter configured after the seed stalls the add under
+      // the injected deadline; SIGTERM leaves no lock and the edit fails client-safe.
+      const addSrc = join(tmp, 'add-cap-source');
+      assert.equal(git(['init', '-q', '-b', 'main', addSrc]).status, 0);
+      writeFileSync(join(addSrc, 'notes.md'), 'seed notes\n');
+      git(['-C', addSrc, 'config', 'user.name', 't']);
+      git(['-C', addSrc, 'config', 'user.email', 't@t']);
+      assert.equal(git(['-C', addSrc, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', addSrc, 'commit', '-qm', 'seed']).status, 0);
+      writeFileSync(join(addSrc, '.gitattributes'), '*.md filter=slow\n');
+      assert.equal(git(['-C', addSrc, 'config', 'filter.slow.clean', 'sleep 4; cat']).status, 0);
+      const addLock = join(addSrc, '.git', 'index.lock');
+      const slowAdd = await hookEdit(addSrc, 'seed notes\nslow clean filter\n', 'state-add-cap.db', '400');
+      assert.equal(slowAdd.status, 400, JSON.stringify(slowAdd.body));
+      assert.match(String(slowAdd.body.error ?? ''), /^git add failed/);
+      assert.equal(existsSync(addLock), false, 'the SIGTERM deadline left no .git/index.lock after the add kill');
+      assert.equal(git(['-C', addSrc, 'commit', '--allow-empty', '-qm', 'after the add deadline']).status, 0, 'a later commit succeeds after the add kill');
+    }
+  }
+
+  {
+    // A stalled clone (server-git-network-children-no-deadline): a repo-source import
+    // whose clone stalls must give up within the 15 s network cap and must never wait
+    // for the local deadline. A TCP peer that accepts and never answers stands in for
+    // the stalled remote, the same stand-in the ls-remote check above uses.
+    if (process.platform !== 'win32') {
+      const socketsClone = new Set();
+      const clonePeer = createStallServer(sock => {
+        socketsClone.add(sock);
+        sock.on('close', () => socketsClone.delete(sock));
+        sock.resume();
+        sock.on('error', () => {});
+      });
+      const clonePort = await new Promise(resolve => { clonePeer.listen(0, '127.0.0.1', () => resolve(clonePeer.address().port)); });
+      const cloneCfg = join(tmp, 'server-config-clone-cap.json');
+      writeFileSync(cloneCfg, JSON.stringify({ apiKey: null }));
+      const cloneSrv = spawnServer(['--port', '0', '--config', cloneCfg, '--db', join(tmp, 'state-clone-cap.db')], { ...testServerEnv, ALATE_TEST_GH_BASE: `https://127.0.0.1:${clonePort}` });
+      try {
+        const { apiKey: cloneKey, base: cloneBase } = await awaitStartup(cloneSrv);
+        const cloneAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${cloneKey}` };
+        const cloneStart = Date.now();
+        const ir = await fetch(new URL(`${cloneBase}/api/import`), { method: 'POST', headers: cloneAuth, body: JSON.stringify({ source: 'own/data', kind: 'repo' }) });
+        const cloneTook = Date.now() - cloneStart;
+        const cloneBody = await ir.json();
+        assert.equal(ir.status, 400, JSON.stringify(cloneBody));
+        assert.ok(String(cloneBody.error ?? '').startsWith('git clone failed for own/data'), `the stalled clone reports its failure: ${cloneBody.error}`);
+        assert.ok(cloneTook < 20000, `the stalled clone gave up within the network cap (${cloneTook}ms)`);
+      } finally {
+        for (const s of socketsClone) s.destroy();
+        await new Promise(resolve => clonePeer.close(() => resolve()));
+        await stopServer(cloneSrv);
+      }
+    }
+  }
+
+  {
+    // A push that outlasts the network cap: the path source's plain `git push` keeps the
+    // 15 s SIGKILL cap. A pre-receive hook on the bare upstream that sleeps past the cap
+    // stands in for a stalled remote; the commit itself is fast, so the push is the only
+    // thing the deadline can fire in. POSIX-only: the hook is an sh script.
+    if (process.platform !== 'win32') {
+      const pushSrc = join(tmp, 'push-cap-source');
+      const pushBare = join(tmp, 'push-cap-bare.git');
+      assert.equal(git(['init', '-q', '--bare', '-b', 'main', pushBare]).status, 0);
+      assert.equal(git(['init', '-q', '-b', 'main', pushSrc]).status, 0);
+      writeFileSync(join(pushSrc, 'notes.md'), 'seed notes\n');
+      git(['-C', pushSrc, 'config', 'user.name', 't']);
+      git(['-C', pushSrc, 'config', 'user.email', 't@t']);
+      assert.equal(git(['-C', pushSrc, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', pushSrc, 'commit', '-qm', 'seed']).status, 0);
+      assert.equal(git(['-C', pushSrc, 'remote', 'add', 'origin', pushBare]).status, 0);
+      assert.equal(git(['-C', pushSrc, 'push', '-q', '-u', 'origin', 'main']).status, 0);
+      writeFileSync(join(pushBare, 'hooks', 'pre-receive'), '#!/bin/sh\nsleep 16\n', { mode: 0o755 });
+      const pushCfg = join(tmp, 'server-config-push-cap.json');
+      writeFileSync(pushCfg, JSON.stringify({ apiKey: null }));
+      const pushSrv = spawnServer(['--port', '0', '--config', pushCfg, '--db', join(tmp, 'state-push-cap.db')], testServerEnv);
+      try {
+        const { apiKey: pushKey, base: pushBase } = await awaitStartup(pushSrv);
+        const pushAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${pushKey}` };
+        const ir = await fetch(new URL(`${pushBase}/api/import`), { method: 'POST', headers: pushAuth, body: JSON.stringify({ source: pushSrc }) });
+        assert.equal(ir.status, 200, JSON.stringify(await ir.json()));
+        const before = await (await fetch(new URL('/api/file?path=notes.md', pushBase), { headers: pushAuth })).json();
+        const pushStart = Date.now();
+        const er = await fetch(new URL('/api/file', pushBase), { method: 'PUT', headers: pushAuth, body: JSON.stringify({ path: 'notes.md', content: 'seed notes\npush past the cap\n', base: before.hash, message: 'test: push past the cap' }) });
+        const pushTook = Date.now() - pushStart;
+        const pushBody = await er.json();
+        assert.equal(er.status, 502, JSON.stringify(pushBody));
+        assert.ok(String(pushBody.error ?? '').startsWith('git push failed'), `the stalled push reports its failure: ${pushBody.error}`);
+        assert.ok(pushTook < 20000, `the stalled push gave up within the network cap (${pushTook}ms)`);
+        assert.equal(existsSync(join(pushSrc, '.git', 'index.lock')), false, 'the killed push left no .git/index.lock in the work tree');
+      } finally { await stopServer(pushSrv); }
     }
   }
 
