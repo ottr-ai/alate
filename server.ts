@@ -2,10 +2,10 @@
 // Run directly: node server.ts (Node type stripping, no build step).
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { AddressInfo } from 'node:net'
@@ -198,6 +198,21 @@ const importGuardDirs = [dirname(CONFIG_FILE), dirname(dbFile)]
 // source directory passes the walk's realpath containment (the link's own path sits
 // inside the source), so the walk matches by identity (dev+ino), not by name or path.
 const importGuardFiles = [CONFIG_FILE, dbFile]
+// Names the protected directory a refused boot import hit: the worker's comparison
+// (web/dashboard.mjs importSource) recomputed on the main thread for the operator-facing
+// boot line. null keeps the worker's own message (a protected directory that vanished
+// between the worker's check and this line).
+function bootProtectedDir(sourcePath: string): string | null {
+  let root: string
+  try { root = realpathSync(sourcePath) } catch { return null }
+  for (const dir of importGuardDirs) {
+    try {
+      const real = realpathSync(dir)
+      if (real === root || real.startsWith(root + sep)) return real
+    } catch { /* the next guard dir still gets its check */ }
+  }
+  return null
+}
 db.exec(`
   CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, content BLOB NOT NULL);
@@ -1204,7 +1219,22 @@ if (dashState.source) {
       setTrustedPathSource(source)
       config.requestPath = null
     }
-    await selectSource(source, repoBoot ? 'repo' : undefined, dashToken(), false)
+    // The boot import has no route to answer, and a common operator layout (config
+    // beside the data folder, --data one level up) hits the worker's containment
+    // refusal: an uncaught top-level await prints a worker stack trace and, under
+    // compose, restart-loops it. One stderr line names the protected directory and the
+    // fix; every other boot import failure keeps its crash.
+    try {
+      await selectSource(source, repoBoot ? 'repo' : undefined, dashToken(), false)
+    } catch (err) {
+      if (!(err && typeof err === 'object' && 'status' in err && err.status === 403)) throw err
+      const offender = bootProtectedDir(source)
+      const message = err instanceof Error ? err.message : String(err)
+      console.error(offender
+        ? `refusing to start: the data source ${source} holds the protected directory ${offender}; move the config and database out of the data source, or point --data at a folder that does not hold them`
+        : `refusing to start: ${redactSecrets(message, dashToken())}; move the config and database out of the data source, or point --data at a folder that does not hold them`)
+      process.exit(1)
+    }
   }
 }
 dashCheck().catch(err => console.error(`dashboard check failed: ${redactSecrets((err as Error).message, dashToken())}`))

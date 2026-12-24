@@ -1572,6 +1572,38 @@ try {
     }
   }
 
+  // 2g-boot. A --data source that holds the config or database directory refuses at boot
+  // (ALAT-344): the boot import runs as a top-level await with no route to answer, so the
+  // server prints one line that names the protected directory and the fix and exits 1,
+  // instead of crashing with a worker stack trace that a compose restart loop repeats.
+  // The boot never serves.
+  {
+    const bootParent = mkdtempSync(join(tmp, 'boot-guard-'));
+    const bootConf = join(bootParent, 'conf');
+    mkdirSync(bootConf, { recursive: true });
+    const bootConfReal = realpathSync(bootConf);
+    const bootKey = 'alat344-boot-key-9e1b8d5a3f6c0e2d4b9a7f5c3e7f4a2c';
+    writeFileSync(join(bootConf, 'server-config.json'), JSON.stringify({ apiKey: bootKey }));
+    mkdirSync(join(bootParent, 'rules'), { recursive: true });
+    writeFileSync(join(bootParent, 'rules', 'sample.md'), 'description: sample\n\n# sample rule\n');
+    const outcome = await new Promise((resolve, reject) => {
+      let buf = '';
+      const p = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(bootConf, 'server-config.json'), '--db', join(bootConf, 'state-boot.db'), '--data', bootParent, '--interval', '100000']);
+      p.stdout?.on('data', chunk => { buf += chunk; });
+      p.stderr?.on('data', chunk => { buf += chunk; });
+      // 'close', not 'exit': the refusal line rides the stderr pipe, and close fires after stdio flushes.
+      p.once('close', (code, signal) => resolve({ code, signal, buf }));
+      setTimeout(() => reject(new Error(`boot-guard server did not exit: ${buf.slice(-300)}`)), 10_000).unref();
+    });
+    assert.equal(outcome.code, 1, `the guarded boot exits 1: code ${outcome.code} signal ${outcome.signal} output ${JSON.stringify(outcome.buf.slice(-400))}`);
+    assert.ok(!outcome.buf.includes('alate server on '), 'the guarded boot never serves');
+    const lines = outcome.buf.split('\n').filter(l => l.trim() !== '');
+    assert.equal(lines.length, 1, `the guarded boot prints exactly one line: ${JSON.stringify(outcome.buf)}`);
+    assert.ok(lines[0].includes(bootConfReal), `the refusal names the protected directory: ${JSON.stringify(lines[0])}`);
+    assert.ok(lines[0].includes('move the config and database out of the data source'), `the refusal names the fix: ${JSON.stringify(lines[0])}`);
+    assert.ok(!outcome.buf.split('\n').some(l => /^\s+at /.test(l)), `no stack trace in the boot refusal: ${JSON.stringify(outcome.buf)}`);
+  }
+
   // 2h. A symlinked source keeps the live project root the link's parent (ALAT-319
   // review): the inventory derives the live workspace from dirname(resolved.dir), and
   // overwriting resolved.dir with the walk realpath moved it to the symlink target's
