@@ -455,7 +455,14 @@ assert.ok(cli.stderr.includes('no-such-ref-xyz'), cli.stderr);
 // that resolves nowhere, both refuse with exit 2 and a message naming the head ref.
 cli = spawnSync(process.execPath, [script, 'HEAD', 'HEAD~1'], { cwd: root, encoding: 'utf8' });
 assert.equal(cli.status, 2, cli.stderr);
-assert.ok(cli.stderr.includes('HEAD~1') && cli.stderr.includes('not HEAD'), cli.stderr);
+assert.ok(cli.stderr.includes('HEAD~1'), cli.stderr);
+// A full checkout resolves HEAD~1 to the parent commit and gets the "not HEAD" message;
+// the CI checkout is shallow (actions/checkout fetches one commit), HEAD~1 does not
+// resolve there, and the unknown-ref refusal is the correct answer. The sharp message
+// pins only where the parent commit exists.
+if (spawnSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD~1^{commit}'], { cwd: root }).status === 0) {
+  assert.ok(cli.stderr.includes('not HEAD'), cli.stderr);
+}
 cli = spawnSync(process.execPath, [script, 'HEAD', 'no-such-head-ref-xyz'], { cwd: root, encoding: 'utf8' });
 assert.equal(cli.status, 2, cli.stderr);
 assert.ok(cli.stderr.includes('no-such-head-ref-xyz'), cli.stderr);
