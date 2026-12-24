@@ -262,12 +262,12 @@ try {
     assert.equal(JSON.parse(readFileSync(stateH, 'utf8'))['eta/AGENTS.md'], fpH('# eta v2 board\n'), 'the baseline adopts the clean snapshot');
   }
 
-  // ALAT-326: a refresh must never write through a hard link. The plan checks the machine
-  // file only with assertSourceInside, a realpath check that passes a multiply-linked file,
-  // and writeFileSync would follow the link into the second name — here a file outside the
-  // workspace, the shape install-projects.mjs refuses with checkDestination before every
-  // destination write. The write-time guard refuses the file, the outside file keeps its
-  // bytes, and the run exits 1 without a refreshed line or a baseline update.
+  // ALAT-326: a refresh must never write through a hard link. The machine file carries two
+  // names, the second outside the workspace — the shape install-projects.mjs refuses with
+  // checkDestination before every destination write, and writeFileSync would follow the
+  // link into that name. Since ALAT-339 the plan pass runs the same guard on the machine
+  // file, so the settled shape refuses before any write; a hard link swapped in after the
+  // plan still meets the write-time re-check, and the run exits 1 either way.
   {
     const dataL = join(tmp, 'dataL');
     const wsL = join(tmp, 'wsL');
@@ -298,11 +298,12 @@ try {
     assert.doesNotMatch(rL.stdout, /refreshed/, 'the refused refresh is not counted or logged as one');
   }
 
-  // ALAT-326: a leaf symlink the plan accepted is refused at the write. The machine copy
-  // was a regular file when the capture seeded the baseline; the swap to a symlink stands
-  // in for a swap that lands after the plan pass (the plan-time checks pass it: statSync
-  // follows it, and the realpath target sits inside the project). Only a write-time guard
-  // can see it; writeFileSync would follow the link, writeFileInside refuses the leaf.
+  // ALAT-326: a leaf symlink in the machine file's place must never carry a refresh write.
+  // The machine copy was a regular file when the capture seeded the baseline; the swap to
+  // a symlink (the realpath target sits inside the project, so the old realpath check
+  // passed it) stands in for the settled shape, which writeFileSync would follow. Since
+  // ALAT-339 the plan pass refuses it before any write; a swap that lands after the plan
+  // still meets the write-time re-check, and writeFileInside refuses the leaf there.
   {
     const dataK = join(tmp, 'dataK');
     const wsK = join(tmp, 'wsK');
@@ -326,12 +327,50 @@ try {
     writeFileSync(snapK, '# kappa v2 board\n');
     const rK = runK();
     assert.equal(rK.status, 1, `a swapped-in symlink must refuse the refresh: ${rK.stdout}`);
+    assert.match(rK.stderr, /Nothing synced/, 'ALAT-339 moves the settled link refusal into the plan pass: the run refuses before any write');
     assert.match(rK.stderr, /exists and is not a regular file/);
     assert.equal(readFileSync(machineK, 'utf8'), v1K, 'the read through the refused link still sees the old bytes');
     assert.equal(readFileSync(targetK, 'utf8'), v1K, 'the link target keeps its bytes');
     assert.equal(readFileSync(snapK, 'utf8'), '# kappa v2 board\n', 'the refusal leaves the snapshot alone');
     assert.equal(JSON.parse(readFileSync(stateK, 'utf8'))['kappa/AGENTS.md'], fpK(v1K), 'a refused refresh leaves the baseline alone');
     assert.doesNotMatch(rK.stdout, /refreshed/, 'the refused refresh is not counted or logged as one');
+  }
+
+  // ALAT-339: the plan pass refuses a machine file that fails the refresh guard, before
+  // any write. The beta leaf symlink (AGENTS.md -> real.md, target inside the project)
+  // passed the old plan: statSync follows it and assertSourceInside's realpath accepts
+  // it, so the run only died at the write-time checkDestination — mid-loop, after alpha's
+  // capture had already landed, with a raw stack, no summary and no baseline. The plan
+  // pass now records the guard throw as a problems entry, so the whole run refuses before
+  // the first write; the write-time guard stays for a shape that lands after the plan.
+  {
+    const dataB = join(tmp, 'dataB');
+    const wsB = join(tmp, 'wsB');
+    mkdirSync(join(dataB, 'projects'), { recursive: true });
+    writeFileSync(join(dataB, 'projects/projects.json'), JSON.stringify({ contextFiles: ['AGENTS.md'], projects: { alpha: [], beta: [] } }, null, 2) + '\n');
+    mkdirSync(join(wsB, 'alpha'), { recursive: true });
+    mkdirSync(join(wsB, 'beta'), { recursive: true });
+    writeFileSync(join(wsB, 'alpha/AGENTS.md'), '# alpha v2\n'); // machine edit -> a pending capture
+    writeFileSync(join(wsB, 'beta/real.md'), '# beta v1\n');
+    symlinkSync(join(wsB, 'beta/real.md'), join(wsB, 'beta/AGENTS.md')); // the common CLAUDE.md -> AGENTS.md shape
+    put(dataB, 'projects/alpha/AGENTS.md', '# alpha v1\n');
+    put(dataB, 'projects/beta/AGENTS.md', '# beta v2 board\n'); // newer snapshot -> a pending refresh
+    const stateB = join(wsB, '.alate', 'captured-projects.json');
+    mkdirSync(join(wsB, '.alate'), { recursive: true });
+    const seededB = {
+      'alpha/AGENTS.md': fingerprint('alpha/AGENTS.md', Buffer.from('# alpha v1\n')),
+      'beta/AGENTS.md': fingerprint('beta/AGENTS.md', Buffer.from('# beta v1\n')),
+    };
+    writeFileSync(stateB, JSON.stringify(seededB));
+    const rB = spawnSync(process.execPath, [join(repo, 'sync-projects.mjs'), '--root', wsB, '--data', dataB], { encoding: 'utf8' });
+    assert.equal(rB.status, 1, `the plan pass must refuse the linked machine file: ${rB.stdout}`);
+    assert.match(rB.stderr, /Nothing synced/);
+    assert.match(rB.stderr, /beta\/AGENTS\.md: .*beta\/AGENTS\.md exists and is not a regular file/, 'the one-line refusal names beta');
+    assert.doesNotMatch(rB.stderr, /\n\s+at /, 'the refusal is a listed problem, never a raw stack trace');
+    assert.equal(rB.stdout, '', 'the refusal fires before any write, note or summary');
+    assert.equal(readFileSync(join(dataB, 'projects', 'alpha', 'AGENTS.md'), 'utf8'), '# alpha v1\n', 'no capture lands before the refusal');
+    assert.equal(readFileSync(join(dataB, 'projects', 'beta', 'AGENTS.md'), 'utf8'), '# beta v2 board\n', 'no refresh lands before the refusal');
+    assert.deepEqual(JSON.parse(readFileSync(stateB, 'utf8')), seededB, 'the refusal writes no baseline record');
   }
 
   // Canonical capture (specs/canonical-form.md): CRLF machine text lands as LF in the data

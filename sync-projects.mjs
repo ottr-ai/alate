@@ -98,6 +98,17 @@ for (const [name, extras] of validated) {
       continue;
     }
     assertSourceInside(src, from); // throws if the source file escapes its project
+    // ALAT-339: the machine file is a refresh destination (writeFileInside re-checks and
+    // refuses at write time), so the same guard runs here as a problems entry: a leaf
+    // symlink inside the project (statSync follows it, assertSourceInside's realpath
+    // accepts it) or a multiply-linked file must refuse the whole run before the first
+    // write, not crash the action loop after earlier captures landed.
+    try {
+      checkDestination(src, from);
+    } catch (err) {
+      problems.push(`${name}/${rel}: ${/** @type {Error} */ (err).message}`);
+      continue;
+    }
     const to = join(data.dir, 'projects', name, rel);
     checkDestination(data.dir, to);
     // Canonical form (specs/canonical-form.md): the data repo never stores machine bytes,
@@ -191,6 +202,11 @@ if (conflicts.length) {
 // write fails; rerun after fixing the cause. Upgrade to staging+rename if atomicity matters.
 /** @type {{ key: string, from: string, first: { rule: string, at: string | null } }[]} */
 const rejected = [];
+// ALAT-339: a guard throw at write time is a state change that landed between the plan pass
+// and the write (a swap-in, a deletion), so the loop must not abort on it: the throw is
+// caught per file, the file is listed, and the run exits 1 after the loop with its summary.
+/** @type {{ key: string, from: string, message: string }[]} */
+const writeRefused = [];
 for (const a of actions) {
   if (a.snap) { // refresh: the committed snapshot is the newer truth, so the machine takes it
     // The refresh writes committed bytes into the checkout, where omp loads them as
@@ -206,13 +222,18 @@ for (const a of actions) {
       }
     }
     // The refresh rewrites a machine file, so the write carries the same guard install-
-    // projects.mjs points at its destinations: the plan's assertSourceInside is a realpath
-    // check that passes a hard link and a leaf symlink swapped in after the plan, and
-    // writeFileSync would follow either into a file outside the workspace. writeFileInside
-    // runs checkDestination on the project file right before the open (the nlink and
-    // regular-file refusals) and opens O_NOFOLLOW; the file's own mode is passed so the
-    // enforced fchmod keeps it unchanged.
-    writeFileInside(a.src, a.from, rendered, false, null, lstatSync(a.from).mode & 0o7777);
+    // projects.mjs points at its destinations: the plan pass runs checkDestination on the
+    // machine file first (the nlink and regular-file refusals of the settled shapes), and
+    // this write-time re-check keeps covering a shape that lands after the plan, which
+    // writeFileSync would follow outside the workspace. writeFileInside re-runs
+    // checkDestination right before the open and opens O_NOFOLLOW; the file's own mode is
+    // passed so the enforced fchmod keeps it unchanged.
+    try {
+      writeFileInside(a.src, a.from, rendered, false, null, lstatSync(a.from).mode & 0o7777);
+    } catch (err) {
+      writeRefused.push({ key: a.key, from: a.from, message: /** @type {Error} */ (err).message });
+      continue;
+    }
     refreshed++;
     if (stateUsable) updates[a.key] = fingerprint(a.key, a.snap);
     console.log(`refreshed projects/${a.key} into ${a.from} (the snapshot changed elsewhere; the machine copy was unchanged)`);
@@ -234,6 +255,11 @@ if (noBaseStale.length) {
     console.error(`no baseline: the snapshot ${m.to} and the machine file ${m.from} differ and no capture baseline exists; wrote nothing for it (machine sha256 ${m.fpMachine}, snapshot sha256 ${m.fpSnap})`);
   console.error('tip: for the first capture of a fresh data repo copied from examples/data, rerun with --first');
 }
+if (writeRefused.length) {
+  console.error('Nothing synced for these files. Fix the project files, then rerun:');
+  for (const m of writeRefused)
+    console.error(`write refused: ${m.message}`);
+}
 for (const key of noBase) console.log(`note: projects/${key} has no capture baseline; captured the machine copy`);
 notes.forEach(n => console.log(`note: ${n}`));
 console.log(`${added} added, ${updated} updated, ${unchanged} unchanged${refreshed ? `, ${refreshed} refreshed` : ''} from ${root}`);
@@ -244,4 +270,4 @@ if (stateUsable && Object.keys(updates).length) {
     console.log(`note: ${statePath}: could not write the capture baseline (${/** @type {Error} */ (err).message}); the next capture runs without one`);
   }
 }
-if (noBaseStale.length || rejected.length) process.exit(1);
+if (noBaseStale.length || rejected.length || writeRefused.length) process.exit(1);
