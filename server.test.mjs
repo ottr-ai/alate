@@ -1600,7 +1600,7 @@ try {
     const lines = outcome.buf.split('\n').filter(l => l.trim() !== '');
     assert.equal(lines.length, 1, `the guarded boot prints exactly one line: ${JSON.stringify(outcome.buf)}`);
     assert.ok(lines[0].includes(bootConfReal), `the refusal names the protected directory: ${JSON.stringify(lines[0])}`);
-    assert.ok(lines[0].includes('move the config and database out of the data source'), `the refusal names the fix: ${JSON.stringify(lines[0])}`);
+    assert.ok(lines[0].includes('move the config or the database out of the data directory'), `the refusal names the fix: ${JSON.stringify(lines[0])}`);
     assert.ok(!outcome.buf.split('\n').some(l => /^\s+at /.test(l)), `no stack trace in the boot refusal: ${JSON.stringify(outcome.buf)}`);
   }
 

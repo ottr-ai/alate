@@ -1231,8 +1231,8 @@ if (dashState.source) {
       const offender = bootProtectedDir(source)
       const message = err instanceof Error ? err.message : String(err)
       console.error(offender
-        ? `refusing to start: the data source ${source} holds the protected directory ${offender}; move the config and database out of the data source, or point --data at a folder that does not hold them`
-        : `refusing to start: ${redactSecrets(message, dashToken())}; move the config and database out of the data source, or point --data at a folder that does not hold them`)
+        ? `refusing to start: the data source ${source} holds the protected directory ${offender}; move the config or the database out of the data directory`
+        : `refusing to start: ${redactSecrets(message, dashToken())}; move the config or the database out of the data directory`)
       process.exit(1)
     }
   }
