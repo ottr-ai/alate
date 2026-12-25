@@ -284,13 +284,13 @@ async function deleteEntry(ent, btn, statusEl) {
   if (!confirm('Delete the ' + ent.kind + ' "' + ent.name + '"? alate removes these files:\n' + inside.join('\n') + '\n\nand ' + refs.join(' and ') + ', in one commit.' + note)) return;
   btn.disabled = true;
   setBusy(true);
+  note = null; // a press supersedes the previous note
   try {
     const res = await api('POST', '/api/entry', { action: 'delete', kind: ent.kind, name: ent.name });
     await afterWrite(res);
     for (const p of inside) drafts.delete(p);
-    flash = pushNote(res).replace('the change', 'the deletion');
-    flashAlert = false;
     location.hash = '#/';
+    setNote(pushNote(res, 'Deleted ' + ent.kind + ' "' + ent.name + '"').replace('the change', 'the deletion'), !res.pushed);
   } catch (e) {
     statusEl.className = 'status error';
     statusEl.textContent = e.message;
@@ -353,15 +353,17 @@ function render() {
   const galley = $('galley');
   galley.classList.remove('editing');
   galley.textContent = '';
+  noteSlots.clear();
   if (!hasSource()) { galley.append(onboardingView()); return; }
   renderTree();
   const route = parseRoute();
-  if (route.view === 'file') return void fileView(route.path);
-  if (route.view === 'new') return void newFileView();
-  if (route.view === 'folder') return void galley.append(folderView(route.path));
-  if (route.view === 'updates') galley.append(updatesView());
+  if (route.view === 'file') void fileView(route.path);
+  else if (route.view === 'new') newFileView();
+  else if (route.view === 'folder') galley.append(folderView(route.path));
+  else if (route.view === 'updates') galley.append(updatesView());
   else if (route.view === 'settings') galley.append(settingsView());
   else galley.append(overviewView());
+  applyNote();
 }
 
 // ---------- overview ----------
@@ -426,37 +428,28 @@ const arrayOf = (v) => (Array.isArray(v) ? v : []);
 const apiBundle = (body) => api('POST', '/api/bundle', body);
 
 // Where each action's note would land on the Overview. render() rebuilds the sheet, so
-// the note is written after it to the fresh element, found by its data-note-slot marker.
-// The two actions whose own section disappears with the re-render (create turns the tree
-// form into board rows, turn-on replaces the turn-on section with the board) share the
-// Bundles section's status line. On the other views no slot exists and the note rides
-// the one-shot flash carriers (showFlash).
+// the note is written to the fresh element, found by its data-note-slot marker
+// (noteSlots). The two actions whose own section disappears with the re-render (create
+// turns the tree form into board rows, turn-on replaces the turn-on section with the
+// board) share the Bundles section's status line. On the other views no slot exists and
+// the note rides the press bar or the sheet head (applyNote).
 const NOTE_SLOT = { create: 'bundles', 'turn-on': 'bundles', assign: 'projects', unassign: 'projects', add: 'shelf' };
 
 async function runBundleAction(body, btn, status) {
   if (status) { status.className = 'status'; status.textContent = 'Committing and pushing…'; }
   if (btn) btn.disabled = true;
   busy = true;
+  note = null; // a press supersedes the previous note
   try {
     const res = await apiBundle(body);
     await afterWrite(res);
-    const note = pushNote(res);
     // The note lands on the view that is current now: the action's section status on the
     // Overview, the press bar or the sheet head elsewhere. The index + works from every
     // view, and the visitor can move while the commit runs, so the route at the answer is
-    // the one that counts. flash goes first: a file view whose draft is cached mounts its
-    // editor inside the render below and takes the note there.
-    flash = note;
-    flashAlert = false;
+    // the one that counts; render()'s applyNote routes it, and every later render keeps
+    // it until the visitor acts.
+    setNote(pushNote(res, actionNote(body)), !res.pushed, NOTE_SLOT[body.action]);
     render();
-    const line = $('galley').querySelector('[data-note-slot="' + NOTE_SLOT[body.action] + '"]');
-    if (line) {
-      line.className = 'status' + (res.pushed ? '' : ' alert');
-      line.textContent = note;
-      flash = null; // the section status carries the note; nothing may linger
-    } else {
-      showFlash();
-    }
   } catch (e) {
     if (status && status.isConnected) {
       status.className = 'status error';
@@ -643,6 +636,7 @@ function overviewView() {
 
 
   const projectsStatus = h('p', { class: 'status', role: 'alert', 'data-note-slot': 'projects' });
+  noteSlots.set('projects', projectsStatus);
   const projectBlocks = projects.named.map((p) => {
     const entries = Array.isArray(p.entries) ? p.entries : [];
     const drift = entries.filter((e) => DRIFT.has(e.status)).length;
@@ -702,6 +696,7 @@ function overviewView() {
   // button instead (specs/bundles.md, "Turn on bundles" and Display).
   if (bundles.length) {
     const bundlesStatus = h('p', { class: 'status', role: 'alert', 'data-note-slot': 'bundles' });
+    noteSlots.set('bundles', bundlesStatus);
     sheet.append(part('Bundles', String(bundles.length),
       h('ul', { class: 'kind-list bundle-list' }, bundles.map((b) => bundleLine(b, projects.named))),
       bundlesStatus));
@@ -709,6 +704,7 @@ function overviewView() {
     // Not in any bundle (the shelf): every skill and plugin whose shelf flag is set, each
     // with a picker that adds it to the chosen bundle. With none the section says so.
     const shelfStatus = h('p', { class: 'status', role: 'alert', 'data-note-slot': 'shelf' });
+    noteSlots.set('shelf', shelfStatus);
     const names = bundles.map((b) => (b && b.name ? String(b.name) : '')).filter(Boolean);
     const shelfItems = [
       ...arrayOf(user.skills).filter((s) => s && s.shelf).map((s) => ({ name: String(s.name ?? ''), kind: 'skill' })),
@@ -1031,6 +1027,7 @@ async function fileView(path) {
       galley.append(h('article', { class: 'sheet' }, head));
       // The error sheet consumes a pending note too, or it would linger for a later view.
       flashInto(head);
+      applyNote(); // a pending result note rides the failed-load sheet head as well
       return;
     }
     if (parseRoute().path !== path) return; // the visitor moved on while it loaded
@@ -1140,7 +1137,12 @@ function mountEditor(path, d) {
   }
 
   galley.append(...[head, tabs, scroller, checklist, press].filter(Boolean));
+  // The error flash lands here when the editor mounts after the failure; it is one-shot
+  // (flashInto's contract). The result note rides the press bar too and render()'s
+  // applyNote rewrites it on every later render, so a poll rebuild cannot erase it; the
+  // next navigation or write clears it.
   if (flash) { status.className = flashAlert ? 'status alert' : 'status ok'; status.textContent = flash; flash = null; flashAlert = false; }
+  if (note) { status.className = 'status' + (note.alert ? ' alert' : ' ok'); status.textContent = note.text; }
   editor = { path, d, textarea, backdrop, margin, stack, status, commit, discard, msgInput };
 
   textarea.addEventListener('input', () => { d.text = textarea.value; schedulePaint(); });
@@ -1229,6 +1231,7 @@ async function saveFile(path, d) {
   status.className = 'status';
   if (!isDirty(d)) return;
   setBusy(true);
+  note = null; // a press supersedes the previous note
   status.textContent = 'Committing and pushing ' + path + '…';
   try {
     const content = d.eol === '\r\n' ? d.text.replaceAll('\n', '\r\n') : d.text;
@@ -1239,10 +1242,8 @@ async function saveFile(path, d) {
     await afterWrite(res);
     // Remount from the new snapshot; the press bar shows the result.
     drafts.delete(path);
-    flash = pushNote(res);
-    flashAlert = false;
+    setNote(pushNote(res, 'Saved ' + path), !res.pushed);
     render();
-    showFlash();
   } catch (e) {
     status.className = 'status error';
     if (e.status === 409 && /changed/i.test(e.message)) await rebase(path, d, status);
@@ -1273,24 +1274,37 @@ async function rebase(path, d, status) {
   }
 }
 
-function pushNote(res) {
+// The action each note names first (ui-ux-check rules 34 and 37), so a note that lands
+// away from its control — another file's press bar, the sheet head — still says what ran.
+function actionNote(body) {
+  if (body.action === 'create') return 'Created bundle ' + body.name;
+  if (body.action === 'turn-on') return 'Turned on bundles';
+  if (body.action === 'assign') return 'Added ' + body.bundle + ' to ' + body.project;
+  if (body.action === 'unassign') return 'Removed ' + body.bundle + ' from ' + body.project;
+  if (body.action === 'add') return 'Added ' + body.name + ' to ' + body.bundle;
+  return 'Committed the change';
+}
+
+function pushNote(res, subject) {
   const sha = res.commit ? res.commit.slice(0, 7) : '';
-  if (res.pushed) return 'Pushed ' + sha + '. agent-data has the change.';
-  if (sha) return 'Committed ' + sha + ', but did not push' + (res.warning ? ': ' + res.warning : '.');
-  return 'Saved. The folder is not a git checkout, so there is no commit.';
+  if (res.pushed) return subject + ': pushed ' + sha + '. agent-data has the change.';
+  if (sha) return subject + ': committed ' + sha + ', but did not push' + (res.warning ? ': ' + res.warning : '.');
+  return subject + '. The folder is not a git checkout, so there is no commit.';
 }
 
 async function deleteFile(path, d, btn, statusEl) {
   if (!confirm('Delete ' + path + ' from agent-data? alate commits and pushes the deletion.')) return;
   btn.disabled = true;
   setBusy(true);
+  note = null; // a press supersedes the previous note
   try {
     const res = await api('DELETE', '/api/file', { path, base: d.base, message: editor?.msgInput.value.trim() || undefined });
     await afterWrite(res);
     drafts.delete(path);
-    flash = pushNote(res).replace('the change', 'the deletion');
-    flashAlert = false;
+    // The hash moves first, so the note names the overview it lands on and the
+    // hashchange handler keeps it.
     location.hash = '#/';
+    setNote(pushNote(res, 'Deleted ' + path).replace('the change', 'the deletion'), !res.pushed);
   } catch (e) {
     statusEl.className = 'status error';
     statusEl.textContent = e.message;
@@ -1299,6 +1313,11 @@ async function deleteFile(path, d, btn, statusEl) {
     setBusy(false);
   }
 }
+
+// A thrown action failure rides the one-shot flash below; the write's result note rides
+// the persistent note model after it. The two never hold content at once: every write
+// nulls the note at its start, and an action answers either with a result note or with a
+// thrown error.
 
 let flash = null; // one-shot status line after a navigation
 let flashAlert = false; // the pending flash is an error: its carriers style it as an alert
@@ -1326,6 +1345,32 @@ function flashInto(head) {
   head.append(h('p', { class: flashAlert ? 'lede alert' : 'lede', role: flashAlert ? 'alert' : 'status', text: flash }));
   flash = null;
   flashAlert = false;
+}
+
+// The last write's result note: { text, alert, slot, hash }. Every render re-applies it
+// through applyNote(), so the 60 s poll cannot erase it (ui-ux-check rule 34: a failed
+// push must stay visible until the visitor acts). It clears when the visitor acts: the
+// hashchange handler drops a note that names another view's hash, and the next write
+// nulls it at its start. A failed push carries the alert style in every carrier.
+let note = null;
+// The Overview's section status lines of the current render, by their note-slot name;
+// render() clears the map before the view builds, so applyNote() never writes a line
+// that a re-render has detached.
+const noteSlots = new Map();
+const setNote = (text, alert, slot) => { note = { text, alert: !!alert, slot: slot || null, hash: location.hash }; };
+
+// Writes the pending note onto the carrier of the view that is current now, and render()
+// runs it after every rebuild. The Overview slot line wins; a mounted editor already
+// took the note into its press bar at mount (mountEditor), and every other view — and a
+// file view with no press bar, such as a binary or failed-load one — carries it in its
+// sheet head.
+function applyNote() {
+  if (!note) return;
+  const line = note.slot ? noteSlots.get(note.slot) : null;
+  if (line) { line.className = 'status' + (note.alert ? ' alert' : ''); line.textContent = note.text; return; }
+  const route = parseRoute();
+  if (route.view === 'file' && editor && editor.path === route.path) return; // the press bar carries it
+  $('galley').querySelector('.sheet-head')?.append(h('p', { class: 'lede' + (note.alert ? ' alert' : ''), role: 'status', text: note.text }));
 }
 
 async function afterWrite(res) {
@@ -1394,6 +1439,10 @@ window.addEventListener('hashchange', () => {
   document.body.classList.remove('index-open');
   $('files-toggle').setAttribute('aria-expanded', 'false');
   editor = null;
+  // The visitor acted: a note that names another view dies here, so it never surfaces on
+  // an unrelated view. A note set for the view this navigation opens (a deletion note for
+  // the overview) survives and lands below.
+  if (note && note.hash !== location.hash) note = null;
   render();
   $('galley').scrollTop = 0;
   showFlash();

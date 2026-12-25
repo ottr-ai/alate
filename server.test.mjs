@@ -11899,7 +11899,7 @@ exec /usr/bin/git "\$@"
       assert.deepEqual(await doAction180(() => unassign4a.fire('click')),
         { action: 'unassign', project: 'alpha', bundle: 'gamedev-2d' });
       const note4a = noteIn180('Projects', 'projects');
-      assert.ok(note4a && note4a.attrs.class === 'status' && note4a.textContent === 'Pushed ddddddd. agent-data has the change.',
+      assert.ok(note4a && note4a.attrs.class === 'status' && note4a.textContent === 'Removed gamedev-2d from alpha: pushed ddddddd. agent-data has the change.',
         'the unassign note lands in the Projects status line');
       // b. Add the shelf skill mshelf to core from its row.
       const shelf4b = part180('Not in any bundle', flat180(galley180.children[0]));
@@ -11908,7 +11908,7 @@ exec /usr/bin/git "\$@"
       assert.deepEqual(await doAction180(() => row4b.children.find((c) => c.tag === 'button' && c.textContent === 'Add to bundle').fire('click')),
         { action: 'add', kind: 'skill', name: 'mshelf', bundle: 'core' });
       const note4b = noteIn180('Not in any bundle', 'shelf');
-      assert.ok(note4b && note4b.attrs.class === 'status' && note4b.textContent === 'Pushed ddddddd. agent-data has the change.',
+      assert.ok(note4b && note4b.attrs.class === 'status' && note4b.textContent === 'Added mshelf to core: pushed ddddddd. agent-data has the change.',
         'the shelf add note lands in the shelf status line');
       // c. Add gamedev-2d to beta: choosing a bundle first enables the Add button.
       const beta4c = block180(flat180(galley180.children[0]), 'beta');
@@ -11920,7 +11920,7 @@ exec /usr/bin/git "\$@"
       assert.equal(add4c.disabled, false, 'choosing a bundle enables Add');
       assert.deepEqual(await doAction180(() => add4c.fire('click')), { action: 'assign', project: 'beta', bundle: 'gamedev-2d' });
       const note4c = noteIn180('Projects', 'projects');
-      assert.ok(note4c && note4c.attrs.class === 'status' && note4c.textContent === 'Pushed ddddddd. agent-data has the change.',
+      assert.ok(note4c && note4c.attrs.class === 'status' && note4c.textContent === 'Added gamedev-2d to beta: pushed ddddddd. agent-data has the change.',
         'the assign note lands in the Projects status line');
       // A committed action whose push failed: the note stays beside the control and
       // carries the alert style with the server's warning (ALAT-369).
@@ -11930,7 +11930,7 @@ exec /usr/bin/git "\$@"
         { action: 'unassign', project: 'alpha', bundle: 'gamedev-2d' });
       const note4d = noteIn180('Projects', 'projects');
       assert.ok(note4d && note4d.attrs.class === 'status alert'
-        && note4d.textContent === 'Committed ddddddd, but did not push: the push failed: no upstream for main',
+        && note4d.textContent === 'Removed gamedev-2d from alpha: committed ddddddd, but did not push: the push failed: no upstream for main',
         'a failed push leaves the alert-styled warning in the Projects status line');
       // e. Create a bundle from the index + on the bundles folder: the tree form and its
       // status line die with the re-render, so the note lands in the Bundles section.
@@ -11945,7 +11945,7 @@ exec /usr/bin/git "\$@"
       nameInput180.value = 'newkit';
       assert.deepEqual(await doAction180(() => createForm180.fire('submit', { preventDefault() {} })), { action: 'create', name: 'newkit' });
       const note4e = noteIn180('Bundles', 'bundles');
-      assert.ok(note4e && note4e.attrs.class === 'status' && note4e.textContent === 'Pushed ddddddd. agent-data has the change.',
+      assert.ok(note4e && note4e.attrs.class === 'status' && note4e.textContent === 'Created bundle newkit: pushed ddddddd. agent-data has the change.',
         'the create note lands in the Bundles status line');
 
       // 5. A refused action: the Projects status carries the message, the button unlocks again.
@@ -12023,7 +12023,7 @@ exec /usr/bin/git "\$@"
       assert.ok(flat180(board6).some((e) => e.tag === 'li' && e.children[0] && e.children[0].attrs && e.children[0].attrs.class === 'item' && e.children[0].textContent === 'core'), 'the board lists the core bundle line from the answer state');
       assert.ok(!afterTurn6.some((e) => e.attrs && e.attrs.id === 'turn-on-bundles'), 'no turn-on button after bundles exist');
       const note6 = flat180(board6).find((e) => e.attrs && e.attrs['data-note-slot'] === 'bundles' && e.attrs.class === 'status');
-      assert.ok(note6 && note6.textContent === 'Pushed eeeeeee. agent-data has the change.',
+      assert.ok(note6 && note6.textContent === 'Turned on bundles: pushed eeeeeee. agent-data has the change.',
         'the turn-on note lands in the Bundles status line of the new board');
       // A refused turn-on (a stale page racing a second click): the refusal lands
       // in the section status, the button unlocks, and nothing re-renders.
@@ -12082,9 +12082,9 @@ exec /usr/bin/git "\$@"
       }), 'the answer rendered the updates view the visitor moved to');
       const head7 = flat180(galley180.children[0]).find((e) => e.attrs && e.attrs.class === 'sheet-head');
       const note7 = flat180(head7).find((e) => e.attrs && e.attrs.role === 'status');
-      assert.ok(note7 && note7.attrs.class === 'lede'
-        && note7.textContent === 'Committed ddddddd, but did not push: the push failed: no upstream for main',
-        'the failed-push note shows on the updates view, not on a later one');
+      assert.ok(note7 && note7.attrs.class === 'lede alert'
+        && note7.textContent === 'Removed gamedev-2d from alpha: committed ddddddd, but did not push: the push failed: no upstream for main',
+        'the failed-push note shows on the updates view with the alert style, not on a later one');
 
       // 8. A bundle created from the index + while a file view is open shows its note in
       // the press bar: the tree form dies with the re-render and no section slot exists
@@ -12110,15 +12110,30 @@ exec /usr/bin/git "\$@"
       assert.ok(await settle180(() => {
         const press = flat180(galley180).find((e) => e.attrs && e.attrs.class === 'press');
         const st = press && flat180(press).find((e) => e.attrs && String(e.attrs.class || '').startsWith('status'));
-        return st && String(st.textContent).includes('Pushed');
+        return st && String(st.textContent).includes('pushed');
       }), 'the create note lands in the press bar of the file view');
       const press8 = flat180(galley180).find((e) => e.attrs && e.attrs.class === 'press');
       const status8 = flat180(press8).find((e) => e.attrs && String(e.attrs.class || '').startsWith('status'));
-      assert.equal(status8.textContent, 'Pushed ddddddd. agent-data has the change.');
+      assert.equal(status8.textContent, 'Created bundle viewkit: pushed ddddddd. agent-data has the change.');
+      // The same carrier for a failed push: the press bar takes the alert style, not the
+      // success style, and the note names the action (ALAT-403/ALAT-412).
+      pushFails180 = 'the push failed: no upstream for main';
+      const addBundle8b = flat180(tree180).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'New bundle');
+      assert.ok(addBundle8b, 'the bundles folder carries the + create control after the re-render');
+      addBundle8b.fire('click');
+      const form8b = spawned180.filter((e) => e.tag === 'form' && e.attrs.class === 'tree-new').pop();
+      const input8b = form8b.children.find((c) => c.tag === 'input' && c.attrs['aria-label'] === 'New bundle name');
+      input8b.value = 'viewkit2';
+      await doAction180(() => form8b.fire('submit', { preventDefault() {} }));
+      const press8b = flat180(galley180).find((e) => e.attrs && e.attrs.class === 'press');
+      const status8b = flat180(press8b).find((e) => e.attrs && String(e.attrs.class || '').startsWith('status'));
+      assert.equal(status8b.textContent,
+        'Created bundle viewkit2: committed ddddddd, but did not push: the push failed: no upstream for main');
+      assert.equal(status8b.attrs.class, 'status alert', 'the press-bar failed-push note carries the alert style');
 
       // 9. A binary file view has no press bar: the pushed note rides the binary view's
-      // sheet head and flash is spent, so no stale note waits for a later, unrelated
-      // view (ALAT-393).
+      // sheet head and no stale note waits for a later, unrelated view (ALAT-393; the
+      // result note is persistent now and dies with the view's hash on navigation).
       location.hash = '#/file/bundles/core/apt.txt';
       fileGet180 = { path: 'bundles/core/apt.txt', content: '', hash: 'a'.repeat(64), binary: true, bytes: 40 };
       const beforeFile9 = galley180.children[0];
@@ -12137,13 +12152,13 @@ exec /usr/bin/git "\$@"
       const head9 = flat180(galley180).find((e) => e.attrs && String(e.attrs.class || '').split(' ').includes('sheet-head'));
       const note9 = head9 && flat180(head9).find((e) => e.attrs && e.attrs.role === 'status');
       assert.ok(note9 && note9.attrs.class === 'lede'
-        && note9.textContent === 'Pushed ddddddd. agent-data has the change.',
+        && note9.textContent === 'Created bundle binview: pushed ddddddd. agent-data has the change.',
         "the pushed note shows in the binary view's sheet head");
       assert.equal(app393.flashPending(), null, 'the binary view spent the note; flash holds nothing for a later view');
 
       // 10. A file view whose load failed has no press bar either: the note rides the
-      // error sheet head and flash is spent (ALAT-393). The stub answers 404 for every
-      // GET /api/file, so the boot fails the load and the action's re-render fails it again.
+      // error sheet head (ALAT-393). The stub answers 404 for every GET /api/file, so the
+      // boot fails the load and the action's re-render fails it again.
       const failFile10 = async (url, opts = {}) => {
         const u = String(url);
         if (String(opts.method || 'GET').toUpperCase() === 'GET' && u.includes('/api/file?')) {
@@ -12170,11 +12185,11 @@ exec /usr/bin/git "\$@"
       assert.ok(await settle180(() => {
         const head = flat180(galley180).find((e) => e.attrs && String(e.attrs.class || '').split(' ').includes('sheet-head'));
         const note = head && flat180(head).find((e) => e.attrs && e.attrs.role === 'status');
-        return note && note.textContent === 'Pushed ddddddd. agent-data has the change.';
+        return note && note.textContent === 'Created bundle errview: pushed ddddddd. agent-data has the change.';
       }), "the pushed note shows in the failed view's sheet head");
       const head10 = flat180(galley180).find((e) => e.attrs && String(e.attrs.class || '').split(' ').includes('sheet-head'));
       const note10 = head10 && flat180(head10).find((e) => e.attrs && e.attrs.role === 'status');
-      assert.ok(note10 && note10.attrs.class === 'lede', 'the failed view carries the note as its one-shot status');
+      assert.ok(note10 && note10.attrs.class === 'lede', 'the failed view carries the note as its status');
       assert.equal(app10.flashPending(), null, 'the failed view spent the note; flash holds nothing for a later view');
     } finally {
       for (const [g, d] of Object.entries(saved180)) {
@@ -12201,7 +12216,7 @@ exec /usr/bin/git "\$@"
   // pinned directly, with the name field open and after Escape closed it.
   {
     const ids182 = new Map();
-    const globals182 = ['document', 'window', 'Node', 'navigator', 'matchMedia', 'localStorage', 'location', 'setInterval', 'requestAnimationFrame', 'fetch'];
+    const globals182 = ['document', 'window', 'Node', 'navigator', 'matchMedia', 'localStorage', 'location', 'setInterval', 'requestAnimationFrame', 'fetch', 'confirm'];
     const saved182 = Object.fromEntries(globals182.map((g) => [g, Object.getOwnPropertyDescriptor(globalThis, g)]));
     class StubNode182 {}
     class StubText182 extends StubNode182 {
@@ -12259,6 +12274,7 @@ exec /usr/bin/git "\$@"
       contains(node) { return node != null && this.subtree().includes(node); }
       querySelector(sel) {
         if (sel === '.confirm:not([hidden])') return this.subtree().find((el) => el.attrs && el.attrs.class === 'confirm' && !el.hidden) ?? null;
+        if (sel === '.sheet-head') return this.subtree().find((el) => el.attrs && String(el.attrs.class || '').split(' ').includes('sheet-head')) ?? null;
         if (sel === '.tree-new') return this.subtree().find((el) => el.attrs && el.attrs.class === 'tree-new') ?? null;
         if (sel === 'a[aria-current="page"]') return this.subtree().find((el) => el.attrs && el.attrs['aria-current'] === 'page') ?? null;
         if (sel === '.tree-new input') {
@@ -12335,6 +12351,7 @@ exec /usr/bin/git "\$@"
     let hold182 = false;       // the next POST /api/bundle stays pending until released
     let release182 = null;
     let refuse182 = false;     // the next POST /api/bundle answers the 400 shape
+    let pushFail182 = null;    // the next POST /api/bundle answers pushed: false with that warning
     let holdState182 = false;  // the next GET /api/state stays pending until released
     let releaseState182 = null;
     const fetch182 = async (url, opts = {}) => {
@@ -12344,6 +12361,14 @@ exec /usr/bin/git "\$@"
         posts182.push(JSON.parse(opts.body));
         if (hold182) return new Promise((res) => { release182 = res; });
         if (refuse182) return { ok: false, status: 400, json: async () => ({ error: 'bundles/core: unknown skill "ghost"' }) };
+        if (pushFail182 !== null) {
+          const warning = pushFail182;
+          pushFail182 = null;
+          return { ok: true, status: 200, json: async () => ({ ok: true, commit: 'f'.repeat(64), pushed: false, warning, state: state182 }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, commit: 'f'.repeat(64), pushed: true, state: state182 }) };
+      }
+      if (method === 'DELETE' && u.includes('/api/file')) {
         return { ok: true, status: 200, json: async () => ({ ok: true, commit: 'f'.repeat(64), pushed: true, state: state182 }) };
       }
       if (method === 'GET') gets182.push({ url: u });
@@ -12357,10 +12382,11 @@ exec /usr/bin/git "\$@"
     };
     let tick182 = null;
     let raf182 = null;
+    const win182 = {}; // recorded window listeners, so the tests can fire hashchange
     try {
       Object.assign(globalThis, {
         document: document182,
-        window: { addEventListener() {} },
+        window: { addEventListener(type, fn) { (win182[type] = win182[type] || []).push(fn); } },
         Node: StubNode182,
         navigator: {},
         matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
@@ -12564,6 +12590,74 @@ exec /usr/bin/git "\$@"
       assert.ok(commitBtn182() && commitBtn182().disabled === false, 'Commit and push comes back after the create remounted the editor');
       const discard182i = flat182(galley182).find((e) => e.tag === 'button' && e.textContent === 'Discard changes');
       assert.ok(discard182i && discard182i.disabled === false, 'Discard changes comes back too');
+      location.hash = '#/';
+
+      // j. ALAT-412: a pushed:false note keeps the alert style in every carrier and
+      // survives a poll tick until the visitor acts; a navigation to another view
+      // clears it, and a deletion note survives the navigation it asked for.
+      plain182 = false;
+      const beforeNote182 = galley182.children[0];
+      await import('./web/app.js?alat412note');
+      assert.ok(await settle182(() => galley182.children[0] && galley182.children[0] !== beforeNote182
+        && flat182(galley182.children[0]).some((e) => e.attrs && e.attrs['aria-label'] === 'Not in any bundle')),
+        'the bundles overview rendered again for the note checks');
+      // Slot carrier: a failed shelf add leaves the alert-styled note in the section line.
+      pushFail182 = 'the push failed: no upstream for main';
+      const shelfRow182j = flat182(flat182(galley182.children[0]).find((e) => e.attrs && e.attrs['aria-label'] === 'Not in any bundle'))
+        .find((e) => e.tag === 'li' && e.children[0].textContent === 'mshelf');
+      shelfRow182j.children.find((c) => c.tag === 'select').value = 'core';
+      shelfRow182j.children.find((c) => c.tag === 'button' && c.textContent === 'Add to bundle').fire('click');
+      const noteText182 = 'Added mshelf to core: committed fffffff, but did not push: the push failed: no upstream for main';
+      const slotNote182 = () => flat182(galley182.children[0]).find((e) => e.attrs && e.attrs['data-note-slot'] === 'shelf');
+      assert.ok(await settle182(() => slotNote182() && slotNote182().textContent === noteText182), 'the failed-push note landed in the shelf slot');
+      assert.equal(slotNote182().attrs.class, 'status alert', 'the slot note carries the alert style');
+      // The note survives one poll tick.
+      await tick182();
+      assert.ok(slotNote182() && slotNote182().attrs.class === 'status alert' && slotNote182().textContent === noteText182,
+        'the poll tick did not erase the note');
+      // Sheet-head carrier: a commit whose push fails while the visitor sits on the
+      // updates view parks mid-commit, the move happens, then the failed answer lands.
+      hold182 = true;
+      const nPostsJ182 = posts182.length;
+      const shelfRow182k = flat182(flat182(galley182.children[0]).find((e) => e.attrs && e.attrs['aria-label'] === 'Not in any bundle'))
+        .find((e) => e.tag === 'li' && e.children[0].textContent === 'mshelf');
+      shelfRow182k.children.find((c) => c.tag === 'select').value = 'core';
+      shelfRow182k.children.find((c) => c.tag === 'button' && c.textContent === 'Add to bundle').fire('click');
+      assert.ok(await settle182(() => posts182.length === nPostsJ182 + 1), 'the second action POSTed and holds mid-commit');
+      location.hash = '#/updates'; // the move while the commit runs (no event fires in the shim)
+      release182({ ok: true, status: 200, json: async () => ({ ok: true, commit: 'f'.repeat(64), pushed: false, warning: 'the push failed: no upstream for main', state: state182 }) });
+      const headNote182 = () => {
+        const head = flat182(galley182.children[0]).find((e) => e.attrs && String(e.attrs.class || '').split(' ').includes('sheet-head'));
+        return head ? flat182(head).find((e) => e.attrs && e.attrs.role === 'status') : null;
+      };
+      assert.ok(await settle182(() => headNote182() && headNote182().textContent === noteText182), 'the failed-push note landed in the updates sheet head');
+      assert.equal(headNote182().attrs.class, 'lede alert', 'the sheet-head note carries the alert style');
+      await tick182();
+      assert.ok(headNote182() && headNote182().attrs.class === 'lede alert' && headNote182().textContent === noteText182,
+        'the poll tick did not erase the sheet-head note');
+      // The visitor acts: a navigation to another view drops the note.
+      const fireHash182 = () => { for (const fn of win182.hashchange || []) fn(); };
+      location.hash = '#/file/apt.txt';
+      fireHash182();
+      assert.ok(await settle182(() => flat182(galley182).some((e) => e.tag === 'textarea')), 'the file view mounted after the move');
+      const pressStatus182 = () => {
+        const press = flat182(galley182).find((e) => e.attrs && e.attrs.class === 'press');
+        return press ? flat182(press).find((e) => e.attrs && String(e.attrs.class || '').startsWith('status')) : null;
+      };
+      assert.ok(pressStatus182() && pressStatus182().textContent === '', 'the navigation cleared the note; the press bar is empty');
+      // A deletion note survives the navigation it asked for: deleteFile moves the hash
+      // to '#/' before it sets the note, and the handler keeps a note that names the
+      // hash it landed on.
+      globalThis.confirm = () => true;
+      const deleteBtn182j = flat182(galley182).find((e) => e.tag === 'button' && e.textContent === 'Delete file');
+      assert.ok(deleteBtn182j, 'the file view carries Delete file');
+      deleteBtn182j.fire('click');
+      assert.ok(await settle182(() => {
+        fireHash182(); // the shim fires no hashchange on its own; the handler runs here
+        const head = flat182(galley182.children[0]).find((e) => e.attrs && String(e.attrs.class || '').split(' ').includes('sheet-head'));
+        const noteEl = head ? flat182(head).find((e) => e.attrs && e.attrs.role === 'status') : null;
+        return noteEl && noteEl.textContent === 'Deleted apt.txt: pushed fffffff. agent-data has the deletion.';
+      }), 'the deletion note landed on the overview sheet head and survived its navigation');
       location.hash = '#/';
     } finally {
       for (const [g, d] of Object.entries(saved182)) {
