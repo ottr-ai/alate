@@ -1272,7 +1272,14 @@ function newFileView() {
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const p = input.value.trim().replace(/^\/+/, '');
-    const bad = !p || p.includes('\\') || p.split('/').some((s) => !s || s === '.' || s === '..' || s === '.git');
+    // The server's safeRelPath owns the rule; this mirrors it, including the NTFS alias
+    // segments (lib/data.mjs isGitSegment): '.git.', '.git ' and 'git~<n>' reach the
+    // source tree's .git directory on Windows.
+    const bad = !p || p.includes('\\') || p.split('/').some((s) => {
+      if (!s || s === '.' || s === '..') return true;
+      const t = s.replace(/[. ]+$/, '');
+      return /^\.git$/i.test(t) || /^git~\d+$/i.test(t);
+    });
     if (bad) { err.textContent = 'Use a relative path with "/" between folders, without "..", empty parts, or .git.'; err.hidden = false; return; }
     if (files.some((f) => f.path === p)) { location.hash = fileHref(p); return; }
     drafts.set(p, { base: null, original: '', text: '', binary: false, bytes: 0, isNew: true });

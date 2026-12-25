@@ -3513,6 +3513,23 @@ exit 0
   r = await postImport(JSON.stringify({ source: data, kind: 'bogus' }));
   assert.equal(r.status, 400);
 
+  // ALAT-386: the import walk skips every segment that reaches a .git directory, so the
+  // NTFS alias names ('.git.', 'GIT~1') and their contents never enter the stored
+  // snapshot; a file whose name merely holds '~1' stays stored.
+  const dataGit = join(tmp, 'data-git-alias');
+  mkdirSync(join(dataGit, 'GIT~1'), { recursive: true });
+  mkdirSync(join(dataGit, '.git.'), { recursive: true });
+  mkdirSync(join(dataGit, 'keep'), { recursive: true });
+  writeFileSync(join(dataGit, 'GIT~1', 'hooks.md'), 'git hooks must not store\n');
+  writeFileSync(join(dataGit, '.git.', 'config.md'), 'git config must not store\n');
+  writeFileSync(join(dataGit, 'keep', 'legit~1.md'), 'a legal tilde name stores\n');
+  writeFileSync(join(dataGit, 'demo-rule.md'), '---\ndescription: demo rule\n---\n\nBody\n');
+  r = await postImport(JSON.stringify({ source: dataGit, kind: 'path' }));
+  assert.equal(r.status, 200);
+  const aliasStored = (await (await get('/api/files')).json()).files.map(f => f.path);
+  assert.ok(!aliasStored.some(p => p.startsWith('GIT~1/') || p.startsWith('.git./')), `the alias segments store nothing: ${JSON.stringify(aliasStored)}`);
+  assert.ok(aliasStored.includes('keep/legit~1.md'), `a legal tilde name stores: ${JSON.stringify(aliasStored)}`);
+
   // S2: contextFiles of the wrong shape is ignored with a warning
   const data2 = join(tmp, 'data2');
   mkdirSync(join(data2, 'projects'), { recursive: true });
@@ -4673,9 +4690,22 @@ exit 0
   file = await (await get('/api/file?path=bad.dat')).json();
   assert.deepEqual([file.binary, file.content], [true, null], 'invalid UTF-8 is binary too');
   assert.equal((await get('/api/file?path=missing.md')).status, 404);
-  for (const bad of ['../escape.md', 'a\\b.md', '.git/config', '.GIT/config', 'a/./b.md', 'a//b.md', 'a/../b.md', '/notes.md', 'C:/notes.md', 'colon:name.md', 'nul\0.md', '.', '']) {
+  for (const bad of ['../escape.md', 'a\\b.md', '.git/config', '.GIT/config', '.git./config', '.git /config', 'GIT~1/config', 'git~9/config', 'sub/GIT~3/x.md', 'a/./b.md', 'a//b.md', 'a/../b.md', '/notes.md', 'C:/notes.md', 'colon:name.md', 'nul\0.md', '.', '']) {
     assert.equal((await get(`/api/file?path=${encodeURIComponent(bad)}`)).status, 400, bad);
   }
+  // ALAT-386 on the write path: every segment that reaches .git refuses before the tree
+  // write, so a Windows alias name ('.git.', '.git ', 'GIT~1') cannot land in the
+  // source tree's git config. A file whose name merely holds '~1' stays legal.
+  for (const bad of ['.git.', '.git ', 'GIT~1/config', 'sub/git~2/y.md']) {
+    assert.equal((await putJson({ path: bad, content: 'x\n', base: null })).status, 400, bad);
+  }
+  assert.equal((await (await putJson({ path: 'GIT~1/config', content: 'x\n', base: null })).json()).error, 'unsafe file path: GIT~1/config', 'the alias refusal names the path');
+  assert.ok(!existsSync(join(editDir, '.git.')) && !existsSync(join(editDir, 'GIT~1')), 'the refused alias writes touched no tree path');
+  r = await putJson({ path: 'legit~1.md', content: 'legal tilde file\n', base: null, message: 'test: legit tilde name' });
+  assert.equal(r.status, 200, JSON.stringify(await r.json()));
+  assert.equal(readFileSync(join(editDir, 'legit~1.md'), 'utf8'), 'legal tilde file\n');
+  r = await delJson({ path: 'legit~1.md', base: (await (await get('/api/file?path=legit~1.md')).json()).hash });
+  assert.equal(r.status, 200, JSON.stringify(await r.json()));
   assert.ok(((await (await get('/api/file?path=.')).json()).error).includes('unsafe file path'), 'validation errors name the problem');
   const longBad = `${'x'.repeat(150)}/../escape.md`;
   const longBody = ((await (await get(`/api/file?path=${encodeURIComponent(longBad)}`)).json()).error);

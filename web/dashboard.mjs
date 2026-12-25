@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
-import { assertSourceInside, checkDestination, cloneCommand, collectSkillDirs, dataHost, descriptionText, gitAuthEnv, githubHost, isFileSpec, originGlob, parseDataSpec, parseGithubHost, parseIndexExec, redactSecrets, repoSpecKind, serverGitEnv, skillRootAlias, SNAP_AGENTS_DIR } from '../lib/data.mjs';
+import { assertSourceInside, checkDestination, cloneCommand, collectSkillDirs, dataHost, descriptionText, gitAuthEnv, githubHost, isFileSpec, isGitSegment, originGlob, parseDataSpec, parseGithubHost, parseIndexExec, redactSecrets, repoSpecKind, serverGitEnv, skillRootAlias, SNAP_AGENTS_DIR } from '../lib/data.mjs';
 import { isBundlesMode, mergeLineSources, mergeNamedSources, mergeToolsSources, nameListProblems, parseNameList, readBundleFolder, SKILL_NAME, PLUGIN_NAME } from '../lib/bundles.mjs';
 import { composeWorkerAdd, parseWorkerItems, validateWorkerBytes, workerItemKey } from '../lib/worker-lists.mjs';
 
@@ -990,7 +990,10 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null) {
       /** @param {string} dir @param {string} [sub] */
       const walk = (dir, sub = '') => {
         for (const entry of readdirSync(dir, { withFileTypes: true })) {
-          if (['.git', 'node_modules', '__pycache__'].includes(entry.name)) continue;
+          // The .git skip also covers the NTFS alias segments isGitSegment names: on
+          // Windows 'GIT~1' and '.git.' name the .git directory, and walking it would
+          // store hooks and config the snapshot must never carry.
+          if (isGitSegment(entry.name) || entry.name === 'node_modules' || entry.name === '__pycache__') continue;
           const rel = sub ? `${sub}/${entry.name}` : entry.name;
           if (entry.isSymbolicLink() || /[\\:\0]/.test(rel)) throw Object.assign(new Error(`unsafe snapshot path: ${rel}`), { status: 400 });
           const file = join(dir, entry.name);
@@ -1064,13 +1067,15 @@ const sha256 = b => createHash('sha256').update(b).digest('hex');
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
 // Editor paths are relative '/'-separated snapshot paths. Reject everything the snapshot
-// itself rejects (backslash, colon, NUL) plus traversal and any .git segment.
+// itself rejects (backslash, colon, NUL) plus traversal and every segment that reaches a
+// .git directory: the plain name, and the NTFS alias forms isGitSegment names ('.git.',
+// '.git ', 'GIT~1'), so a Windows write cannot land in the source tree's .git/config.
 /** @param {unknown} path @returns {string} */
 function safeRelPath(path) {
   const shown = typeof path === 'string' ? path.slice(0, 100) : '';
   if (typeof path !== 'string' || path === '' || /[\\:\0]/.test(path) || path.startsWith('/')) fail(400, `unsafe file path: ${shown}`);
   const rel = /** @type {string} */ (path);
-  if (rel.split('/').some(s => !s || s === '.' || s === '..' || /^\.git$/i.test(s))) fail(400, `unsafe file path: ${shown}`);
+  if (rel.split('/').some(s => !s || s === '.' || s === '..' || isGitSegment(s))) fail(400, `unsafe file path: ${shown}`);
   return rel;
 }
 
