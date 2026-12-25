@@ -1891,4 +1891,4 @@ async function remoteHead(name, ref, token, host = '', recorded = null) {
   });
 }
 
-export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, setCountTokenHost, setProtectedImportDirs, setProtectedImportFiles, setProtectedImportSecret, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };
+export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, refuseProtectedSecret, setCountTokenHost, setProtectedImportDirs, setProtectedImportFiles, setProtectedImportSecret, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };

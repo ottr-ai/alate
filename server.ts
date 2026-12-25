@@ -5,7 +5,7 @@ import type { ChildProcess } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { dirname, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { AddressInfo } from 'node:net'
@@ -13,7 +13,7 @@ import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify'
 import fastify from 'fastify'
 import { childEnv, DEFAULT_GITHUB_HOST, EXEC_PATHS_ENV, keepTemp, parseDataSpec, PROVISION_ENV, redactSecrets } from './lib/data.mjs'
 import { runBundleAction, runCleanup, runEdit, runEntryAction, runImport, runSnapshot } from './lib/server-worker.mjs'
-import { getTrustedPathSource, isGitWorkTree, isWritableDir, listStoredFiles, loadState, readStoredFile, remoteAhead, remoteHead, setTrustedPathSource } from './web/dashboard.mjs'
+import { getTrustedPathSource, isGitWorkTree, isWritableDir, listStoredFiles, loadState, readStoredFile, refuseProtectedSecret, remoteAhead, remoteHead, setProtectedImportSecret, setTrustedPathSource } from './web/dashboard.mjs'
 import type { StateDef } from './web/dashboard.mjs'
 import { checkUpdates, initUpdates, isValidUpdateRecord, loadUpdates } from './lib/updates.mjs'
 import { ensureEnvProxy } from './lib/env-proxy.mjs'
@@ -1193,6 +1193,53 @@ const updateIntervalSec = +(flagValue('--update-interval') ?? 86400)
 const updateTimer = setInterval(updateCheck, updateIntervalSec * 1000)
 updateTimer.unref()
 
+// A v0.4.0 database predates the import guards, and a database that already holds a
+// source skips the boot import: the guards (web/dashboard.mjs importSource) never saw
+// its stored rows, so an upgraded install kept serving its own key from the snapshot
+// (ALAT-377). Before the server answers a request, the stored rows face the same three
+// classes the import walk refuses: the one secret rule (refuseProtectedSecret, the
+// server's key and its stored token), the identity of the config, the database and its
+// sidecars, and a path below the config or database directory. A stored row keeps no
+// import-time dev+ino, so identity here compares the row's bytes with the current bytes
+// of each guarded file. Flagged rows are deleted from the database only: every on-disk
+// copy stays (the data source, a backup of it, an older layer home), and the next boot
+// finds nothing to purge, so no restart loop.
+function purgeStoredProtectedRows(): void {
+  // refuseProtectedSecret runs on this thread's module copy, which otherwise holds no
+  // secret: the ops set it in the worker thread only (lib/server-worker.mjs).
+  setProtectedImportSecret(config.apiKey)
+  // Prefixes of the guarded directories inside the stored path source: a row below one
+  // was stored from the config or database directory. A repo source, or a source that
+  // no longer resolves, gets no prefixes; the byte checks still apply.
+  const prefixes: string[] = []
+  if (dashState.source?.kind === 'path') {
+    let root: string | null = null
+    try { root = realpathSync(dashState.source.name) } catch { /* a moved source keeps the byte checks */ }
+    if (root !== null) {
+      for (const dir of importGuardDirs) {
+        try {
+          const rel = relative(root, realpathSync(dir))
+          if (rel && !rel.startsWith('..') && !isAbsolute(rel)) prefixes.push(`${rel}/`)
+        } catch { /* the next guard dir still gets its check */ }
+      }
+    }
+  }
+  const guardBytes = importGuardFiles.map(file => { try { return readFileSync(file) } catch { return null } })
+  const flagged: string[] = []
+  for (const row of db.prepare('SELECT path, content FROM files').all() as unknown as { path: string, content: Uint8Array }[]) {
+    const content = Buffer.from(row.content)
+    let hit = false
+    try { refuseProtectedSecret(row.path, content, dashToken()) } catch { hit = true }
+    if (!hit && prefixes.some(prefix => row.path.startsWith(prefix))) hit = true
+    if (!hit && guardBytes.some(bytes => bytes !== null && content.equals(bytes))) hit = true
+    if (hit) flagged.push(row.path)
+  }
+  if (flagged.length === 0) return
+  const remove = db.prepare('DELETE FROM files WHERE path = ?')
+  for (const path of flagged.sort()) remove.run(path)
+  console.error(`purged ${flagged.length} stored snapshot file(s) that hold the server's own key or token or sit below the config or database directory: ${flagged.join(', ')}; any local process could have read the old provision key and GitHub token from them, so create a new provision key (POST /api/key) and a new GitHub token; the named files stay in the data source, and copies in a backup of it or in an older layer home stay too (the server deletes only these stored rows)`)
+}
+
 // Operator trust for a path source (ALAT-305): the --data flag, or a config path that no
 // request stored (a hand-edited config). A path that POST /config or POST /api/import
 // stored never gains safe.directory at boot, through the database row or the config.
@@ -1200,6 +1247,7 @@ updateTimer.unref()
 const operatorPath = flagValue('--data') ?? (config.path && config.path !== config.requestPath ? config.path : null)
 // A persisted database is the source of truth and also permits offline startup.
 if (dashState.source) {
+  purgeStoredProtectedRows()
   // The git children of the boot source may cross a uid boundary (a compose /data bind
   // mount owned by another user): mark it before any request can switch the source.
   if (dashState.source.kind === 'path') {

@@ -1998,6 +1998,150 @@ try {
     }
   }
 
+  // 2g-upgraded. An upgraded v0.4.0 database (ALAT-377): a database that already holds a
+  // source skips the boot import, so a v0.4.0 snapshot that predates the import guards
+  // kept serving its own key to any local dashboard reader. At boot, before the first
+  // request, the stored rows face the import's own rule (refuseProtectedSecret), the
+  // identity of the config, the database and its sidecars, and a path below the config
+  // or database directory. The purge deletes only the stored rows: one line names them,
+  // every on-disk copy stays, and a second boot finds nothing to purge. A clean database
+  // boots byte-identical.
+  {
+    // Seeds a snapshot database the way a v0.4.0 walk stored it: the server's schema, a
+    // state row whose source already exists, and files rows handed in as [path, bytes]
+    // pairs. WAL keeps the boot from rewriting the journal mode into the file header.
+    const seedSnapshotDb = (dbFile, sourceName, rows) => {
+      const seed = new DatabaseSync(dbFile);
+      seed.exec('PRAGMA journal_mode = WAL');
+      seed.exec(`
+        CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, content BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS exec_index (id INTEGER PRIMARY KEY CHECK (id = 1), paths TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS updates (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS update_seen (key TEXT PRIMARY KEY, seenAt TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS osv_cache (id TEXT PRIMARY KEY, fetchedAt TEXT NOT NULL, record TEXT);
+      `);
+      seed.prepare('INSERT INTO state (id, value) VALUES (1, ?)').run(JSON.stringify({ source: { kind: 'path', spec: sourceName, name: sourceName, host: '', ref: '', importedSha: '', commitLabel: '', importedAt: '2026-01-01T00:00:00.000Z' }, inventory: null, previous: null, changes: null }));
+      const insert = seed.prepare('INSERT INTO files (path, content) VALUES (?, ?)');
+      for (const [path, content] of rows) insert.run(path, content);
+      seed.close();
+    };
+    const waitBoot = (p, label) => new Promise((resolve, reject) => {
+      let buf = '';
+      p.stdout.on('data', chunk => {
+        buf += chunk;
+        const l = /alate server on (http:\/\/\S+)\n/.exec(buf);
+        if (l) resolve(l[1]);
+      });
+      p.once('exit', code => reject(new Error(`${label} exited early (${code}): ${buf.slice(-300)}`)));
+      setTimeout(() => reject(new Error(`${label} did not start: ${buf.slice(-300)}`)), 10_000).unref();
+    });
+    const collectErr = p => {
+      const chunks = [];
+      p.stderr.on('data', chunk => chunks.push(chunk));
+      return () => Buffer.concat(chunks).toString();
+    };
+    const upgKey = 'alat377-stored-key-9d3e1b8a5f6c0e2d4b9a7f5c3e7f4a2c';
+    const upgToken = 'alat377-stored-token-5a1c9e7b3d2f8e6a4c0b9d7f5e3c1a8';
+    assert.ok(upgKey.length >= 20 && upgToken.length >= 20, 'precondition: the seeded values pass the credential length floor');
+    // The v0.4.0 layout the audit ran: the config directory sits inside the data source,
+    // the database beside the config, and the guard-less walk stored all of it.
+    const upgParent = mkdtempSync(join(tmp, 'upgrade-stored-'));
+    const upgSrc = join(upgParent, 'data');
+    const upgConf = join(upgSrc, 'cfg');
+    mkdirSync(upgConf, { recursive: true });
+    const upgDb = join(upgConf, 'state-upg.db');
+    writeFileSync(join(upgConf, 'server-config.json'), JSON.stringify({ apiKey: upgKey, token: upgToken }));
+    writeFileSync(join(upgSrc, 'innocent.txt'), 'a benign source file.\n');
+    seedSnapshotDb(upgDb, resolve(upgSrc), [
+      ['cfg/server-config.json', readFileSync(join(upgConf, 'server-config.json'))],
+      ['cfg/state-upg.db', Buffer.concat([Buffer.from('stored database pages: '), readFileSync(join(upgConf, 'server-config.json'))])],
+      ['cfg/state-upg.db-journal', Buffer.concat([Buffer.from('stored journal page: '), Buffer.from(upgToken)])],
+      // The byte rule alone: a secret copy outside the config and database directories.
+      ['notes/token-note.txt', Buffer.concat([Buffer.from('note: '), Buffer.from(upgToken)])],
+      // The path rule alone: a secret-free row inside the protected directory.
+      ['cfg/README.md', Buffer.from('# protected\n')],
+      ['innocent.txt', Buffer.from('a benign source file.\n')],
+    ]);
+    const pUpg = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(upgConf, 'server-config.json'), '--db', upgDb, '--interval', '100000']);
+    try {
+      const upgErr = collectErr(pUpg);
+      const upgBase = await waitBoot(pUpg, 'upgrade server');
+      const upgGet = path => fetch(new URL(path, upgBase));
+      const filesBody = await (await upgGet('/api/files')).text();
+      assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['innocent.txt'], `GET /api/files keeps only the clean rows: ${filesBody.slice(0, 200)}`);
+      for (const name of ['cfg/server-config.json', 'cfg/state-upg.db', 'cfg/state-upg.db-journal', 'notes/token-note.txt', 'cfg/README.md']) {
+        assert.equal((await upgGet(`/api/file?path=${name}`)).status, 404, `GET /api/file no longer serves the stored row ${name}`);
+      }
+      const innocentRes = await upgGet('/api/file?path=innocent.txt');
+      assert.equal(innocentRes.status, 200, 'the clean stored file stays');
+      assert.equal(JSON.parse(await innocentRes.text()).content, 'a benign source file.\n', 'the clean stored file keeps its bytes');
+      assert.ok((await upgGet('/health')).ok, 'the server runs after the purge instead of refusing');
+      const upgErrText = upgErr();
+      const purgeLines = upgErrText.split('\n').filter(l => l.includes('purged') && l.includes('stored snapshot'));
+      assert.equal(purgeLines.length, 1, `exactly one purge line: ${JSON.stringify(upgErrText.slice(0, 400))}`);
+      for (const name of ['cfg/README.md', 'cfg/server-config.json', 'cfg/state-upg.db', 'cfg/state-upg.db-journal', 'notes/token-note.txt']) {
+        assert.ok(purgeLines[0].includes(name), `the purge line names ${name}: ${purgeLines[0].slice(0, 300)}`);
+      }
+      assert.ok(!purgeLines[0].includes(upgKey) && !purgeLines[0].includes(upgToken), 'the purge line never carries a secret value');
+      assert.match(purgeLines[0], /new provision key/, 'the purge line says to create a new provision key');
+      assert.match(purgeLines[0], /new GitHub token/, 'the purge line says to create a new GitHub token');
+      assert.match(purgeLines[0], /backup/, 'the purge line names the backup copies it does not delete');
+      assert.match(purgeLines[0], /older layer/, 'the purge line names the older layer copies it does not delete');
+      // The purge deletes stored rows only: the on-disk v0.4.0 layout stays untouched.
+      for (const onDisk of [join(upgConf, 'server-config.json'), upgDb, join(upgSrc, 'innocent.txt')]) {
+        assert.ok(existsSync(onDisk), `the purge never deletes an on-disk file: ${onDisk}`);
+      }
+      await stopServer(pUpg);
+    } finally {
+      await stopServer(pUpg);
+    }
+    // A second boot on the purged database finds nothing: no purge line again, so a
+    // compose restart loop prints it once and then serves.
+    {
+      const pUpg2 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(upgConf, 'server-config.json'), '--db', upgDb, '--interval', '100000']);
+      try {
+        const upgErr2 = collectErr(pUpg2);
+        const upgBase2 = await waitBoot(pUpg2, 'second upgrade server');
+        const files2 = await (await fetch(new URL('/api/files', upgBase2))).text();
+        assert.deepEqual(JSON.parse(files2).files.map(f => f.path), ['innocent.txt'], 'the second boot keeps the purged state');
+        assert.ok(!upgErr2().includes('purged'), 'the second boot prints no purge line');
+      } finally {
+        await stopServer(pUpg2);
+      }
+    }
+    // A clean stored-snapshot database (the config and the database live outside the
+    // data source) boots byte-identical: the purge writes nothing when no row is
+    // flagged. The user/ skill rows override every vendored shipped pin, so the boot's
+    // update check plans no row and rewrites nothing either.
+    {
+      const cleanParent = mkdtempSync(join(tmp, 'upgrade-clean-'));
+      const cleanSrc = join(cleanParent, 'data');
+      mkdirSync(cleanSrc, { recursive: true });
+      const cleanConf = join(cleanParent, 'conf');
+      mkdirSync(cleanConf, { recursive: true });
+      const cleanDb = join(cleanConf, 'state-clean.db');
+      writeFileSync(join(cleanConf, 'server-config.json'), JSON.stringify({ apiKey: 'alat377-clean-key-1f2e3d4c5b6a7f8e9d0c1b2a3f4e5d6c', token: upgToken }));
+      const cleanRows = [
+        ['innocent.txt', Buffer.from('a benign source file.\n')],
+        ...shipped.map(pin => [`user/agents/skills/${pin.name}/SKILL.md`, Buffer.from('vendored override\n')]),
+      ];
+      seedSnapshotDb(cleanDb, resolve(cleanSrc), cleanRows);
+      const cleanBefore = readFileSync(cleanDb);
+      const pClean = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(cleanConf, 'server-config.json'), '--db', cleanDb, '--interval', '100000']);
+      try {
+        const cleanErr = collectErr(pClean);
+        const cleanBase = await waitBoot(pClean, 'clean upgrade server');
+        assert.ok((await fetch(new URL('/health', cleanBase))).ok, 'the clean database boots');
+        assert.ok(!cleanErr().includes('purged'), 'a clean database prints no purge line');
+      } finally {
+        await stopServer(pClean);
+      }
+      const cleanAfter = readFileSync(cleanDb);
+      assert.ok(cleanBefore.equals(cleanAfter), 'a clean stored-snapshot database stays byte-identical across boot');
+    }
+  }
+
   // 2h. A symlinked source keeps the live project root the link's parent (ALAT-319
   // review): the inventory derives the live workspace from dirname(resolved.dir), and
   // overwriting resolved.dir with the walk realpath moved it to the symlink target's
