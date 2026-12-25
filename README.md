@@ -41,7 +41,7 @@ alate provisions an [omp](https://github.com/can1357/oh-my-pi) agent on any mach
 
    The named volumes keep the server key, the SQLite db, and the provisioned omp home across restarts.
 
-4. Open <http://127.0.0.1:4570>, import your repo as `owner/name`, and provision. When your repo sits on a GitHub Enterprise Cloud tenant (`acme.ghe.com`) or an Enterprise Server host, set `ALATE_GITHUB_HOST` to that host before you start the server, then import as `<host>/owner/name`. The token rides only to the `ALATE_GITHUB_HOST` host: without that setting, a private Enterprise clone fails, and alate remembers the attempted host, so the update check keeps querying github.com without a token.
+4. Open <http://127.0.0.1:4570>, import your repo as `owner/name`, and provision. When your repo sits on a GitHub Enterprise Cloud tenant (`acme.ghe.com`) or an Enterprise Server host, set `ALATE_GITHUB_HOST` to that host before you start the server, then import as `<host>/owner/name`. The token rides only to the `ALATE_GITHUB_HOST` host: without that setting, a private Enterprise clone fails, and alate remembers the attempted host, so the update check keeps querying github.com without a token. The token also rides only to the configured repo: a key-free import of another repo on the same host clones and counts without it, and an import that carries the key or a login session may retarget the configured repo and keeps the token.
 
 Capture is the prepared way to get a usable setup. Docker Compose is the prepared way to run the server.
 
