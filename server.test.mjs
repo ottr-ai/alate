@@ -12202,11 +12202,15 @@ exit 0
         /setProtectedImportSecret: undefined fails open/,
         'an op whose guard leaves out secret fails closed',
       );
-      // A caller that awaited one op must still be able to exit: the reply port re-refs
-      // past the spawn-time unref (the persistent listeners), so callWorker refs it per
-      // op and unrefs it once no op is in flight. Without that, the first reply holds
-      // the loop forever and this child hangs to the spawnSync timeout instead of
-      // exiting by itself after printing the rejection.
+      // A caller that awaited ops must still be able to exit, and every op's reply must
+      // stay deliverable: the reply port re-refs past the spawn-time unref (the
+      // persistent listeners), so callWorker refs it per op and unrefs it once no op is
+      // in flight. Two ops in sequence, because one op cannot see a missing ref: its
+      // listener still holds the port, and only the second op's reply needs the re-ref.
+      // Without the per-op ref the second reply never arrives and the child drains with
+      // an unsettled await (exit 13); without the settle unref the first reply holds the
+      // loop forever and the child hangs to the spawnSync timeout instead of exiting by
+      // itself after printing the rejections.
       const clientPath = pathToFileURL(resolve(dirname(fileURLToPath(import.meta.url)), 'lib/server-worker.mjs')).href;
       const childScript = join(guardDir, 'guard-child.mjs');
       writeFileSync(childScript, [
@@ -12215,18 +12219,20 @@ exit 0
         "import { join } from 'node:path';",
         `const worker = await import(${JSON.stringify(clientPath)});`,
         "const dir = mkdtempSync(join(tmpdir(), 'alat411-child-'));",
-        'try {',
-        `  await worker.runImport({ dbFile: join(dir, 'guard.db'), state: {}, spec: 'unused', kind: undefined, token: undefined, guard: { tokenHost: null, trustedDir: null, protectedDirs: null, protectedFiles: null } });`,
-        "  console.log('CHILD-RESOLVED-UNEXPECTED');",
-        "} catch (err) {",
-        "  console.log('CHILD-REJECTED:', err.message);",
+        'for (let i = 0; i < 2; i++) {',
+        '  try {',
+        `    await worker.runImport({ dbFile: join(dir, 'guard.db'), state: {}, spec: 'unused', kind: undefined, token: undefined, guard: { tokenHost: null, trustedDir: null, protectedDirs: null, protectedFiles: null } });`,
+        "    console.log('CHILD-RESOLVED-UNEXPECTED');",
+        '  } catch (err) {',
+        "    console.log('CHILD-REJECTED:', err.message);",
+        '  }',
         '}',
         'rmSync(dir, { recursive: true, force: true });',
         "// no explicit exit: the process must drain once no op is in flight",
       ].join('\n'));
       const child = spawnSync(process.execPath, [childScript], { timeout: 30_000, encoding: 'utf8' });
       assert.equal(child.status, 0, `the guard child exits by itself: status ${child.status} signal ${child.signal} stdout ${child.stdout?.slice(0, 200)} stderr ${child.stderr?.slice(0, 200)}`);
-      assert.match(child.stdout, /CHILD-REJECTED: setProtectedImportSecret/);
+      assert.equal((child.stdout?.match(/CHILD-REJECTED: setProtectedImportSecret/g) ?? []).length, 2, `both sequential ops fail closed with the setter error: ${child.stdout?.slice(0, 300)}`);
     } finally {
       rmSync(guardDir, { recursive: true, force: true });
     }
