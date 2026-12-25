@@ -149,11 +149,13 @@ function renderBanner() {
   b.textContent = '';
   if (!show) return;
   const n = Number.isInteger(up.ahead) && up.ahead > 0 ? up.ahead : null;
+  const importBtn = h('button', { type: 'button', class: 'linkish', text: 'Import them now' });
+  importBtn.addEventListener('click', () => runImport(importBtn));
   b.append(
     h('span', { text: n !== null
       ? 'agent-data is ' + plural(n, 'commit') + ' behind GitHub (checked ' + relTime(up.checkedAt) + ').'
       : 'agent-data has newer commits on GitHub (checked ' + relTime(up.checkedAt) + ').' }),
-    h('button', { type: 'button', class: 'linkish', onclick: () => doImport(state.source.spec, 'repo'), text: 'Import them now' }),
+    importBtn,
   );
 }
 
@@ -1402,19 +1404,27 @@ window.addEventListener('beforeunload', (ev) => {
 });
 window.addEventListener('resize', schedulePaint);
 
-$('import-now').addEventListener('click', async (ev) => {
-  const btn = ev.currentTarget;
+// One handler for both import controls (the masthead #import-now button and the
+// banner's "Import them now"): it disables and relabels its button while the import
+// runs, surfaces a failure as an alert line instead of an unhandled rejection, and
+// refuses a second import while one runs — the busy check also covers a click on the
+// other button, whose own disabled state cannot guard it. Each button restores its own
+// idle label, so the banner keeps "Import them now".
+async function runImport(btn) {
+  if (busy) return;
+  const idle = btn.textContent;
   btn.disabled = true; btn.textContent = 'Importing…';
   try {
     await doImport(state.source.spec, state.source.kind);
-    btn.textContent = 'Import now';
   } catch (e) {
-    btn.textContent = 'Import now';
     alertLine($('galley').querySelector('.sheet-head') ?? $('galley'), 'Import failed: ' + e.message + ' The current snapshot stays in use.');
   } finally {
+    btn.textContent = idle;
     btn.disabled = false;
   }
-});
+}
+
+$('import-now').addEventListener('click', () => runImport($('import-now')));
 $('filter').addEventListener('input', (ev) => { filterText = ev.target.value.trim(); renderTree(); });
 $('files-toggle').addEventListener('click', () => {
   const open = !document.body.classList.contains('index-open');

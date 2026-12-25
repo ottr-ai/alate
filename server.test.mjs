@@ -12854,6 +12854,195 @@ exec /usr/bin/git "\$@"
     }
   }
 
+  // 84. The banner's "Import them now" button (ALAT-414) rides the same handler as the
+  // masthead #import-now button: its own disabled state while the import runs, a failure
+  // surfaced as an alert line instead of an unhandled rejection, and a busy guard that
+  // also refuses the second button's click while an import runs. Same listener-recording
+  // boot as section 82, trimmed to what this path touches; the POST /api/import stub can
+  // hold until released, answer a failure, or answer a success with a fresh state.
+  {
+    const ids83 = new Map();
+    const globals83 = ['document', 'window', 'Node', 'navigator', 'matchMedia', 'localStorage', 'location', 'setInterval', 'fetch'];
+    const saved83 = Object.fromEntries(globals83.map((g) => [g, Object.getOwnPropertyDescriptor(globalThis, g)]));
+    class StubNode83 {}
+    class StubText83 extends StubNode83 {
+      constructor(text) { super(); this.text = text; }
+      get textContent() { return this.text; }
+    }
+    class StubEl83 extends StubNode83 {
+      constructor(tag) {
+        super();
+        this.tag = tag;
+        this.children = [];
+        this.attrs = {};
+        this.dataset = {};
+        this.style = { setProperty() {} };
+        this.hidden = false;
+        this.scrollTop = 0;
+        this._text = null;
+        this._disabled = false;
+        this.disabledFlips = [];
+        this.listeners = {};
+      }
+      get textContent() { return this._text != null ? this._text : this.children.map((c) => c.textContent).join(''); }
+      set textContent(v) { this._text = String(v); this.children.length = 0; }
+      get className() { return this.attrs.class || ''; }
+      set className(v) { this.attrs.class = v; }
+      get classList() { return { toggle() {}, remove() {}, add() {}, contains: () => false }; }
+      get disabled() { return this._disabled; }
+      set disabled(v) { this._disabled = v === true; this.disabledFlips.push(this._disabled); }
+      get value() { return this.attrs.value || ''; }
+      set value(v) { this.attrs.value = String(v); }
+      get firstChild() { return this.children[0]; }
+      get open() { return this.attrs.open !== undefined; }
+      set open(v) { if (v) this.attrs.open = ''; else delete this.attrs.open; }
+      get title() { return this.attrs.title || ''; }
+      set title(v) { this.attrs.title = v; }
+      setAttribute(k, v) { this.attrs[k] = v; }
+      removeAttribute(k) { delete this.attrs[k]; }
+      append(...kids) { for (const k of kids) if (k != null && k !== false) this.children.push(k); }
+      // Listeners are recorded per type; fire() invokes them, so the test drives the real handlers.
+      addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+      fire(type, ev) { for (const fn of this.listeners[type] || []) fn(ev || { preventDefault() {} }); }
+      focus() {}
+      remove() {}
+      subtree() { const out = []; const walk = (el) => { out.push(el); for (const c of el.children || []) walk(c); }; walk(this); return out; }
+      querySelector(sel) {
+        // Single-class lookups walk the rendered subtree ('.sheet-head' for the import
+        // error line, '.form-error' for the alertLine replace); renderShell's
+        // [data-view="updates"] probe gets the throwaway answer it only relabels.
+        const cls = /^\.([a-zA-Z-]+)$/.exec(String(sel));
+        if (cls) return this.subtree().find((el) => el.attrs && String(el.attrs.class || '').split(' ').includes(cls[1])) ?? null;
+        return new StubEl83('div');
+      }
+      querySelectorAll() { return []; }
+    }
+    const document83 = {
+      documentElement: new StubEl83('html'),
+      body: new StubEl83('body'),
+      createElement: (tag) => new StubEl83(tag),
+      createTextNode: (t) => new StubText83(String(t)),
+      getElementById: (id) => {
+        if (!ids83.has(id)) ids83.set(id, new StubEl83('div'));
+        return ids83.get(id);
+      },
+    };
+    const now83 = new Date().toISOString();
+    const state83 = {
+      source: { kind: 'repo', spec: 'demo/data@main', name: 'demo/data', ref: 'main', importedSha: 'c'.repeat(64), importedAt: now83 },
+      updates: { updates: [], checkedAt: now83 },
+      update: { available: true, ahead: 2, checkedAt: now83 },
+      inventory: {
+        rules: [], warnings: [],
+        user: { configFiles: [], others: [], extensions: [], skills: [], plugins: [] },
+        projects: { contextFiles: [], named: [] },
+      },
+    };
+    const files83 = [{ path: 'a.md', bytes: 40 }];
+    const posts83 = [];
+    let holdImport83 = false;   // the next POST /api/import pends until released
+    let releaseImport83 = null;
+    let failImport83 = null;    // the next unreleased POST /api/import answers this error
+    let importState83 = null;   // the state a successful import answers with
+    const fetch83 = async (url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (method === 'POST' && u.includes('/api/import')) {
+        posts83.push(JSON.parse(opts.body));
+        if (holdImport83) return new Promise((res) => { releaseImport83 = res; });
+        if (failImport83) return { ok: false, status: 502, json: async () => ({ error: failImport83 }) };
+        return { ok: true, status: 200, json: async () => ({ ok: true, state: importState83 }) };
+      }
+      const out = u.includes('/api/state') ? state83 : u.includes('/api/files') ? { files: files83 } : u.includes('/api/settings') ? { tokenSet: false, autoUpdate: false } : null;
+      return { ok: true, status: 200, json: async () => out };
+    };
+    try {
+      Object.assign(globalThis, {
+        document: document83,
+        window: { addEventListener() {} },
+        Node: StubNode83,
+        navigator: {},
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+        localStorage: { getItem: () => null, setItem() {} },
+        location: { hash: '#/' },
+        setInterval: () => 0,
+      });
+      globalThis.fetch = fetch83;
+      await import('./web/app.js?alat414import');
+      const galley83 = () => document83.getElementById('galley');
+      const settle83 = async (cond) => {
+        for (let i = 0; i < 500 && !cond(); i++) await new Promise((r) => setTimeout(r, 10));
+        return cond();
+      };
+      assert.ok(await settle83(() => galley83().children.length > 0), 'the stubbed dashboard rendered the overview');
+      const banner83 = () => document83.getElementById('banner');
+      const bannerBtn83 = () => banner83().children.find((c) => c.tag === 'button');
+      const sheetHead83 = () => galley83().querySelector('.sheet-head');
+      const errorLine83 = () => sheetHead83() && sheetHead83().children.find((c) => c.attrs && c.attrs.class === 'form-error');
+      const masthead83 = () => document83.getElementById('import-now');
+      masthead83().textContent = 'Import now'; // index.html ships this label; the stub boot has no markup
+
+      // a. The banner button renders with its label and works: its import rides POST
+      // /api/import, and while it runs the button is disabled and labelled. A second
+      // click during the run queues no second import (the disabled state and the busy
+      // guard), and the failure lands as a visible alert line instead of an unhandled
+      // rejection; the button unlocks with its own label restored.
+      assert.ok(banner83().hidden === false, 'the behind banner shows for a repo source with newer commits');
+      assert.equal(bannerBtn83().textContent, 'Import them now', 'the banner button carries its own label');
+      holdImport83 = true;
+      bannerBtn83().fire('click');
+      assert.ok(await settle83(() => posts83.length === 1), 'the banner click POSTed /api/import');
+      assert.deepEqual(posts83[0], { source: 'demo/data@main', kind: 'repo' }, 'the import posts the repo source');
+      assert.equal(bannerBtn83().disabled, true, 'the banner button is disabled while the import runs');
+      assert.equal(bannerBtn83().textContent, 'Importing…', 'the banner button is labelled while the import runs');
+      bannerBtn83().fire('click');
+      assert.equal(posts83.length, 1, 'a second banner click during the import queues no second import');
+      failImport83 = 'upstream fetch failed';
+      holdImport83 = false;
+      releaseImport83({ ok: false, status: 502, json: async () => ({ error: 'upstream fetch failed' }) });
+      assert.ok(await settle83(() => !!errorLine83()), 'the failed import shows an error line');
+      const err83 = errorLine83();
+      assert.equal(err83.attrs.role, 'alert', 'the error line is an alert');
+      assert.equal(err83.hidden, false, 'the error line is visible');
+      assert.ok(err83.textContent.startsWith('Import failed: upstream fetch failed'), 'the error line names the failure');
+      assert.equal(bannerBtn83().disabled, false, 'the banner button unlocks after the failure');
+      assert.equal(bannerBtn83().textContent, 'Import them now', 'the banner button keeps its own label after the failure');
+
+      // b. The busy guard also covers the other button: a banner click while the masthead
+      // import runs queues no second import, and both buttons come back after the failure.
+      const beforeB = posts83.length;
+      holdImport83 = true;
+      masthead83().fire('click');
+      assert.ok(await settle83(() => posts83.length === beforeB + 1), 'the masthead click POSTed /api/import');
+      assert.equal(masthead83().disabled, true, 'the masthead button is disabled while the import runs');
+      bannerBtn83().fire('click');
+      assert.equal(posts83.length, beforeB + 1, 'the banner click during a masthead import queues no second import');
+      failImport83 = 'upstream fetch failed';
+      holdImport83 = false;
+      releaseImport83({ ok: false, status: 502, json: async () => ({ error: 'upstream fetch failed' }) });
+      assert.ok(await settle83(() => masthead83().disabled === false), 'the masthead button unlocks after the failure');
+      assert.ok(await settle83(() => bannerBtn83().disabled === false), 'the banner button stayed unlocked');
+      assert.equal(masthead83().textContent, 'Import now', 'the masthead button keeps its own label after the failure');
+
+      // c. A successful banner import renders no error line and leaves a fresh,
+      // unlocked banner button (the success re-render rebuilds the banner).
+      const beforeC = posts83.length;
+      holdImport83 = true;
+      bannerBtn83().fire('click');
+      assert.ok(await settle83(() => posts83.length === beforeC + 1), 'the second banner import POSTed');
+      importState83 = { ...state83, update: { available: false, checkedAt: now83 } };
+      holdImport83 = false;
+      releaseImport83({ ok: true, status: 200, json: async () => ({ ok: true, state: importState83 }) });
+      assert.ok(await settle83(() => bannerBtn83() && bannerBtn83().textContent === 'Import them now' && bannerBtn83().disabled === false), 'the fresh banner button renders unlocked after the success');
+      assert.ok(!errorLine83(), 'a successful import shows no error line');
+    } finally {
+      for (const [g, d] of Object.entries(saved83)) {
+        if (d) Object.defineProperty(globalThis, g, d);
+        else delete globalThis[g];
+      }
+    }
+  }
+
   // Dashboard check: a checklist tick repaints the commit bar (web/app.js) ====
   // A clean bundle list file starts with Commit and push and Discard changes disabled.
   // The Checklist tab builds one checkbox per snapshot item; a tick edits the same draft
