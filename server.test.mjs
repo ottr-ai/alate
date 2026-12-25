@@ -2455,6 +2455,9 @@ try {
         ['cfg/z.md', Buffer.from('# z\n')],
         ['cfg/a.md', Buffer.from('# a\n')],
         ['notes/key-note.txt', Buffer.concat([Buffer.from('note: '), Buffer.from(purgeKey)])],
+        // A sibling name that only starts with the guard directory's name: the trailing
+        // '/' on the prefix must keep it (a prefix without the separator purges it).
+        ['cfg.md', Buffer.from('# cfg dot md\n')],
         ['innocent.txt', Buffer.from('a benign source file.\n')],
       ]);
       const p1 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(p1Conf, 'server-config.json'), '--db', p1Db, '--interval', '100000']);
@@ -2463,12 +2466,13 @@ try {
         const p1Base = await waitBoot(p1, 'p1 purge server');
         const p1Get = path => fetch(new URL(path, p1Base));
         const p1Files = JSON.parse(await (await p1Get('/api/files')).text()).files.map(f => f.path);
-        assert.deepEqual(p1Files, ['innocent.txt'], `the key-only row is purged with the cfg rows: ${JSON.stringify(p1Files)}`);
+        assert.deepEqual(p1Files, ['cfg.md', 'innocent.txt'], `the key-only row is purged with the cfg rows and the sibling name cfg.md stays: ${JSON.stringify(p1Files)}`);
         for (const name of ['cfg/a.md', 'cfg/z.md', 'notes/key-note.txt']) {
           assert.equal((await p1Get(`/api/file?path=${name}`)).status, 404, `GET /api/file no longer serves the stored row ${name}`);
         }
         const p1Line = assertPurgeLine(p1Err(), 'p1');
         assert.ok(p1Line.includes('cfg/a.md, cfg/z.md, notes/key-note.txt'), `the purge line lists the rows sorted and joined with ', ': ${p1Line.slice(0, 300)}`);
+        assert.ok(!p1Line.includes('cfg.md'), 'the purge line does not name the sibling-name row cfg.md');
         assert.ok(!p1Line.includes(purgeKey) && !p1Line.includes(purgeToken), 'the purge line never carries a secret value');
       } finally {
         await stopServer(p1);
@@ -2512,8 +2516,9 @@ try {
     // paths use '/'. The OS separator must be normalized before the prefix push: the raw
     // `nested\cfg/` prefix matches no stored row, so a secret-free row below a nested
     // config or database directory would survive the purge on a native Windows server.
-    // The nested/other row pins the normalized prefixes against an over-broad 'nested/'
-    // match.
+    // The nested/other row pins the prefixes against an over-broad 'nested/' match, and
+    // the sibling-name rows nested/cfg.md and nested/cfg-x/y.txt pin the trailing '/': a
+    // prefix that stops at the directory name purges them.
     {
       const pnParent = mkdtempSync(join(tmp, 'purge-pn-'));
       const pnSrc = join(pnParent, 'data');
@@ -2526,6 +2531,8 @@ try {
       seedSnapshotDb(pnDb, pathSource(resolve(pnSrc)), [
         ['nested/cfg/x.txt', Buffer.from('# nested\n')],
         ['nested/other/x.txt', Buffer.from('# other\n')],
+        ['nested/cfg.md', Buffer.from('# cfg dot md\n')],
+        ['nested/cfg-x/y.txt', Buffer.from('# cfg dash\n')],
         ['innocent-pn.txt', Buffer.from('a benign source file.\n')],
       ]);
       const pn = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(pnConf, 'server-config.json'), '--db', pnDb, '--interval', '100000'], { ...serverEnv, ALATE_TEST_PATH_PLATFORM: 'win32' });
@@ -2533,10 +2540,10 @@ try {
         const pnErr = collectErr(pn);
         const pnBase = await waitBoot(pn, 'pn purge server');
         const pnFiles = JSON.parse(await (await fetch(new URL('/api/files', pnBase))).text()).files.map(f => f.path).sort();
-        assert.deepEqual(pnFiles, ['innocent-pn.txt', 'nested/other/x.txt'], `the nested guard-dir row is purged and the nested non-guard row stays: ${JSON.stringify(pnFiles)}`);
+        assert.deepEqual(pnFiles, ['innocent-pn.txt', 'nested/cfg-x/y.txt', 'nested/cfg.md', 'nested/other/x.txt'], `the nested guard-dir row is purged and the sibling-name rows stay: ${JSON.stringify(pnFiles)}`);
         const pnLine = assertPurgeLine(pnErr(), 'pn');
         assert.ok(pnLine.includes('nested/cfg/x.txt'), `the purge line names the nested guard-dir row: ${pnLine.slice(0, 300)}`);
-        assert.ok(!pnLine.includes('nested/other/x.txt'), 'the purge line does not name the nested non-guard row');
+        assert.ok(!pnLine.includes('nested/cfg.md') && !pnLine.includes('nested/cfg-x/y.txt'), 'the purge line does not name the sibling-name rows');
       } finally {
         await stopServer(pn);
       }

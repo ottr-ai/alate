@@ -1295,13 +1295,15 @@ function purgeStoredProtectedRows(): void {
       // purge test does not depend on the runner OS. The stored row paths use '/', so the
       // OS separator that relative() returns is normalized before the push: a win32
       // relative() returns `cfg\sub`, and the raw `cfg\sub/` prefix matches no stored row.
+      // The trailing '/' pins the prefix at the separator: without it, `cfg` also purges
+      // the sibling names `cfg.md` and `cfg-x/y.txt`.
       const win32Paths = (process.env.ALATE_TEST_PATH_PLATFORM ?? process.platform) === 'win32'
       const purgeRelative = win32Paths ? win32.relative : relative
       const purgeSep = win32Paths ? win32.sep : sep
       for (const dir of importGuardDirs) {
         try {
           const rel = purgeRelative(root, realpathSync(dir))
-          if (rel && !rel.startsWith('..') && !isAbsolute(rel)) prefixes.push(rel.split(purgeSep).join('/'))
+          if (rel && !rel.startsWith('..') && !isAbsolute(rel)) prefixes.push(`${rel.split(purgeSep).join('/')}/`)
         } catch { /* the next guard dir still gets its check */ }
       }
     }
