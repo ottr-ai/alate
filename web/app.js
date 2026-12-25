@@ -455,7 +455,10 @@ async function runBundleAction(body, btn, status) {
     if (status) { status.className = 'status error'; status.textContent = e.message; }
     if (btn) btn.disabled = false;
   } finally {
-    busy = false;
+    // The success render can remount a file view (a bundle create from the index +)
+    // while busy still holds, and that mount paints the commit buttons disabled.
+    // setBusy repaints them; a bare flag clear would leave them stuck.
+    setBusy(false);
   }
 }
 
@@ -1341,13 +1344,16 @@ $('files-toggle').addEventListener('click', () => {
 // True when a poll repaint would destroy unfinished work in the galley: a picker the
 // visitor moved off its fresh-render state (the "Add bundle…" placeholder, or a shelf
 // picker moved past its first option) loses the choice, an open confirm closes, and
-// focus falls to <body>. Only the DOM rebuild defers; the tick's state refresh still
-// runs. Exported for the server.test.mjs DOM shim.
+// focus falls to <body>. Focus on the galley element itself (its tabindex=-1 makes it
+// the click and skip-link target) holds no input and does not count. Only the DOM
+// rebuild defers; the tick's state refresh still runs. Exported for the server.test.mjs
+// DOM shim.
 export function galleyInUse() {
   const galley = $('galley');
+  const focusEl = document.activeElement;
   return [...galley.querySelectorAll('select')].some((sel) => sel.selectedIndex > 0)
     || !!galley.querySelector('.confirm:not([hidden])')
-    || galley.contains(document.activeElement);
+    || (focusEl != null && focusEl !== galley && galley.contains(focusEl));
 }
 
 // Poll so server-side imports and update checks show up. Never repaint a view with input
@@ -1358,6 +1364,9 @@ setInterval(async () => {
   if (busy || document.hidden || !state || !state.source || $('tree').querySelector('.tree-new')) return;
   try {
     await refresh();
+    // A write or an index name field can start while the state request pends: the
+    // resumed tick must not rebuild the tree or the view during that work.
+    if (busy || $('tree').querySelector('.tree-new')) return;
     renderShell();
     renderTree();
     const v = parseRoute().view;
