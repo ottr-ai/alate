@@ -287,6 +287,7 @@ async function deleteEntry(ent, btn, statusEl) {
     await afterWrite(res);
     for (const p of inside) drafts.delete(p);
     flash = pushNote(res).replace('the change', 'the deletion');
+    flashAlert = false;
     location.hash = '#/';
   } catch (e) {
     statusEl.className = 'status error';
@@ -415,9 +416,11 @@ const arrayOf = (v) => (Array.isArray(v) ? v : []);
 // current: in the action's section status line on the Overview (alert-styled
 // when the push failed), in the press bar or the sheet head elsewhere, since
 // the index + works from every view and the visitor can move during the
-// commit. On failure the message lands in the section's status line. There is
-// no confirm() step: every action is one git commit and reversible
-// (specs/bundles.md, Editing section).
+// commit. On failure the message follows the same carriers, styled as an
+// alert: the captured status line while it is still connected, else the
+// action's section status on the view the visitor is on now, else the
+// one-shot flash. There is no confirm() step: every action is one git commit
+// and reversible (specs/bundles.md, Editing section).
 const apiBundle = (body) => api('POST', '/api/bundle', body);
 
 // Where each action's note would land on the Overview. render() rebuilds the sheet, so
@@ -442,6 +445,7 @@ async function runBundleAction(body, btn, status) {
     // the one that counts. flash goes first: a file view whose draft is cached mounts its
     // editor inside the render below and takes the note there.
     flash = note;
+    flashAlert = false;
     render();
     const line = $('galley').querySelector('[data-note-slot="' + NOTE_SLOT[body.action] + '"]');
     if (line) {
@@ -452,7 +456,27 @@ async function runBundleAction(body, btn, status) {
       showFlash();
     }
   } catch (e) {
-    if (status) { status.className = 'status error'; status.textContent = e.message; }
+    if (status && status.isConnected) {
+      status.className = 'status error';
+      status.textContent = e.message;
+    } else {
+      // The visitor can move while the commit runs: the captured status line is then out
+      // of the document (a hashchange rebuilt the galley), and writing there would hide
+      // the failure. The error rides the success note's carriers instead: the action's
+      // section status on the view the visitor is on now, else the one-shot flash, which
+      // showFlash renders in the sheet head and mountEditor mounts into the press bar of
+      // a file view — styled as an alert wherever it lands.
+      const line = $('galley').querySelector('[data-note-slot="' + NOTE_SLOT[body.action] + '"]');
+      if (line) {
+        line.className = 'status alert';
+        line.textContent = e.message;
+      } else {
+        flash = e.message;
+        flashAlert = true;
+        if (parseRoute().view === 'file') render(); // the remount carries the flash into the press bar
+        showFlash();
+      }
+    }
     if (btn) btn.disabled = false;
   } finally {
     // The success render can remount a file view (a bundle create from the index +)
@@ -1088,7 +1112,7 @@ function mountEditor(path, d) {
   }
 
   galley.append(...[head, tabs, scroller, checklist, press].filter(Boolean));
-  if (flash) { status.className = 'status ok'; status.textContent = flash; flash = null; }
+  if (flash) { status.className = flashAlert ? 'status alert' : 'status ok'; status.textContent = flash; flash = null; flashAlert = false; }
   editor = { path, d, textarea, backdrop, margin, stack, status, commit, discard, msgInput };
 
   textarea.addEventListener('input', () => { d.text = textarea.value; schedulePaint(); });
@@ -1188,6 +1212,7 @@ async function saveFile(path, d) {
     // Remount from the new snapshot; the press bar shows the result.
     drafts.delete(path);
     flash = pushNote(res);
+    flashAlert = false;
     render();
     showFlash();
   } catch (e) {
@@ -1236,6 +1261,7 @@ async function deleteFile(path, d, btn, statusEl) {
     await afterWrite(res);
     drafts.delete(path);
     flash = pushNote(res).replace('the change', 'the deletion');
+    flashAlert = false;
     location.hash = '#/';
   } catch (e) {
     statusEl.className = 'status error';
@@ -1247,17 +1273,20 @@ async function deleteFile(path, d, btn, statusEl) {
 }
 
 let flash = null; // one-shot status line after a navigation
+let flashAlert = false; // the pending flash is an error: its carriers style it as an alert
 
 // Shows the pending flash on the view that is current now: every view but the file view
 // carries it in the sheet head here, and a file view mounts it into its press bar when
 // the editor mounts (mountEditor); the binary and failed-load file views have no press
 // bar, so they pass their own sheet head. A direct render() never runs the hashchange
 // handler, so every flash set around one must call this, or the note lingers for a
-// later, unrelated view.
+// later, unrelated view. An error flash announces itself with the alert class and role,
+// where the success note rides the plain lede status line.
 function showFlash(into) {
   if (!flash || (!into && parseRoute().view === 'file')) return;
-  (into ?? $('galley').querySelector('.sheet-head'))?.append(h('p', { class: 'lede', role: 'status', text: flash }));
+  (into ?? $('galley').querySelector('.sheet-head'))?.append(h('p', { class: flashAlert ? 'lede alert' : 'lede', role: flashAlert ? 'alert' : 'status', text: flash }));
   flash = null;
+  flashAlert = false;
 }
 
 async function afterWrite(res) {

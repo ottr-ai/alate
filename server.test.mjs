@@ -11041,6 +11041,7 @@ exit 0
       constructor(text) { super(); this.text = text; }
       get textContent() { return this.text; }
     }
+    let galleyRoot180 = null; // the isConnected walk's root, set below beside the document
     class StubEl180 extends StubNode180 {
       constructor(tag) {
         super();
@@ -11051,13 +11052,30 @@ exit 0
         this.style = { setProperty() {} };
         this.hidden = false;
         this.scrollTop = 0;
+        this.parent = null;
         this._text = null;
         this._disabled = false;
         this.disabledFlips = [];
         this.listeners = {};
       }
-      get textContent() { return this._text != null ? this._text : this.children.map((c) => c.textContent).join(''); }
-      set textContent(v) { this._text = String(v); this.children.length = 0; }
+      // Children win over a stale set('') marker: the app clears a node with
+      // textContent = '' and then appends (render does exactly that).
+      get textContent() {
+        if (!this.children.length) return this._text ?? '';
+        return this.children.map((c) => (typeof c === 'string' ? c : c.textContent)).join('');
+      }
+      // A cleared node releases its children like the real DOM, so the isConnected walk
+      // below can see that a captured element left the document (section 83).
+      set textContent(v) {
+        this._text = String(v);
+        for (const c of this.children) if (c instanceof StubNode180) c.parent = null;
+        this.children.length = 0;
+      }
+      // The real parent walk: true only while the chain still reaches the galley root.
+      get isConnected() {
+        for (let n = this; n; n = n.parent) if (n === galleyRoot180) return true;
+        return false;
+      }
       get className() { return this.attrs.class || ''; }
       set className(v) { this.attrs.class = v; }
       get classList() { return { toggle() {}, remove() {}, add() {}, contains: () => false }; }
@@ -11071,8 +11089,15 @@ exit 0
       get title() { return this.attrs.title || ''; }
       set title(v) { this.attrs.title = v; }
       setAttribute(k, v) { this.attrs[k] = v; }
+      getAttribute(k) { return this.attrs[k] != null ? this.attrs[k] : null; }
       removeAttribute(k) { delete this.attrs[k]; }
-      append(...kids) { for (const k of kids) if (k != null && k !== false) this.children.push(k); }
+      append(...kids) {
+        for (const k of kids) {
+          if (k == null || k === false) continue;
+          if (k instanceof StubNode180) k.parent = this;
+          this.children.push(k);
+        }
+      }
       // Listeners are recorded per type; fire() invokes them, so the test drives the real handlers.
       addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
       fire(type, ev) { for (const fn of this.listeners[type] || []) fn(ev || { preventDefault() {} }); }
@@ -11106,11 +11131,15 @@ exit 0
       body: new StubEl180('body'),
       createElement: (tag) => new StubEl180(tag),
       createTextNode: (t) => new StubText180(String(t)),
+      // paint() now runs on the mounted editor: the stub's isConnected is the real walk,
+      // so the textarea reports attached and paint builds its line mirror.
+      createDocumentFragment: () => new StubEl180('#fragment'),
       getElementById: (id) => {
         if (!ids180.has(id)) ids180.set(id, new StubEl180('div'));
         return ids180.get(id);
       },
     };
+    galleyRoot180 = document180.getElementById('galley');
     const sha180 = 'c'.repeat(64);
     const now180 = new Date().toISOString();
     const pytest180 = 'pytest==7.4.0 --hash=sha256:' + '0'.repeat(64);
@@ -12011,6 +12040,321 @@ exit 0
       location.hash = '#/';
     } finally {
       for (const [g, d] of Object.entries(saved182)) {
+        if (d) Object.defineProperty(globalThis, g, d);
+        else delete globalThis[g];
+      }
+    }
+  }
+
+  // 83. A failed bundle action follows the visitor (web/app.js runBundleAction): the catch
+  // wrote e.message into the status element captured at the press, and a hashchange while
+  // the commit runs rebuilds the galley, so a 400/409 refusal, a 502 push failure or a
+  // network error landed in a detached element and the action looked like it worked. The
+  // fix routes the error like the success note: into the captured status while it is still
+  // connected, else into the action's data-note-slot on the view the visitor is on now,
+  // else into the one-shot flash (sheet head here, press bar on a file view), styled as an
+  // alert. Same listener-recording boot as section 81, with these stub differences: the
+  // window stub records its listeners, so the test moves the visitor by setting
+  // location.hash and firing the real hashchange handler (render() rebuilds the galley and
+  // detaches the captured status line, which the isConnected walk reports), and the fetch
+  // stub can park the POST, so the failure always lands after the move.
+  {
+    const ids183 = new Map();
+    const globals183 = ['document', 'window', 'Node', 'navigator', 'matchMedia', 'localStorage', 'location', 'setInterval', 'fetch'];
+    const saved183 = Object.fromEntries(globals183.map((g) => [g, Object.getOwnPropertyDescriptor(globalThis, g)]));
+    class StubNode183 {}
+    class StubText183 extends StubNode183 {
+      constructor(text) { super(); this.text = text; }
+      get textContent() { return this.text; }
+    }
+    let galleyRoot183 = null; // the isConnected walk's root, set below beside the document
+    class StubEl183 extends StubNode183 {
+      constructor(tag) {
+        super();
+        this.tag = tag;
+        this.children = [];
+        this.attrs = {};
+        this.dataset = {};
+        this.style = { setProperty() {} };
+        this.hidden = false;
+        this.scrollTop = 0;
+        this.parent = null;
+        this._text = null;
+        this._disabled183 = false;
+        this.disabledFlips = [];
+        this.listeners = {};
+      }
+      // Children win over a stale set('') marker; raw strings count as their own text.
+      get textContent() {
+        if (!this.children.length) return this._text ?? '';
+        return this.children.map((c) => (typeof c === 'string' ? c : c.textContent)).join('');
+      }
+      // A cleared node releases its children like the real DOM.
+      set textContent(v) {
+        this._text = String(v);
+        for (const c of this.children) if (c instanceof StubNode183) c.parent = null;
+        this.children.length = 0;
+      }
+      // The real parent walk: true only while the chain still reaches the galley root, so
+      // a captured status line is detached exactly when a render has replaced it.
+      get isConnected() {
+        for (let n = this; n; n = n.parent) if (n === galleyRoot183) return true;
+        return false;
+      }
+      get className() { return this.attrs.class || ''; }
+      set className(v) { this.attrs.class = v; }
+      get classList() { return { toggle() {}, remove() {}, add() {}, contains: () => false }; }
+      get disabled() { return this._disabled183; }
+      set disabled(v) { this._disabled183 = v === true; this.disabledFlips.push(this._disabled183); }
+      get value() { return this.attrs.value || ''; }
+      set value(v) { this.attrs.value = String(v); }
+      get firstChild() { return this.children[0]; }
+      get open() { return this.attrs.open !== undefined; }
+      set open(v) { if (v) this.attrs.open = ''; else delete this.attrs.open; }
+      get title() { return this.attrs.title || ''; }
+      set title(v) { this.attrs.title = v; }
+      setAttribute(k, v) { this.attrs[k] = v; }
+      getAttribute(k) { return this.attrs[k] != null ? this.attrs[k] : null; }
+      removeAttribute(k) { delete this.attrs[k]; }
+      append(...kids) {
+        for (const k of kids) {
+          if (k == null || k === false) continue;
+          if (k instanceof StubNode183) k.parent = this;
+          this.children.push(k);
+        }
+      }
+      // Listeners are recorded per type; fire() invokes them, so the test drives the real handlers.
+      addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+      fire(type, ev) { for (const fn of this.listeners[type] || []) fn(ev || { preventDefault() {} }); }
+      focus() {}
+      // Real match for the note-slot lookup of runBundleAction's catch and the sheet-head
+      // lookup of showFlash; everything else keeps the throwaway fresh element.
+      querySelector(sel) {
+        const slot = /^\[data-note-slot="([^"]+)"\]$/.exec(String(sel));
+        const cls = slot ? null : /^\.([a-z-]+)$/.exec(String(sel));
+        if (slot || cls) {
+          const want = slot
+            ? (el) => el.attrs && el.attrs['data-note-slot'] === slot[1]
+            : (el) => el.attrs && String(el.attrs.class || '').split(' ').includes(cls[1]);
+          const walk = (el) => want(el) ? el : (el.children || []).map(walk).find(Boolean) || null;
+          return walk(this);
+        }
+        if (String(sel) === '.tree-new input') return null;
+        return new StubEl183('a');
+      }
+      querySelectorAll() { return []; }
+    }
+    const document183 = {
+      documentElement: new StubEl183('html'),
+      body: new StubEl183('body'),
+      hidden: false,
+      createElement: (tag) => new StubEl183(tag),
+      createTextNode: (t) => new StubText183(String(t)),
+      // The editor's textarea reports attached, so paint() runs on every mount.
+      createDocumentFragment: () => new StubEl183('#fragment'),
+      getElementById: (id) => {
+        if (!ids183.has(id)) ids183.set(id, new StubEl183('div'));
+        return ids183.get(id);
+      },
+    };
+    galleyRoot183 = document183.getElementById('galley');
+    const sha183 = 'c'.repeat(64);
+    const now183 = new Date().toISOString();
+    const pytest183 = 'pytest==7.4.0 --hash=sha256:' + '0'.repeat(64);
+    const state183 = {
+      source: { kind: 'repo', name: 'demo/data', ref: 'main', importedSha: sha183, importedAt: now183 },
+      updates: { updates: [], checkedAt: now183 },
+      inventory: {
+        rules: [],
+        warnings: [],
+        user: {
+          configFiles: [], others: [], extensions: [],
+          skills: [
+            { path: 'user/omp/agent/skills/shared/SKILL.md', name: 'shared', description: 'Installs everywhere.', origin: 'https://github.com/demo/shared', bundles: ['core'], shelf: false },
+            { path: 'user/omp/agent/skills/bundled/SKILL.md', name: 'bundled', description: 'Bundle-only skill.', origin: 'https://github.com/demo/bundled', bundles: ['gamedev-2d'], shelf: false },
+            { path: 'user/omp/agent/skills/shelfy/SKILL.md', name: 'shelfy', description: 'Named by one bundle.', origin: 'https://github.com/demo/shelfy', bundles: ['gamedev-2d'], shelf: false },
+            { path: 'user/omp/agent/skills/workeronly/SKILL.md', name: 'workeronly', description: 'Worker list only.', origin: 'https://github.com/demo/workeronly', bundles: [] },
+            { path: 'user/omp/agent/managed-skills/mshelf/SKILL.md', name: 'mshelf', description: 'Waiting on the shelf.', origin: 'https://github.com/demo/mshelf', bundles: [], shelf: true },
+          ],
+          plugins: [
+            { name: '@scope/plug', origin: 'demo/scope-plug', version: '1.4.0', bundles: ['core'] },
+            { name: 'plug-two', origin: 'demo/plug-two', version: '0.9.2', bundles: ['gamedev-2d'] },
+            { name: 'loneplug', origin: 'demo/loneplug', version: '2.0.1', bundles: [], shelf: true },
+          ],
+        },
+        bundles: [
+          { name: 'core', files: ['apt.txt', 'env.txt', 'plugins.txt', 'skills.txt', 'tools.json'], skills: ['shared'], plugins: ['@scope/plug'],
+            items: { apt: ['curl'], tools: ['ripgrep'], env: ['LOG_LEVEL', 'plain TIMEOUT'], requirements: [] } },
+          { name: 'gamedev-2d', files: ['apt.txt', 'plugins.txt', 'requirements.txt', 'skills.txt'], skills: ['bundled', 'shelfy'], plugins: ['plug-two'],
+            items: { apt: ['libsdl2'], tools: [], env: [], requirements: [pytest183] } },
+        ],
+        projects: {
+          contextFiles: [],
+          named: [
+            { name: 'alpha', extras: 0, files: 0, live: 'off', bundles: ['gamedev-2d'], entries: [], effective: {
+              skills: [
+                { item: 'shared', source: 'core' }, { item: 'bundled', source: 'gamedev-2d' },
+                { item: 'shelfy', source: 'gamedev-2d' }, { item: 'workeronly', source: 'workers/alpha' },
+              ],
+              plugins: [{ item: '@scope/plug', source: 'core' }, { item: 'plug-two', source: 'gamedev-2d' }],
+              apt: [{ item: 'curl', source: 'core' }, { item: 'libsdl2', source: 'gamedev-2d' }],
+              env: [], requirements: [], tools: [{ item: 'ripgrep', source: 'core' }],
+            } },
+            { name: 'beta', extras: 0, files: 0, live: 'off', bundles: [], entries: [], effective: {
+              skills: [{ item: 'shared', source: 'core' }],
+              plugins: [{ item: '@scope/plug', source: 'core' }],
+              apt: [{ item: 'curl', source: 'core' }],
+              env: [], requirements: [], tools: [{ item: 'ripgrep', source: 'core' }],
+            } },
+          ],
+        },
+      },
+    };
+    const files183 = [
+      { path: 'apt.txt', bytes: 40 },
+      { path: 'bundles/core/apt.txt', bytes: 24 },
+      { path: 'bundles/gamedev-2d/skills.txt', bytes: 32 },
+      { path: 'projects/projects.json', bytes: 512 },
+      { path: 'user/omp/agent/managed-skills/mshelf/SKILL.md', bytes: 300 },
+    ];
+    // failAt183 makes the next POST /api/bundle answer the 400 shape, which api() turns
+    // into a thrown Error with .status and the message from data.error. holdPost183 parks
+    // the next POST on a promise, so the test can move the visitor mid-commit and release
+    // the failure after the move. fileGet183 answers GET /api/file for the file view.
+    const posts183 = [];
+    let failAt183 = null;
+    let failMsg183 = '';
+    let holdPost183 = null;
+    let fileGet183 = null;
+    const fetch183 = async (url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (method === 'POST' && u.includes('/api/bundle')) {
+        posts183.push({ url: u, body: JSON.parse(opts.body) });
+        if (holdPost183) { const wait = holdPost183; holdPost183 = null; await wait; }
+        if (failAt183 !== null && posts183.length >= failAt183) {
+          failAt183 = null;
+          return { ok: false, status: 400, json: async () => ({ error: failMsg183 }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, commit: 'd'.repeat(64), pushed: true, state: state183 }) };
+      }
+      if (method === 'GET' && u.includes('/api/file?') && fileGet183) {
+        return { ok: true, status: 200, json: async () => fileGet183 };
+      }
+      const out = u.includes('/api/state') ? state183 : u.includes('/api/files') ? { files: files183 } : null;
+      return { ok: true, status: 200, json: async () => out };
+    };
+    const windowListeners183 = {};
+    try {
+      Object.assign(globalThis, {
+        document: document183,
+        window: { addEventListener(type, fn) { (windowListeners183[type] = windowListeners183[type] || []).push(fn); } },
+        Node: StubNode183,
+        navigator: {},
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+        localStorage: { getItem: () => null, setItem() {} },
+        location: { hash: '#/' },
+        setInterval: () => 0,
+      });
+      globalThis.fetch = fetch183;
+      await import('./web/app.js?alat390err');
+      const galley183 = document183.getElementById('galley');
+      let ready183 = false;
+      for (let i = 0; i < 200 && !ready183; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+        ready183 = galley183.children.length > 0;
+      }
+      assert.ok(ready183, 'the stubbed dashboard rendered the bundles overview');
+
+      const flat183 = (el, out = []) => { out.push(el); for (const c of el.children || []) flat183(c, out); return out; };
+      const part183 = (label, nodes) => nodes.find((e) => e.attrs && e.attrs['aria-label'] === label);
+      const block183 = (nodes, name) => nodes.filter((e) => e.attrs && e.attrs.class === 'project')
+        .find((b) => b.children[0].children[0].textContent === name);
+      const settle183 = async (cond) => {
+        for (let i = 0; i < 500 && !cond(); i++) await new Promise((r) => setTimeout(r, 10));
+        return cond();
+      };
+      // The real visitor move: the hash moves and the recorded hashchange handler runs,
+      // so render() rebuilds the galley and detaches the captured status line.
+      const move183 = (hash) => { location.hash = hash; for (const fn of windowListeners183.hashchange || []) fn({}); };
+      const arm183 = (msg) => { holdPost183 = null; failAt183 = posts183.length + 1; failMsg183 = msg; };
+      // The assign of section 81's block 4c: choose the bundle for beta, press Add.
+      const pressAssign183 = async () => {
+        const beta = block183(flat183(galley183.children[0]), 'beta');
+        const pick = flat183(beta).find((e) => e.tag === 'select' && e.attrs['aria-label'] === 'Add a bundle to beta');
+        const add = flat183(beta).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'Add the chosen bundle to beta');
+        pick.value = 'gamedev-2d';
+        pick.fire('change');
+        const n = posts183.length;
+        add.fire('click');
+        assert.ok(await settle183(() => posts183.length > n), 'the action POSTed /api/bundle');
+        return posts183[n].body;
+      };
+      const live183 = (cls, msg) => flat183(galley183).find((e) => e.attrs && e.attrs.class === cls && e.textContent === msg);
+      const REFUSAL183 = 'bundles/web: unknown skill "ghost"';
+
+      // a. The visitor stays: the refusal still lands in the section status line the
+      // press captured, exactly as before the fix (the isConnected gate must not hijack
+      // the connected case).
+      arm183(REFUSAL183);
+      assert.deepEqual(await pressAssign183(), { action: 'assign', project: 'beta', bundle: 'gamedev-2d' });
+      assert.ok(await settle183(() => !!live183('status error', REFUSAL183)),
+        'the stayed refusal lands in the connected section status');
+
+      // b. The card's walk: the assign starts on the Overview, the visitor opens a file
+      // view while the commit holds, then the API rejects. The refusal must be visible on
+      // the file view the visitor is on now: the flash mounts into the fresh press bar as
+      // an alert status, not into the detached Overview status line.
+      let release183b = null;
+      holdPost183 = new Promise((r) => { release183b = r; });
+      failAt183 = posts183.length + 1;
+      failMsg183 = REFUSAL183;
+      assert.deepEqual(await pressAssign183(), { action: 'assign', project: 'beta', bundle: 'gamedev-2d' });
+      fileGet183 = { path: 'bundles/gamedev-2d/skills.txt', content: 'bundled\nshelfy\n', hash: 'f'.repeat(64), binary: false, bytes: 15 };
+      move183('#/file/bundles/gamedev-2d/skills.txt');
+      assert.ok(await settle183(() => flat183(galley183).some((e) => e.attrs && e.attrs.class === 'press')),
+        'the file view mounted its editor while the commit held');
+      release183b();
+      assert.ok(await settle183(() => !!live183('status alert', REFUSAL183)),
+        'the refusal lands in the press bar of the file view the visitor moved to');
+
+      // c. The visitor moves to the updates view (no note-slot there): the refusal rides
+      // the one-shot flash into that view's sheet head, styled as an alert lede. The
+      // visitor first returns to the Overview, where the assign controls live.
+      move183('#/');
+      let release183c = null;
+      holdPost183 = new Promise((r) => { release183c = r; });
+      failAt183 = posts183.length + 1;
+      failMsg183 = REFUSAL183;
+      await pressAssign183();
+      move183('#/updates');
+      release183c();
+      assert.ok(await settle183(() => {
+        const head = flat183(galley183).find((e) => e.attrs && e.attrs.class === 'sheet-head');
+        return !!head && !!flat183(head).find((e) => e.attrs && e.attrs.class === 'lede alert'
+          && e.attrs.role === 'alert' && e.textContent === REFUSAL183);
+      }), 'the refusal shows in the updates view sheet head as an alert lede');
+
+      // d. The visitor moves away and back to the Overview while the commit runs: the
+      // fresh Overview carries the action's data-note-slot, and the refusal lands there
+      // as an alert status, not in the detached captured line. The visitor first returns
+      // from the updates view of sub-case c, so the assign starts from the Overview.
+      move183('#/');
+      let release183d = null;
+      holdPost183 = new Promise((r) => { release183d = r; });
+      failAt183 = posts183.length + 1;
+      failMsg183 = REFUSAL183;
+      await pressAssign183();
+      move183('#/updates');
+      move183('#/');
+      release183d();
+      assert.ok(await settle183(() => {
+        const projects = part183('Projects', flat183(galley183.children[0]));
+        const slot = projects && flat183(projects).find((e) => e.attrs && e.attrs['data-note-slot'] === 'projects');
+        return !!slot && slot.attrs.class === 'status alert' && slot.textContent === REFUSAL183;
+      }), 'the refusal lands in the Projects note slot of the Overview the visitor returned to');
+    } finally {
+      for (const [g, d] of Object.entries(saved183)) {
         if (d) Object.defineProperty(globalThis, g, d);
         else delete globalThis[g];
       }
