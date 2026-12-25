@@ -11651,7 +11651,15 @@ exec /usr/bin/git "\$@"
       }
       querySelectorAll() { return []; }
       focus() { document180.activeElement = this; }
-      after(...kids) { for (const k of kids) if (k != null && k !== false) spawned180.push(k); }
+      // newEntryButton's form lands beside the folder summary: a parent-aware insert, so
+      // the setBusy walk reaches the form's name field; spawned180 still records every
+      // spawned element for the tests that pick one out.
+      after(...kids) {
+        for (const k of kids) if (k != null && k !== false) spawned180.push(k);
+        if (!this.parent) return;
+        let at = this.parent.children.indexOf(this) + 1;
+        for (const k of kids) if (k != null && k !== false) { if (k instanceof StubNode180) k.parent = this.parent; this.parent.children.splice(at++, 0, k); }
+      }
     }
     const document180 = {
       activeElement: null,
@@ -11788,10 +11796,29 @@ exec /usr/bin/git "\$@"
       const out = u.includes('/api/state') ? plainState180 : u.includes('/api/files') ? { files: files180 } : null;
       return { ok: true, status: 200, json: async () => out };
     };
+    // The plain boot's turn-on fetch: GETs ride plainFetch180, and the POST honors
+    // holdPost180, records its body, and answers the success shape with the board state.
+    const turnGateFetch180 = async (url, opts = {}) => {
+      const u = String(url);
+      if (String(opts.method || 'GET').toUpperCase() === 'POST' && u.includes('/api/bundle')) {
+        posts180.push(JSON.parse(opts.body));
+        if (holdPost180) { const wait = holdPost180; holdPost180 = null; holdPostAt180 = null; await wait; }
+        return { ok: true, status: 200, json: async () => ({ ok: true, commit: 'e'.repeat(64), pushed: true, state: state180 }) };
+      }
+      return plainFetch180(url, opts);
+    };
+    // The hashchange handlers: every boot registers on this one stub, and fire()
+    // invokes only the newest handler, so a test renders the live module's view (a bare
+    // render() with no setBusy around it) without a re-boot.
+    const win180 = {
+      listeners: {},
+      addEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).concat(fn); },
+      fire(type, ev) { const ls = this.listeners[type] || []; if (ls.length) ls[ls.length - 1](ev || {}); },
+    };
     try {
       Object.assign(globalThis, {
         document: document180,
-        window: { addEventListener() {} },
+        window: win180,
         Node: StubNode180,
         navigator: {},
         matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
@@ -12266,6 +12293,7 @@ exec /usr/bin/git "\$@"
       assert.ok(await settle180(() => posts180.length === n9 + 1), 'the first action POSTed and parks');
       assert.equal(appOverlap.tickBlocked(), true, 'the running write holds tickBlocked');
       assertLocked180(true, 'every bundle control locks while the write runs');
+      assert.equal(name9.disabled, true, 'the open name field locks while the write runs');
       holdPostAt180 = n9 + 2;
       let releaseB180 = null;
       holdPost180 = new Promise((r) => { releaseB180 = r; });
@@ -12273,14 +12301,61 @@ exec /usr/bin/git "\$@"
       assert.ok(await settle180(() => posts180.length === n9 + 2), 'the second action POSTed and parks');
       assert.equal(appOverlap.tickBlocked(), true, 'two running writes hold tickBlocked');
       assertLocked180(true, 'every bundle control stays locked for the second write');
+      assert.equal(name9.disabled, true, 'the open name field stays locked for the second write');
       const galleyBeforeA9 = galley180.children[0];
       releaseA180();
       assert.ok(await settle180(() => galley180.children[0] !== galleyBeforeA9), 'the first answer re-rendered while the second write still runs');
       assert.equal(appOverlap.tickBlocked(), true, 'the first settle must not drop tickBlocked while the second write runs');
       assertLocked180(true, 'the controls stay disabled until the second write settles');
+      // A render that happens while a write runs (a hash move here) mounts its fresh
+      // controls locked: gateControl applies the count at creation, and no setBusy flip
+      // follows this render.
+      const galleyBeforeFire9 = galley180.children[0];
+      win180.fire('hashchange');
+      assert.ok(await settle180(() => galley180.children[0] !== galleyBeforeFire9), 'the hash move rendered the overview again during the parked write');
+      assertLocked180(true, 'a render during a write mounts fresh controls locked');
       releaseB180();
       assert.ok(await settle180(() => appOverlap.tickBlocked() === false), 'the second write settles and busy clears');
       assertLocked180(false, 'the controls unlock when the last write settles');
+
+      // 10. The turn-on gate (ALAT-391): the confirm's button locks while its write runs,
+      // and a render during the write (the hash move) mounts the fresh button locked too,
+      // with no setBusy flip around that render.
+      win180.listeners = {}; // the plain boot below owns the live hashchange handler
+      globalThis.fetch = turnGateFetch180;
+      location.hash = '#/';
+      const appTurn = await import('./web/app.js?alat391turnongate');
+      assert.ok(await settle180(() => {
+        const s = flat180(galley180.children[0]);
+        return s.some((e) => e.attrs && e.attrs.id === 'turn-on-bundles')
+          && !s.some((e) => e.attrs && e.attrs['aria-label'] === 'Not in any bundle');
+      }), 'the plain overview rendered for the turn-on gate test');
+      flat180(galley180.children[0]).find((e) => e.attrs && e.attrs.id === 'turn-on-bundles').fire('click');
+      const confirm10 = () => flat180(galley180.children[0]).find((e) => e.attrs && e.attrs.class === 'confirm');
+      assert.ok(await settle180(() => confirm10() && !confirm10().hidden), 'the confirm revealed');
+      const yes10 = flat180(confirm10()).find((e) => e.tag === 'button' && e.textContent === 'Turn on bundles');
+      assert.ok(yes10, 'the confirm carries its turn-on button');
+      const n10 = posts180.length;
+      let release10 = null;
+      holdPost180 = new Promise((r) => { release10 = r; });
+      yes10.fire('click');
+      assert.ok(await settle180(() => posts180.length === n10 + 1), 'the turn-on action POSTed and parks');
+      assert.equal(appTurn.tickBlocked(), true, 'the turn-on write holds tickBlocked');
+      assert.equal(yes10.disabled, true, 'the turn-on button locks while its write runs');
+      const galleyBeforeFire10 = galley180.children[0];
+      win180.fire('hashchange');
+      assert.ok(await settle180(() => galley180.children[0] !== galleyBeforeFire10), 'the hash move rendered the plain overview again during the parked turn-on');
+      const freshYes10 = flat180(galley180.children[0]).find((e) => e.tag === 'button' && e.textContent === 'Turn on bundles' && e.attrs.id === undefined);
+      assert.ok(freshYes10 && freshYes10 !== yes10, 'the render mounted a fresh turn-on button');
+      assert.equal(freshYes10.disabled, true, 'a render during a write mounts the fresh turn-on button locked');
+      release10();
+      assert.ok(await settle180(() => {
+        const s = flat180(galley180.children[0]);
+        return s.some((e) => e.attrs && e.attrs['aria-label'] === 'Bundles')
+          && !s.some((e) => e.attrs && e.attrs.id === 'turn-on-bundles');
+      }), 'the turn-on answer rendered the bundles board');
+      assert.equal(appTurn.tickBlocked(), false, 'the turn-on settle cleared busy');
+      assertLocked180(false, 'the board controls unlock when the turn-on write settles');
     } finally {
       for (const [g, d] of Object.entries(saved180)) {
         if (d) Object.defineProperty(globalThis, g, d);

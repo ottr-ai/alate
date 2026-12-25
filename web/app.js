@@ -217,6 +217,7 @@ function newEntryButton(det, { what, extra = null, submit }) {
     const open = det.querySelector('.tree-new input');
     if (open) return open.focus();
     const input = h('input', { type: 'text', 'aria-label': 'New ' + what + ' name', placeholder: what + '-name', autocomplete: 'off', spellcheck: 'false', enterkeyhint: 'done' });
+    gateControl(input);
     const more = extra ? extra() : null;
     const status = h('p', { class: 'status', role: 'alert' });
     const form = h('form', { class: 'tree-new' }, input, more, status);
@@ -1253,10 +1254,10 @@ function updateDirtyMarker(path, dirty) {
 
 // One write must not fire while another runs: busy counts the running writes and
 // imports, and every control that starts one (the chip ×, the Add pickers with their
-// buttons, the turn-on button, and the index + buttons) is disabled while the count is
-// above zero. Each control's idle rule rides along (the assign Add also needs a chosen
-// bundle), so unlocking restores exactly the idle state, and a render that happens
-// while a write runs mounts its fresh controls disabled too.
+// buttons, the turn-on button, the index + buttons, and the open index name field) is
+// disabled while the count is above zero. Each control's idle rule rides along (the
+// assign Add also needs a chosen bundle), so unlocking restores exactly the idle state,
+// and a render that happens while a write runs mounts its fresh controls disabled too.
 const bundleGateRules = new WeakMap();
 function gateControl(el, idle) {
   bundleGateRules.set(el, idle || null);
