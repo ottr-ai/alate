@@ -38,7 +38,7 @@ let error = null;
  * @returns {void}
  */
 function install(root, manifestPath) {
-  /** @param {string} message @returns {never} */
+  /** @type {(message: string) => never} */
   const bad = message => { throw new Error(`projects.json: ${message}`); };
   const manifest = /** @type {ProjectsManifest} */ (JSON.parse(readFileSync(manifestPath, 'utf8')));
   if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest)) bad('manifest must be an object');
@@ -135,7 +135,7 @@ function install(root, manifestPath) {
         if (problems.length) {
           const first = describeProblem(problems[0]);
           const report = problems.join('\n');
-          const entry = { item: `projects/${key}`, status: /** @type {const} */ ('rejected'), rule: first.rule, at: first.at };
+          const entry = /** @type {ProvisionItem} */ ({ item: `projects/${key}`, status: 'rejected', rule: first.rule, at: first.at });
           entry.report = report.length > 4000 ? `${report.slice(0, 4000)}…` : report;
           items.push(entry);
           if (machine && (fpMachine === fpSnap || (base !== null && fpMachine === base))) {
@@ -146,6 +146,7 @@ function install(root, manifestPath) {
           continue;
         }
       }
+      /** @type {'added' | 'updated' | 'unchanged'} */
       let status;
       let log;
       if (machine && fpMachine === fpSnap) {

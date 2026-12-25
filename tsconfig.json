@@ -13,5 +13,5 @@
   "skipLibCheck": true,
   "types": ["node"]
   },
-  "include": ["server.ts", "lib/**/*.mjs", "web/dashboard.mjs", "sync.mjs", "install-user.mjs", "sync-user.mjs", "sync-projects.mjs"]
+  "include": ["server.ts", "lib/**/*.mjs", "web/dashboard.mjs", "sync.mjs", "install-user.mjs", "sync-user.mjs", "sync-projects.mjs", "install-projects.mjs"]
 }
