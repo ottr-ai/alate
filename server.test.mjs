@@ -14431,11 +14431,12 @@ exec /usr/bin/git "\$@"
   {
     // The injected local deadline bounds the whole pipe-holding push (ALAT-346
     // send-back): the path-source push takes the local SIGTERM deadline (ALAT-363),
-    // injected here at 400 ms. A pre-push hook that daemonizes out of the process group
-    // with setsid holds push's stderr past the kill, so resolving at 'close' would wait
-    // for the daemon's whole 25 s sleep; the result resolves at the last kill plus one
-    // reap grace after destroying the pipe ends, and the edit fails client-safe.
-    // POSIX-only: setsid and sh.
+    // injected here at 400 ms. The pre-push hook daemonizes a sleep out of the process
+    // group with setsid — it escapes every group kill and holds push's stderr — and
+    // then keeps git push alive in the foreground, so the deadline kill fires mid-push.
+    // Resolving at 'close' would wait for the daemon's whole 25 s sleep; the result
+    // resolves at the last kill plus one reap grace after destroying the pipe ends, and
+    // the edit fails client-safe. POSIX-only: setsid and sh.
     if (process.platform !== 'win32') {
       const pushSrc2 = join(tmp, 'push-daemon-source');
       const pushBare2 = join(tmp, 'push-daemon-bare.git');
@@ -14448,7 +14449,7 @@ exec /usr/bin/git "\$@"
       assert.equal(git(['-C', pushSrc2, 'commit', '-qm', 'seed']).status, 0);
       assert.equal(git(['-C', pushSrc2, 'remote', 'add', 'origin', pushBare2]).status, 0);
       assert.equal(git(['-C', pushSrc2, 'push', '-q', '-u', 'origin', 'main']).status, 0);
-      writeFileSync(join(pushSrc2, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsetsid sleep 25 &\n', { mode: 0o755 });
+      writeFileSync(join(pushSrc2, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsetsid sleep 25 &\nsleep 2\n', { mode: 0o755 });
       const push2Cfg = join(tmp, 'server-config-push-daemon.json');
       writeFileSync(push2Cfg, JSON.stringify({ apiKey: null }));
       const push2Srv = spawnServer(['--port', '0', '--config', push2Cfg, '--db', join(tmp, 'state-push-daemon.db')], { ...testServerEnv, ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: '400' });
