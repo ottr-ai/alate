@@ -1231,7 +1231,10 @@ function purgeStoredProtectedRows(): void {
     let hit = false
     try { refuseProtectedSecret(row.path, content, dashToken()) } catch { hit = true }
     if (!hit && prefixes.some(prefix => row.path.startsWith(prefix))) hit = true
-    if (!hit && guardBytes.some(bytes => bytes !== null && content.equals(bytes))) hit = true
+    // The identity check needs content on both sides: the server's open creates a 0-byte
+    // -wal before any write, and a 0-byte guard buffer would otherwise purge every
+    // clean 0-byte row (a .gitkeep shape) on every boot.
+    if (!hit && guardBytes.some(bytes => bytes !== null && bytes.length > 0 && bytes.length === content.length && content.equals(bytes))) hit = true
     if (hit) flagged.push(row.path)
   }
   if (flagged.length === 0) return

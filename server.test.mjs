@@ -2124,6 +2124,9 @@ try {
       writeFileSync(join(cleanConf, 'server-config.json'), JSON.stringify({ apiKey: 'alat377-clean-key-1f2e3d4c5b6a7f8e9d0c1b2a3f4e5d6c', token: upgToken }));
       const cleanRows = [
         ['innocent.txt', Buffer.from('a benign source file.\n')],
+        // A 0-byte row (a .gitkeep shape): the server's open creates a 0-byte -wal sidecar
+        // before any write, and the identity check must never match an empty guard buffer.
+        ['empty.txt', Buffer.alloc(0)],
         ...shipped.map(pin => [`user/agents/skills/${pin.name}/SKILL.md`, Buffer.from('vendored override\n')]),
       ];
       seedSnapshotDb(cleanDb, resolve(cleanSrc), cleanRows);
@@ -2133,6 +2136,9 @@ try {
         const cleanErr = collectErr(pClean);
         const cleanBase = await waitBoot(pClean, 'clean upgrade server');
         assert.ok((await fetch(new URL('/health', cleanBase))).ok, 'the clean database boots');
+        const cleanFiles = JSON.parse(await (await fetch(new URL('/api/files', cleanBase))).text()).files.map(f => f.path);
+        assert.deepEqual(cleanFiles, ['empty.txt', 'innocent.txt', ...shipped.map(pin => `user/agents/skills/${pin.name}/SKILL.md`)], `a 0-byte row is not purged: ${cleanFiles.slice(0, 4).join(', ')}`);
+        assert.equal((await fetch(new URL('/api/file?path=empty.txt', cleanBase))).status, 200, 'GET /api/file serves the 0-byte row');
         assert.ok(!cleanErr().includes('purged'), 'a clean database prints no purge line');
       } finally {
         await stopServer(pClean);
