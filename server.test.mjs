@@ -8119,6 +8119,66 @@ exit 0
       assert.equal(e.message, `no data repo at ${bad}; pass a local path or owner/name[@ref]`, bad);
     }
 
+    // -- Walk-time containment (ALAT-319 follow-up): every entry the walk reads must
+    // still realpath inside the checked tree. A static symlink never reaches this check
+    // (the dirent check refuses it first), so the fixture swaps the whole source dir for
+    // a symlink to an outside dir while the import sits in the commit-label lookup. That
+    // await runs after the walkRoot realpath and before the walk, so the swap is ordered
+    // by the event loop, never a race. The link lands on the source's realpath, so the
+    // walk root's own path resolves through it, and the per-entry check must refuse with
+    // a 400 and store nothing.
+    {
+      const escSrc = join(w10, 'esc10', 'src');
+      const escOut = join(w10, 'esc10', 'outside');
+      dig('esc10/src/top.md', 'checked bytes\n');
+      dig('esc10/outside/leak.md', 'outside bytes\n');
+      const escReal = realpathSync(escSrc);
+      const dbE = mkDb10('alat10-esc.db');
+      const savedFetch = globalThis.fetch;
+      globalThis.fetch = async () => {
+        rmSync(escSrc, { recursive: true, force: true });
+        symlinkSync(escOut, escReal, process.platform === 'win32' ? 'junction' : 'dir');
+        return new Response(JSON.stringify([{ sha: 'b'.repeat(40) }]), { headers: { link: '' } });
+      };
+      try {
+        const escErr = await err10(() => dash.importSource(dash.loadState(dbE), '', undefined, null, dbE, {
+          dir: escSrc,
+          temp: false,
+          source: { kind: 'repo', spec: 'owner/repo', name: 'owner/repo', host: 'github.com', ref: '', importedSha: 'a'.repeat(40), commitLabel: '' },
+        }));
+        assert.deepEqual([escErr.status, escErr.message], [400, 'snapshot path escapes the checked source: leak.md']);
+        assert.deepEqual(dash.listStoredFiles(dbE).map(r => ({ ...r })), [], 'the escaped walk stores nothing');
+      } finally {
+        globalThis.fetch = savedFetch;
+      }
+    }
+
+    // -- A protected directory that is not on disk is skipped, not fatal (ALAT-319
+    // follow-up): the server guards its config and db directories, and a db directory
+    // that does not exist yet must not turn every import into a 500.
+    {
+      dig('miss10/note.md', 'importable\n');
+      const dbM = mkDb10('alat10-miss.db');
+      dash.setProtectedImportDirs([join(w10, 'db10-late')]);
+      let missState = null;
+      let missErr = null;
+      try { missState = await dash.importSource(dash.loadState(dbM), join(w10, 'miss10'), undefined, null, dbM); }
+      catch (err) { missErr = err; }
+      finally { dash.setProtectedImportDirs(null); }
+      assert.equal(missErr, null, `an import over a missing protected directory succeeds: ${missErr && missErr.message}`);
+      assert.equal(missState.source.kind, 'path');
+      assert.deepEqual(dash.listStoredFiles(dbM).map(r => ({ ...r })), [{ path: 'note.md', bytes: 11 }]);
+    }
+
+    // -- The dir-containment refusal carries its message: the 403 names the check.
+    {
+      const dbR = mkDb10('alat10-refuse.db');
+      dash.setProtectedImportDirs([join(w10, 'miss10')]);
+      const refuseErr = await err10(() => dash.importSource(dash.loadState(dbR), join(w10, 'miss10'), undefined, null, dbR));
+      dash.setProtectedImportDirs(null);
+      assert.deepEqual([refuseErr.status, refuseErr.message], [403, 'refusing a path import over the server config or database directory']);
+    }
+
     // -- computeChanges: rules/skills/plugins/extensions/user/projects deltas.
     const buildAB = () => {
       const a = join(w10, 'ifa');
