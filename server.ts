@@ -613,7 +613,8 @@ app.post<{ Body: ConfigBody | undefined }>('/config', {
   let queuedCheck = false
   try {
     if (repo != null || path != null) {
-      queuedCheck = await selectSource((repo ?? path) as string, repo != null ? 'repo' : 'path', nextToken ?? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN)
+      // keyGuard always authorized this request: its import may resolve a local spec.
+      queuedCheck = await selectSource((repo ?? path) as string, repo != null ? 'repo' : 'path', nextToken ?? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN, true, true)
     } else {
       saveConfig(config)
     }
@@ -788,7 +789,11 @@ function runDeferredCheck(): void {
 
 // fromRequest records a path source as request-stored (config.requestPath), so the next
 // boot keeps git's ownership check on there; only the boot import passes false.
-async function selectSource(spec: string, kind?: string, token = dashToken(), fromRequest = true): Promise<boolean> {
+// keyed rides to the worker op (ALAT-408): the request-time gate classifies the repo spec
+// once, but the queued op re-resolves it through resolveSource, and a directory planted
+// in the server cwd meanwhile flips the verdict to 'local'. Only an op that carries the
+// API key or a login session may clone such a spec; resolveSource refuses the rest.
+async function selectSource(spec: string, kind?: string, token = dashToken(), fromRequest = true, keyed = false): Promise<boolean> {
   noteTokenHost(spec, kind)
   opsQueued++
   const run = importChain.then(async () => {
@@ -799,7 +804,7 @@ async function selectSource(spec: string, kind?: string, token = dashToken(), fr
       // would answer 409 until restart.
       if (running) throw Object.assign(new Error('provision already running'), { status: 409 })
       importing = true
-      const next = await runImport({ dbFile, state: dashState, spec, kind, token, tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey })
+      const next = await runImport({ dbFile, state: dashState, spec, kind, token, tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey, keyed })
       const changed = dashState.source?.spec !== next.source.spec || dashState.source?.kind !== next.source.kind
       const newCommit = next.source.kind === 'repo' && !!next.source.importedSha && next.source.importedSha !== dashState.source?.importedSha
       dashState = next
@@ -853,7 +858,12 @@ async function dashCheck(): Promise<void> {
   persistDash()
   if (config.autoUpdate && dashState.update.available) {
     try {
-      await selectSource(src.spec, 'repo')
+      // No request carries this import, so the stored verdict is the only key evidence
+      // (ALAT-408): a source imported with the key as a locally resolving spec may
+      // re-import locally, a source imported as remote must not drift into a local clone
+      // when a directory of that name appears in the server cwd later. resolveSource
+      // refuses the unkeyed drift and the refresh stays on the stored snapshot.
+      await selectSource(src.spec, 'repo', dashToken(), true, src.specKind === 'local')
     } catch (err) {
       console.error(`snapshot refresh failed: ${redactSecrets((err as Error).message, dashToken())}`)
     }
@@ -977,11 +987,13 @@ app.post<{ Body: ImportBody | undefined }>('/api/import', { bodyLimit: 64 * 1024
   // URL, or a parsed name that matches a local dir — clones committed bytes the server
   // user can read; the requester may read none of them (ALAT-387 validation), so it
   // needs the key or a session like a path import. Only a spec the verdict proves remote
-  // clones without the key, and a form the verdict cannot classify refuses. The worker
-  // containment below still refuses a keyed import over the server's own directories
-  // (ALAT-319 review).
-  if (!authorized(req) && !cookieAuthed(req)
-      && (body.kind !== 'repo' || repoSpecKind(body.source as string) !== 'remote')) {
+  // clones without the key, and a form the verdict cannot classify refuses. The verdict
+  // is the request-time read: the queued op re-resolves the spec through resolveSource
+  // with this request's keyed state, and a verdict that flips to local while the op
+  // waits refuses there (ALAT-408). The worker containment below still refuses a keyed
+  // import over the server's own directories (ALAT-319 review).
+  const keyed = authorized(req) || cookieAuthed(req)
+  if (!keyed && (body.kind !== 'repo' || repoSpecKind(body.source as string) !== 'remote')) {
     return reply.code(401).send({ error: 'unauthorized' })
   }
   // Containment for path imports runs in the import worker on the resolved dir
@@ -1000,7 +1012,7 @@ app.post<{ Body: ImportBody | undefined }>('/api/import', { bodyLimit: 64 * 1024
   while (running && process.env.ALATE_TEST_IMPORT_RUNNING_WAIT_OFF !== '1') await provisionEnded
   let queuedCheck = false
   try {
-    queuedCheck = await selectSource(body.source, body.kind as string | undefined)
+    queuedCheck = await selectSource(body.source, body.kind as string | undefined, dashToken(), true, keyed)
   } catch (err) {
     return clientError(reply, err)
   }
@@ -1096,18 +1108,23 @@ function writeResult(res: { state: StateDef; commit: string; pushed: boolean; wa
   }
 }
 
+// A path source, and a stored repo source whose spec git resolves on this machine (the
+// same verdict the import gate applies, repoSpecKind), read a request-namable local
+// tree: the write's re-import or fresh clone walks or clones it in the worker
+// (editPathSource, editRepoSource). Key-free requests must not reach either, on every
+// bind (ALAT-336, ALAT-408).
+function storedWriteNeedsKey(): boolean {
+  const src = dashState.source
+  return src?.kind !== 'repo' || repoSpecKind(src.spec) === 'local'
+}
+
 async function fileEdit(req: FastifyRequest, reply: FastifyReply, del: boolean) {
-  // A path-source write re-imports the stored source in the worker (editPathSource), and
-  // a walk's check-then-read on paths cannot be race-free (see /api/import): the key-free
-  // loopback shortcut must not reach a path-source re-import at all, so it needs the key
-  // or a login session on every bind. A repo-source edit walks only its fresh clone and
-  // stays on the dashGuard rules.
-  if (dashState.source?.kind !== 'repo' && !authorized(req) && !cookieAuthed(req)) {
+  if (storedWriteNeedsKey() && !authorized(req) && !cookieAuthed(req)) {
     return reply.code(401).send({ error: 'unauthorized' })
   }
   const body = (req.body ?? {}) as FileEditBody
   return queuedDashboardWrite(reply, async () => {
-    const res = await runEdit({ dbFile, state: dashState, edit: { ...body, delete: del }, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey })
+    const res = await runEdit({ dbFile, state: dashState, edit: { ...body, delete: del }, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey, keyed: authorized(req) || cookieAuthed(req) })
     return writeResult(res)
   })
 }
@@ -1123,7 +1140,7 @@ type BundleActionBody = { action?: unknown; name?: unknown; bundle?: unknown; ki
 
 app.post<{ Body: BundleActionBody | undefined }>('/api/bundle', { bodyLimit: 64 * 1024, preHandler: dashGuard }, async (req, reply) => {
   // Same gate as fileEdit: a bundle action on a path source re-imports the stored source.
-  if (dashState.source?.kind !== 'repo' && !authorized(req) && !cookieAuthed(req)) {
+  if (storedWriteNeedsKey() && !authorized(req) && !cookieAuthed(req)) {
     return reply.code(401).send({ error: 'unauthorized' })
   }
   const inventory = dashState.inventory
@@ -1134,7 +1151,7 @@ app.post<{ Body: BundleActionBody | undefined }>('/api/bundle', { bodyLimit: 64 
   }
   const body = (req.body ?? {}) as BundleActionBody
   return queuedDashboardWrite(reply, async () => {
-    const res = await runBundleAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey })
+    const res = await runBundleAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey, keyed: authorized(req) || cookieAuthed(req) })
     return writeResult(res)
   })
 })
@@ -1143,7 +1160,7 @@ app.post<{ Body: BundleActionBody | undefined }>('/api/bundle', { bodyLimit: 64 
 // its references (upstreams.json own, bundle lines, projects.json key) in one save.
 app.post<{ Body: Record<string, unknown> | undefined }>('/api/entry', { bodyLimit: 2 * 1024 * 1024, preHandler: dashGuard }, async (req, reply) => {
   // Same gate as fileEdit: an entry action on a path source re-imports the stored source.
-  if (dashState.source?.kind !== 'repo' && !authorized(req) && !cookieAuthed(req)) {
+  if (storedWriteNeedsKey() && !authorized(req) && !cookieAuthed(req)) {
     return reply.code(401).send({ error: 'unauthorized' })
   }
   const inventory = dashState.inventory
@@ -1153,7 +1170,7 @@ app.post<{ Body: Record<string, unknown> | undefined }>('/api/entry', { bodyLimi
     plugins: new Set(inventory.user.plugins.map(p => p.name)),
   }
   const body = req.body ?? {}
-  return queuedDashboardWrite(reply, async () => writeResult(await runEntryAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey })))
+  return queuedDashboardWrite(reply, async () => writeResult(await runEntryAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey, keyed: authorized(req) || cookieAuthed(req) })))
 })
 
 // Dashboard settings: stored GitHub key (write-only) and auto-update opt-in. Guarded like /api/import.
@@ -1298,7 +1315,9 @@ if (dashState.source) {
     // compose, restart-loops it. One stderr line names the protected directory and the
     // fix; every other boot import failure keeps its crash.
     try {
-      await selectSource(source, repoBoot ? 'repo' : undefined, dashToken(), false)
+      // The boot import re-resolves the operator's stored config, not a request: it
+      // counts as keyed (ALAT-408), like the keyGuarded /config import that stored it.
+      await selectSource(source, repoBoot ? 'repo' : undefined, dashToken(), false, true)
     } catch (err) {
       if (!(err && typeof err === 'object' && 'status' in err && err.status === 403)) throw err
       const offender = bootProtectedDir(source)

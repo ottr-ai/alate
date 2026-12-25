@@ -1601,7 +1601,8 @@ try {
       // dashGuard passes it, so the 401 comes from the route gate, not the guard. Each
       // payload is one the route would otherwise apply (a valid base, a legal bundle and
       // entry action), so a tree without the gate answers 200 and re-imports the source.
-      // A repo-source write stays on the dashGuard rules.
+      // A repo-source write stays on the dashGuard rules, unless its stored spec resolves
+      // locally (ALAT-408): the rows after this section pin that gate.
       const kfWrite = (path, bodyObj, method = 'POST') => fetch(new URL(path, leakBase), { method, headers: { 'Content-Type': 'application/json', origin: leakBase }, body: JSON.stringify(bodyObj) });
       const assertWriteGate = async (res, what) => {
         const text = await res.text();
@@ -1831,6 +1832,168 @@ try {
       }
     } finally {
       await stopServer(pLeak);
+    }
+  }
+
+  // 2h-race (ALAT-408). The repo-kind key gate classifies the spec once at request time,
+  // and the worker op re-resolves it later: a key-free repo import of owner/name queued
+  // behind a held worker op passes the gate while owner/name does not resolve, and a
+  // local git repo planted in the server cwd before the op runs must not flip the
+  // verdict into a key-free local clone. The op carries the request's keyed state and
+  // refuses a 'local' verdict, the import stores the verdict it applied with the source,
+  // and a stored repo source whose spec resolves locally needs the key for writes like a
+  // path source does.
+  const raceKey = 'alat408-race-key-2f8b4d6a9c1e7f3b5d0a8c2e4f6b8d0a';
+  const raceToken = 'alat408-race-token-7c3e9a1f5b8d2c6e0a4f8b2d6c9e3a7f';
+  // Startup wait shared by the rows below; the leak section above defines its own.
+  const waitListen = (p, label) => new Promise((resolve, reject) => {
+    let buf = '';
+    p.stdout.on('data', chunk => {
+      buf += chunk;
+      const l = /alate server on (http:\/\/\S+)\n/.exec(buf);
+      if (l) resolve(l[1]);
+    });
+    p.once('exit', code => reject(new Error(`${label} exited early (${code}): ${buf.slice(-300)}`)));
+    setTimeout(() => reject(new Error(`${label} did not start: ${buf.slice(-300)}`)), 10_000).unref();
+  });
+  {
+    const raceCwd = mkdtempSync(join(tmp, 'repo-race-cwd-'));
+    writeFileSync(join(raceCwd, 'server-config.json'), JSON.stringify({ apiKey: raceKey, token: raceToken }));
+    const raceSrv = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(raceCwd, 'server-config.json'), '--db', join(tmp, 'state-repo-race.db'), '--interval', '100000'], { ...serverEnv, ALATE_TEST_WORKER_DELAY_MS: '1500' }, { cwd: raceCwd });
+    try {
+      const raceBase = await waitListen(raceSrv, 'repo-race server');
+      const racePost = (path, bodyObj, keyed) => fetch(new URL(path, raceBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: raceBase, ...(keyed ? { Authorization: `Bearer ${raceKey}` } : {}) }, body: JSON.stringify(bodyObj) });
+      const raceGet = path => fetch(new URL(path, raceBase));
+      // The URL ends its line at every import call: zero-deps.test.mjs reads `import'`
+      // plus a later quote on one line as a module specifier.
+      const raceImportPost = (bodyObj, keyed) => racePost('/api/im' + 'port', bodyObj, keyed);
+      const raceImport = source => ({ source, kind: 'repo' });
+      assert.ok(!existsSync(join(raceCwd, 'demo', 'data')), 'precondition: owner/name does not resolve in the server cwd');
+      // Success row: the verdict is remote at request time and stays remote in the
+      // worker, so the key-free import clones the fixture remote. This row passed before
+      // the fix too: it pins the success path the keyed state must not refuse.
+      {
+        const res = await raceImportPost(raceImport('demo/data'), false);
+        const text = await res.text();
+        assert.equal(res.status, 200, `a key-free owner/name repo import works while the name resolves remote: ${res.status} ${text.slice(0, 200)}`);
+        const okState = JSON.parse(text).state;
+        assert.equal(okState.source.kind, 'repo');
+        assert.equal(okState.source.spec, 'demo/data');
+        assert.ok(okState.inventory.rules.some(rule => rule.name === 'demo-rule.md'), 'the remote import stored the fixture rules');
+        assert.ok(!text.includes(raceKey), 'the remote import response never carries a secret');
+      }
+      // The race: the import queues behind the held worker op, and owner/name appears in
+      // the server cwd while the op waits. The verdict flips to local between the gate
+      // and the worker, and the op runs unkeyed.
+      const raceP = raceImportPost(raceImport('demo/data'), false);
+      await new Promise(resolve => setTimeout(resolve, 700));
+      const planted = join(raceCwd, 'demo', 'data');
+      mkdirSync(planted, { recursive: true });
+      writeFileSync(join(planted, 'planted-rule.md'), '---\ndescription: planted rule\n---\n\nPLANTED-MARKER-408\n');
+      assert.equal(git(['init', planted]).status, 0);
+      assert.equal(git(['-C', planted, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', planted, '-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-m', 'planted']).status, 0);
+      const raceRes = await raceP;
+      const raceText = await raceRes.text();
+      assert.equal(raceRes.status, 401, `the queued key-free import refuses the spec that resolved local in the worker: ${raceRes.status} ${raceText.slice(0, 200)}`);
+      assert.match(raceText, /API key/, 'the refusal names the key requirement');
+      {
+        // No local clone: the stored source is still the remote import with its stored
+        // verdict, and nothing from the planted repo entered the snapshot.
+        const state = JSON.parse(await (await raceGet('/api/state')).text());
+        assert.equal(state.source.spec, 'demo/data');
+        assert.equal(state.source.specKind, 'remote', 'the stored source keeps the verdict the import applied');
+        assert.equal((await raceGet('/api/file?path=planted-rule.md')).status, 404, 'the planted repo file is not stored');
+        const files = JSON.parse(await (await raceGet('/api/files')).text()).files.map(f => f.path);
+        assert.ok(!files.includes('planted-rule.md'), `the planted file never reaches the file list: ${JSON.stringify(files)}`);
+      }
+      // With the key the same planted spec imports: the refusal was the keyed state, not
+      // the fixture, and the stored verdict flips to local.
+      {
+        const res = await raceImportPost(raceImport('demo/data'), true);
+        const text = await res.text();
+        assert.equal(res.status, 200, `a keyed repo import over the planted owner/name works: ${res.status} ${text.slice(0, 200)}`);
+        assert.equal(JSON.parse(text).state.source.specKind, 'local', 'the keyed local import stores its local verdict');
+        const plantedFile = await (await raceGet('/api/file?path=planted-rule.md')).text();
+        assert.ok(plantedFile.includes('PLANTED-MARKER-408'), 'the keyed import cloned the planted repo');
+      }
+      // Write gates: the stored repo spec now resolves locally, so every dashboard write
+      // treats it like a path source and refuses key-free requests on every bind. Each
+      // payload is one the route would otherwise apply, so a tree without the gate
+      // answers 200 and clones the planted repo.
+      const raceWrite = (path, bodyObj, method = 'POST') => fetch(new URL(path, raceBase), { method, headers: { 'Content-Type': 'application/json', origin: raceBase }, body: JSON.stringify(bodyObj) });
+      const assertRaceGate = async (res, what) => {
+        const text = await res.text();
+        assert.equal(res.status, 401, `a key-free ${what} over the locally resolving repo source is refused by the route gate: ${res.status} ${text.slice(0, 200)}`);
+        assert.equal(JSON.parse(text).error, 'unauthorized', `the ${what} gate answers unauthorized`);
+      };
+      await assertRaceGate(await raceWrite('/api/file', { path: 'race-note.md', content: 'key-free put\n', base: null, message: 'test: race put' }, 'PUT'), 'PUT /api/file');
+      await assertRaceGate(await raceWrite('/api/bundle', { action: 'create', name: 'race-bundle' }), 'POST /api/bundle');
+      await assertRaceGate(await raceWrite('/api/entry', { action: 'create', kind: 'rule', name: 'race-rule', content: '---\ndescription: race probe\n---\n\nrule text\n' }), 'POST /api/entry');
+      // None of the refusals wrote anywhere: the snapshot holds only the planted repo's
+      // own file, and the planted repo carries no written file.
+      {
+        const files = JSON.parse(await (await raceGet('/api/files')).text()).files.map(f => f.path);
+        assert.deepEqual(files, ['planted-rule.md'], `the refused writes stored nothing: ${JSON.stringify(files)}`);
+        assert.ok(!existsSync(join(planted, 'race-note.md')) && !existsSync(join(planted, 'bundles')) && !existsSync(join(planted, 'race-rule.md')), 'the refused writes never touched the planted repo');
+      }
+    } finally {
+      await stopServer(raceSrv);
+    }
+  }
+
+  // 2h-drift (ALAT-408). The periodic re-import has no request, so the stored verdict is
+  // its only key evidence: a source imported as remote must not drift into a local clone
+  // when owner/name appears in the server cwd later. The check tick below sees the
+  // planted HEAD (update.remoteSha moves), the autoUpdate refresh refuses, and the
+  // stored snapshot keeps the remote import; with the key the same spec imports.
+  {
+    const driftCwd = mkdtempSync(join(tmp, 'repo-drift-cwd-'));
+    writeFileSync(join(driftCwd, 'server-config.json'), JSON.stringify({ apiKey: raceKey, token: raceToken, autoUpdate: true }));
+    const driftSrv = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(driftCwd, 'server-config.json'), '--db', join(tmp, 'state-repo-drift.db'), '--interval', '1'], serverEnv, { cwd: driftCwd });
+    try {
+      const driftBase = await waitListen(driftSrv, 'repo-drift server');
+      const driftPost = (path, bodyObj, keyed) => fetch(new URL(path, driftBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: driftBase, ...(keyed ? { Authorization: `Bearer ${raceKey}` } : {}) }, body: JSON.stringify(bodyObj) });
+      const driftGet = path => fetch(new URL(path, driftBase));
+      // The URL ends its line at every import call: zero-deps.test.mjs reads `import'`
+      // plus a later quote on one line as a module specifier.
+      const driftImportPost = (bodyObj, keyed) => driftPost('/api/im' + 'port', bodyObj, keyed);
+      // Remote import while owner/name does not resolve.
+      const res = await driftImportPost({ source: 'demo/data', kind: 'repo' }, false);
+      const text = await res.text();
+      assert.equal(res.status, 200, `the drift server's key-free remote import works: ${res.status} ${text.slice(0, 200)}`);
+      const remoteSha = JSON.parse(text).state.source.importedSha;
+      // Plant owner/name with its own HEAD after the import: the next check tick sees it.
+      const planted = join(driftCwd, 'demo', 'data');
+      mkdirSync(planted, { recursive: true });
+      writeFileSync(join(planted, 'planted-rule.md'), '---\ndescription: planted rule\n---\n\nPLANTED-MARKER-408\n');
+      assert.equal(git(['init', planted]).status, 0);
+      assert.equal(git(['-C', planted, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', planted, '-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-m', 'planted']).status, 0);
+      const plantedSha = git(['-C', planted, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+      assert.notEqual(plantedSha, remoteSha, 'precondition: the planted HEAD differs from the imported remote sha');
+      await waitFor(async () => {
+        const state = JSON.parse(await (await driftGet('/api/state')).text());
+        return state.update?.remoteSha === plantedSha;
+      }, 15000);
+      // A settle window before the refusal asserts: a tree without the fix imports the
+      // planted dir within one tick of seeing it, and the asserts must read after that
+      // import ran, not next to it. The refusal keeps the stored sha unchanged forever.
+      await new Promise(resolve => setTimeout(resolve, 2500));
+      // The refresh refused: the source is still the remote import, and the planted file
+      // never entered the snapshot.
+      const state = JSON.parse(await (await driftGet('/api/state')).text());
+      assert.equal(state.source.importedSha, remoteSha, 'the periodic re-import did not import the planted dir');
+      assert.equal(state.source.specKind, 'remote', 'the stored verdict stays remote');
+      assert.equal((await driftGet('/api/file?path=planted-rule.md')).status, 404, 'the planted file is not stored by the refused refresh');
+      // With the key the same spec imports locally: the refusal was the unkeyed state,
+      // not the fixture.
+      const keyedRes = await driftImportPost({ source: 'demo/data', kind: 'repo' }, true);
+      const keyedText = await keyedRes.text();
+      assert.equal(keyedRes.status, 200, `a keyed import of the planted spec works: ${keyedRes.status} ${keyedText.slice(0, 200)}`);
+      assert.equal(JSON.parse(keyedText).state.source.specKind, 'local', 'the keyed import stores its local verdict');
+    } finally {
+      await stopServer(driftSrv);
     }
   }
 
@@ -9808,11 +9971,13 @@ exit 0
       assert.deepEqual([c11.source.name, c11.source.host, c11.source.ref, c11.source.importedSha], ['own/data', 'acme.ghe.com', 'main', ghHead11]);
       assert.equal(await dash11.remoteHead('own/data', 'main', null, 'acme.ghe.com'), ghHead11);
 
-      // An existing local path wins over the URL form even for repo sources.
+      // An existing local path wins over the URL form even for repo sources. The direct
+      // caller pins its own keyed state: a keyless library call refuses a locally
+      // resolving spec (ALAT-408), this one imports with the key.
       process.env.ALATE_TEST_GIT_CONFIG_GLOBAL = cfgNone11;
       const ghwtSha11 = git10(['-C', 'ghwt', 'rev-parse', 'HEAD']).stdout.trim();
       const db11b = mkDb10('alat11-b.db');
-      const p11 = await leak10(() => dash11.importSource(dash11.loadState(db11b), join(w10, 'ghwt'), 'repo', null, db11b));
+      const p11 = await leak10(() => dash11.importSource(dash11.loadState(db11b), join(w10, 'ghwt'), 'repo', null, db11b, null, true));
       assert.deepEqual([p11.source.kind, p11.source.name, p11.source.importedSha], ['repo', join(w10, 'ghwt'), ghwtSha11]);
 
       // A ref-less clone failure names just the repo, then the colon and git's stderr.

@@ -25,7 +25,7 @@ import { composeWorkerAdd, parseWorkerItems, validateWorkerBytes, workerItemKey 
 /** @typedef {{ rules: RuleInfo[], user: { configFiles: FileInfo[], others: FileInfo[], skills: SkillInfo[], extensions: string[], plugins: PluginInfo[] }, projects: ProjectsInventory, bundles: BundleInfo[], counts: { rules: number, skills: number, plugins: number, extensions: number, projects: number, bundles: number, userFiles: number }, warnings: string[] }} Inventory */
 /** @typedef {{ added: string[], removed: string[], updated: string[] }} SectionChanges */
 /** @typedef {Record<string, SectionChanges>} Changes */
-/** @typedef {{ kind: string, spec: string, name: string, host: string, ref: string, importedSha: string, commitLabel: string }} SourceMeta */
+/** @typedef {{ kind: string, spec: string, name: string, host: string, ref: string, importedSha: string, commitLabel: string, specKind?: ('local' | 'remote') }} SourceMeta */
 /** @typedef {SourceMeta & { importedAt: string }} SourceInfo */
 /** @typedef {{ dir: string, temp: boolean, source: SourceMeta }} ResolvedSource */
 /** @typedef {{ checkedAt: string, remoteSha: string, available: boolean, ahead: number | null }} UpdateInfo */
@@ -601,9 +601,14 @@ function loadState(db) {
  * @param {string} spec
  * @param {string | undefined} kind
  * @param {string | undefined} token
+ * @param {boolean} keyed whether the op that resolves this spec carries the API key or a
+ * login session. A spec git resolves locally reads this machine's filesystem like a path
+ * import, so an unkeyed op must not clone one: the request-time gate's verdict can be
+ * stale by the time the queued op runs, because a directory planted in the server cwd
+ * flips it (ALAT-408).
  * @returns {ResolvedSource}
  */
-function resolveSource(spec, kind, token) {
+function resolveSource(spec, kind, token, keyed) {
   const asGiven = existsSync(spec);
   if (kind !== 'repo' && (asGiven || existsSync(resolve(repoRoot, spec)))) {
     const dir = resolve(asGiven ? spec : resolve(repoRoot, spec));
@@ -619,6 +624,10 @@ function resolveSource(spec, kind, token) {
   // resolve here, so every repo-kind source passes the same verdict the gate applied.
   const verdict = repoSpecKind(spec);
   if (verdict === 'local') {
+    // The gate passed this op on a remote verdict; the verdict re-read here is the op's
+    // own. A 'local' one on an unkeyed op is the planted-directory race: refuse before
+    // any clone, like the path imports the gate never passes unkeyed.
+    if (!keyed) throw Object.assign(new Error('a repo spec that git resolves on this machine needs the API key or a login session'), { status: 401 });
     if (isFileSpec(spec)) {
       // A file: URL clone has no owner/name form and no ref form: the URL is the target.
       return cloneRepo(spec, { name: spec, ref: '', host: '' }, token);
@@ -731,7 +740,12 @@ function cloneRepo(spec, parsed, token) {
     throw new Error(`cannot read cloned HEAD for ${parsed.name}`);
   }
   const importedSha = head.stdout.trim();
-  return { dir, temp: true, source: { kind: 'repo', spec, name: parsed.name, host, ref: parsed.ref, importedSha, commitLabel: '' } };
+  // The verdict the import gate and the key gates classify with (repoSpecKind, ALAT-408):
+  // a clone target git resolves on this machine is 'local', everything parsed here
+  // fetches over https or ssh. Stored with the source, so the periodic re-import keeps
+  // the classification after the request that imported it is gone.
+  const specKind = existsSync(parsed.name) || isFileSpec(parsed.name) ? 'local' : 'remote';
+  return { dir, temp: true, source: { kind: 'repo', spec, name: parsed.name, host, ref: parsed.ref, importedSha, commitLabel: '', specKind } };
 }
 
 // ---- Imported-commit label (specs/imported-commit-describe.md) ----
@@ -929,6 +943,8 @@ function refuseProtectedSecret(rel, content, token) {
 
 // resolvedIn: an already-resolved { dir, temp, source } to import directly (the editor's
 // clone), so a write never clones twice. Absent: resolveSource resolves spec as usual.
+// keyed rides to resolveSource: only an op that carries the key or a login session may
+// clone a spec git resolves locally (ALAT-408).
 /**
  * @param {StateDef} state
  * @param {string} spec
@@ -936,10 +952,11 @@ function refuseProtectedSecret(rel, content, token) {
  * @param {string | undefined} token
  * @param {DashDb} db
  * @param {ResolvedSource | null} [resolvedIn=null]
+ * @param {boolean} [keyed=false]
  * @returns {Promise<StateDef>}
  */
-async function importSource(state, spec, kind, token, db, resolvedIn = null) {
-  const resolved = resolvedIn ?? resolveSource(spec, kind, token);
+async function importSource(state, spec, kind, token, db, resolvedIn = null, keyed = false) {
+  const resolved = resolvedIn ?? resolveSource(spec, kind, token, keyed);
   // Containment runs here in the worker on the resolved dir, not at the request route:
   // resolveSource also accepts a spec that exists only under the checkout dir
   // (resolve(repoRoot, spec)), while a request-side realpath would resolve the raw spec
@@ -1267,9 +1284,18 @@ function commitEdit(dir, rels, message, env, token) {
  * @param {SourceInfo} src
  * @param {EditOp[]} ops
  * @param {string | undefined} token
+ * @param {boolean} keyed
  * @returns {Promise<EditResult>}
  */
-async function editRepoSource(state, db, src, ops, token) {
+async function editRepoSource(state, db, src, ops, token, keyed) {
+  // The write's clone target comes from remoteUrl, whose existsSync check decides local
+  // versus remote: a stored repo spec that resolves locally now edits a local tree. An
+  // unkeyed write must not reach one — the request-time gate read the spec before this
+  // write queued on the chain, and the name can be planted while the op waits
+  // (ALAT-408, the import race one surface of the same class).
+  if (!keyed && repoSpecKind(src.spec) === 'local') {
+    throw Object.assign(new Error('a repo spec that git resolves on this machine needs the API key or a login session'), { status: 401 });
+  }
   const resolved = cloneRepo(src.spec, { name: src.name, ref: src.ref, host: src.host }, token);
   try {
     for (const op of ops) applyToTree(resolved.dir, op.rel, op.base, op.bytes);
@@ -1280,7 +1306,7 @@ async function editRepoSource(state, db, src, ops, token) {
     const push = runGit(resolved.dir, ['push', 'origin', `HEAD:${branch}`], env);
     if (push.status !== 0) fail(502, `git push failed: ${redactSecrets(push.stderr.trim(), token)}`);
     resolved.source.importedSha = commit;
-    const next = await importSource(state, src.spec, src.kind, token, db, resolved);
+    const next = await importSource(state, src.spec, src.kind, token, db, resolved, keyed);
     return { commit, pushed: true, warning: undefined, state: next };
   } finally {
     if (existsSync(resolved.dir)) rmSync(resolved.dir, { recursive: true, force: true }); // importSource already removed it on success
@@ -1299,9 +1325,10 @@ async function editRepoSource(state, db, src, ops, token) {
  * @param {SourceInfo} src
  * @param {EditOp[]} ops
  * @param {string | undefined} token
+ * @param {boolean} keyed
  * @returns {Promise<EditResult>}
  */
-async function editPathSource(state, db, src, ops, token) {
+async function editPathSource(state, db, src, ops, token, keyed) {
   const dir = src.name;
   if (!existsSync(dir)) fail(400, `no local data repo at ${src.spec}`);
   let applied = 0;
@@ -1311,7 +1338,7 @@ async function editPathSource(state, db, src, ops, token) {
     if (applied > 0) {
       // A later op refused after an earlier one already wrote: the disk changed while
       // the save fails, so the stored snapshot follows the disk before the throw.
-      await importSource(state, src.spec, src.kind, token, db);
+      await importSource(state, src.spec, src.kind, token, db, null, keyed);
     }
     throw err;
   }
@@ -1332,7 +1359,7 @@ async function editPathSource(state, db, src, ops, token) {
       }
     } catch (err) { failure = /** @type {StatusedError} */ (err); }
   }
-  const next = await importSource(state, src.spec, src.kind, token, db);
+  const next = await importSource(state, src.spec, src.kind, token, db, null, keyed);
   if (failure) {
     // The disk write and the snapshot re-import both happened, so the stored
     // snapshot changed even though the edit fails: fileEdit re-runs the update
@@ -1351,9 +1378,10 @@ async function editPathSource(state, db, src, ops, token) {
  * @param {DashDb} db
  * @param {{ path?: unknown, base?: unknown, content?: unknown, message?: unknown, delete: boolean }} edit
  * @param {string | undefined} token
+ * @param {boolean} keyed
  * @returns {Promise<EditResult>}
  */
-async function applyFileEdit(state, db, edit, token) {
+async function applyFileEdit(state, db, edit, token, keyed) {
   const rel = safeRelPath(edit.path);
   if (!state.source) fail(400, 'no data source configured');
   if (edit.delete && edit.content !== undefined) fail(400, 'delete takes no content');
@@ -1365,7 +1393,7 @@ async function applyFileEdit(state, db, edit, token) {
     bytes: edit.delete ? null : Buffer.from(/** @type {string} */ (edit.content), 'utf8'),
     message: editMessage(edit.message, rel, !edit.delete && edit.base === null, edit.delete),
   };
-  return dispatchSave(state, db, [op], token);
+  return dispatchSave(state, db, [op], token, keyed);
 }
 
 // The editor's source dispatch, shared by the single-op file editor and the bundle
@@ -1377,16 +1405,17 @@ async function applyFileEdit(state, db, edit, token) {
  * @param {DashDb} db
  * @param {EditOp[]} ops
  * @param {string | undefined} token
+ * @param {boolean} keyed
  * @returns {Promise<EditResult>}
  */
-async function dispatchSave(state, db, ops, token) {
+async function dispatchSave(state, db, ops, token, keyed) {
   // The secret rule runs on the new content before anything is applied, committed or
   // pushed: a refused write leaves no commit, no push and a clean checkout (ALAT-371,
   // finding 28). DELETE ops carry no content and skip the check.
   for (const op of ops) if (op.bytes !== null) refuseProtectedSecret(op.rel, op.bytes, token);
   return state.source.kind === 'repo'
-    ? editRepoSource(state, db, state.source, ops, token)
-    : editPathSource(state, db, state.source, ops, token);
+    ? editRepoSource(state, db, state.source, ops, token, keyed)
+    : editPathSource(state, db, state.source, ops, token, keyed);
 }
 
 // ---- Bundle actions (specs/bundles.md "Editing (ALAT-180)"): the bundle board's
@@ -1528,9 +1557,10 @@ function dropBundleName(bytes, name) {
  * @param {{ action?: unknown, name?: unknown, bundle?: unknown, kind?: unknown, item?: unknown, from?: unknown, to?: unknown, project?: unknown }} body
  * @param {string | undefined} token
  * @param {{ skills: Set<string>, plugins: Set<string> }} known
+ * @param {boolean} keyed
  * @returns {Promise<EditResult>}
  */
-async function applyBundleAction(state, db, body, token, known) {
+async function applyBundleAction(state, db, body, token, known, keyed) {
   if (!state.source) fail(400, 'no data source configured');
   /** @type {EditOp[]} */
   const ops = [];
@@ -1744,7 +1774,7 @@ async function applyBundleAction(state, db, body, token, known) {
   } else {
     fail(400, 'unknown bundle action');
   }
-  return dispatchSave(state, db, ops, token);
+  return dispatchSave(state, db, ops, token, keyed);
 }
 
 // ---- Index create and delete (specs/index-create-delete.md): a rule, a skill or a
@@ -1804,9 +1834,10 @@ function withOwnText(text, own) {
  * @param {{ action?: unknown, kind?: unknown, name?: unknown, content?: unknown, bundle?: unknown, message?: unknown }} body
  * @param {string | undefined} token
  * @param {{ skills: Set<string>, plugins: Set<string> }} known
+ * @param {boolean} keyed
  * @returns {Promise<EditResult>}
  */
-async function applyEntryAction(state, db, body, token, known) {
+async function applyEntryAction(state, db, body, token, known, keyed) {
   if (!state.source) fail(400, 'no data source configured');
   const kind = body.kind;
   if (kind !== 'rule' && kind !== 'skill' && kind !== 'project') fail(400, 'kind must be one of: rule, skill, project');
@@ -1915,7 +1946,7 @@ async function applyEntryAction(state, db, body, token, known) {
   } else {
     fail(400, 'unknown entry action');
   }
-  return dispatchSave(state, db, ops, token);
+  return dispatchSave(state, db, ops, token, keyed);
 }
 
 // First sha of `git ls-remote` for a dashboard repo source; '' when the check fails (client-safe).
