@@ -861,7 +861,9 @@ function setProtectedImportFiles(files) {
 // The server's own API key rides the op like the files do: the walk refuses any source
 // file whose bytes hold it, which covers the config under a name that identity and the
 // link count cannot match — a link planted before a save, a copy or a rename (see the
-// walk's secret check). null disables the check.
+// walk's secret check). The stored GitHub token rides every op already as token, and the
+// walk matches it too: bytes captured before a key rotation hold the old key, which no
+// needle names any more, while the token stays live. null disables the key check.
 /** @type {string | null} */
 let protectedImportSecret = null;
 /** @param {string | null} secret @returns {void} */
@@ -975,10 +977,13 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null) {
             // cannot catch a link planted before a save (ALAT-360 probe: the planted link
             // reads nlink 1 after the save). The bytes still carry the API key, so any
             // walked file that holds it is the config under another name — link, copy or
-            // rename — and the snapshot must never store or serve it.
+            // rename — and the snapshot must never store or serve it. The stored GitHub
+            // token matches too: bytes captured before a key rotation hold the previous
+            // key, which no needle names any more, while the token stays live until the
+            // host revokes it.
             const content = readFileSync(file);
-            if (protectedImportSecret !== null && content.includes(protectedImportSecret)) {
-              throw Object.assign(new Error(`refusing a source file that contains the server's own API key: ${rel}`), { status: 403 });
+            if ((protectedImportSecret !== null && content.includes(protectedImportSecret)) || (!!token && content.includes(token))) {
+              throw Object.assign(new Error(`refusing a source file that contains the server's own API key or token: ${rel}`), { status: 403 });
             }
             insert.run(rel, content);
           }

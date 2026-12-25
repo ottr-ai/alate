@@ -1643,9 +1643,10 @@ try {
         assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the copy walk');
         unlinkSync(join(staleSrc, 'cfg-copy.json'));
       }
-      // Same refusal for the -wal sidecar, which no identity set names at all: the guard
-      // files hold only the config and the database file themselves. The sidecar keeps
-      // one inode for the server's lifetime, so the link count names it.
+      // Same refusal for the -wal and -shm sidecars (ALAT-315 review finding 21), which
+      // no identity set names at all: the guard files hold only the config and the
+      // database file themselves. Each sidecar keeps one inode for the server's
+      // lifetime, so the link count names a link to it.
       const walFile = `${join(leakParent, 'state-leak.db')}-wal`;
       assert.ok(existsSync(walFile), 'the open database holds a -wal sidecar to link');
       linkSync(walFile, join(staleSrc, 'state-leak-wal.json'));
@@ -1658,6 +1659,41 @@ try {
         assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin'], `the -wal-link walk stored nothing: ${filesBody.slice(0, 200)}`);
         assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the -wal-link walk');
         unlinkSync(join(staleSrc, 'state-leak-wal.json'));
+      }
+      const shmFile = `${join(leakParent, 'state-leak.db')}-shm`;
+      assert.ok(existsSync(shmFile), 'the open database holds a -shm sidecar to link');
+      linkSync(shmFile, join(staleSrc, 'state-leak-shm.json'));
+      {
+        const res = await post('/api/import', importBody(staleSrc), true);
+        const text = await res.text();
+        assert.equal(res.status, 403, `a keyed walk meeting a hard link to the -shm sidecar is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.equal((await kfGet('/api/file?path=state-leak-shm.json')).status, 404, 'the hard-linked -shm sidecar is not stored');
+        const filesBody = await (await kfGet('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin'], `the -shm-link walk stored nothing: ${filesBody.slice(0, 200)}`);
+        assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the -shm-link walk');
+        unlinkSync(join(staleSrc, 'state-leak-shm.json'));
+      }
+      // The rotation move: the config bytes captured before a key rotation hold the
+      // previous key and the still-live token, so only the token match can refuse them
+      // after the rotation. /api/key returns the new key once and stops the old bearer,
+      // so this row runs last and carries its own bearer.
+      const oldCfgBytes = readFileSync(join(leakDir, 'server-config.json'));
+      const rotRes = await fetch(new URL('/api/key', leakBase), { method: 'POST', headers: { Authorization: `Bearer ${leakKey}`, 'Content-Type': 'application/json' }, body: '{}' });
+      assert.equal(rotRes.status, 200, `the key rotation answers 200: ${rotRes.status}`);
+      const rotatedKey = (await rotRes.json()).key;
+      assert.notEqual(rotatedKey, leakKey, 'the rotation issued a fresh key');
+      writeFileSync(join(staleSrc, 'cfg-pre-rotation.json'), oldCfgBytes);
+      {
+        const rotImportUrl = new URL('/api/import', leakBase);
+        const res = await fetch(rotImportUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', origin: leakBase, Authorization: `Bearer ${rotatedKey}` }, body: JSON.stringify(importBody(staleSrc)) });
+        const text = await res.text();
+        assert.equal(res.status, 403, `a keyed walk meeting the pre-rotation config bytes is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.ok(!text.includes(leakKey) && !text.includes(leakToken), 'the rotation refusal never echoes the old secrets');
+        assert.equal((await kfGet('/api/file?path=cfg-pre-rotation.json')).status, 404, 'the pre-rotation config bytes are not stored');
+        const filesBody = await (await kfGet('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin'], `the rotation walk stored nothing: ${filesBody.slice(0, 200)}`);
+        assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the rotation walk');
+        unlinkSync(join(staleSrc, 'cfg-pre-rotation.json'));
       }
     } finally {
       await stopServer(pLeak);
