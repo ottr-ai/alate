@@ -10169,18 +10169,23 @@ exit 0
       // Listeners are recorded per type; fire() invokes them, so the test drives the real handlers.
       addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
       fire(type, ev) { for (const fn of this.listeners[type] || []) fn(ev || { preventDefault() {} }); }
-      // Real match for the note-slot lookup runBundleAction does after a re-render;
-      // other selectors keep the throwaway answer the stub always gave, except the
-      // tree-new probe, whose form sits unattached in this stub.
+      // Real match for the note-slot lookup runBundleAction does after a re-render and
+      // the single-class lookups of showFlash; other selectors keep the throwaway answer
+      // the stub always gave, except the tree-new probe, whose form sits unattached here.
       querySelector(sel) {
-        const m = /^\[data-note-slot="([^"]+)"\]$/.exec(String(sel));
-        if (m) {
-          const walk = (el) => el.attrs && el.attrs['data-note-slot'] === m[1]
+        const slot = /^\[data-note-slot="([^"]+)"\]$/.exec(String(sel));
+        if (slot) {
+          const walk = (el) => el.attrs && el.attrs['data-note-slot'] === slot[1]
             ? el
             : (el.children || []).map(walk).find(Boolean) || null;
-          const hit = walk(this);
-          if (hit) return hit;
-          return null;
+          return walk(this);
+        }
+        const cls = /^\.([a-z-]+)$/.exec(String(sel));
+        if (cls) {
+          const walk = (el) => el.attrs && String(el.attrs.class || '').split(' ').includes(cls[1])
+            ? el
+            : (el.children || []).map(walk).find(Boolean) || null;
+          return walk(this);
         }
         if (String(sel) === '.tree-new input') return null;
         return new StubEl180('a');
@@ -10280,16 +10285,21 @@ exit 0
     // Every POST /api/bundle body is recorded; failAt180 makes the POST with that 1-based
     // ordinal answer the 400 shape, which the api() helper turns into a thrown Error with
     // .status and the message from data.error. pushFails180 makes the next committed POST
-    // answer pushed: false with that warning, the editor's failed-push shape.
+    // answer pushed: false with that warning, the editor's failed-push shape. holdPost180
+    // parks the next POST on a promise, so the test can move the visitor mid-commit.
+    // fileGet180 answers GET /api/file for the file-view boots.
     const posts180 = [];
     const gets180 = [];
     let failAt180 = null;
     let pushFails180 = null;
+    let holdPost180 = null;
+    let fileGet180 = null;
     const fetch180 = async (url, opts = {}) => {
       const u = String(url);
       const method = String(opts.method || 'GET').toUpperCase();
       if (method === 'POST' && u.includes('/api/bundle')) {
         posts180.push({ url: u, body: JSON.parse(opts.body) });
+        if (holdPost180) { const wait = holdPost180; holdPost180 = null; await wait; }
         if (failAt180 !== null && posts180.length >= failAt180) {
           failAt180 = null;
           return { ok: false, status: 400, json: async () => ({ error: 'bundles/web: unknown skill "ghost"' }) };
@@ -10302,6 +10312,9 @@ exit 0
         return { ok: true, status: 200, json: async () => ({ ok: true, commit: 'd'.repeat(64), pushed: true, state: state180 }) };
       }
       if (method === 'GET') gets180.push({ url: u });
+      if (method === 'GET' && u.includes('/api/file?') && fileGet180) {
+        return { ok: true, status: 200, json: async () => fileGet180 };
+      }
       const out = u.includes('/api/state') ? state180 : u.includes('/api/files') ? { files: files180 } : null;
       return { ok: true, status: 200, json: async () => out };
     };
@@ -10416,7 +10429,8 @@ exit 0
       assert.equal(aside180(alpha3, 'Apt', 'libsdl2'), 'from gamedev-2d');
 
       // 4. Every control posts its exact body; each success re-renders and re-fetches the index,
-      // and leaves its result note in the section's status line, never in the one-shot flash.
+      // and leaves its result note in the section's status line on the Overview (elsewhere the
+      // note rides the press bar or the sheet head, blocks 7 and 8 below).
       // a. Remove gamedev-2d from alpha with its chip control.
       const unassign4a = flat180(block180(flat180(galley180.children[0]), 'alpha')).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'Remove gamedev-2d from alpha');
       assert.deepEqual(await doAction180(() => unassign4a.fire('click')),

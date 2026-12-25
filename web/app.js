@@ -411,32 +411,45 @@ const KINDS = [
 const arrayOf = (v) => (Array.isArray(v) ? v : []);
 
 // Every bundle action rides the file editor's save path, so the answer carries
-// the editor's result shape. On success the note lands in the action's section
-// status line (alert-styled when the push failed) and the overview re-renders
-// from the new state; on failure the message lands in the section's status
-// line. There is no confirm() step: every action is one git commit and
-// reversible (specs/bundles.md, Editing section).
+// the editor's result shape. On success the note lands on the view that is
+// current: in the action's section status line on the Overview (alert-styled
+// when the push failed), in the press bar or the sheet head elsewhere, since
+// the index + works from every view and the visitor can move during the
+// commit. On failure the message lands in the section's status line. There is
+// no confirm() step: every action is one git commit and reversible
+// (specs/bundles.md, Editing section).
 const apiBundle = (body) => api('POST', '/api/bundle', body);
 
-// Where each action's result note lands. render() rebuilds the sheet, so the note is
-// written after it to the fresh element, found by its data-note-slot marker. The two
-// actions whose own section disappears with the re-render (create turns the tree form
-// into board rows, turn-on replaces the turn-on section with the board) share the
-// Bundles section's status line.
+// Where each action's note would land on the Overview. render() rebuilds the sheet, so
+// the note is written after it to the fresh element, found by its data-note-slot marker.
+// The two actions whose own section disappears with the re-render (create turns the tree
+// form into board rows, turn-on replaces the turn-on section with the board) share the
+// Bundles section's status line. On the other views no slot exists and the note rides
+// the one-shot flash carriers (showFlash).
 const NOTE_SLOT = { create: 'bundles', 'turn-on': 'bundles', assign: 'projects', unassign: 'projects', add: 'shelf' };
 
 async function runBundleAction(body, btn, status) {
   if (status) { status.className = 'status'; status.textContent = 'Committing and pushing…'; }
   if (btn) btn.disabled = true;
-  const route = location.hash;
   try {
     const res = await apiBundle(body);
     await afterWrite(res);
     const note = pushNote(res);
-    if (location.hash !== route) { flash = note; render(); return; } // the visitor moved; the fresh view shows the note
+    // The note lands on the view that is current now: the action's section status on the
+    // Overview, the press bar or the sheet head elsewhere. The index + works from every
+    // view, and the visitor can move while the commit runs, so the route at the answer is
+    // the one that counts. flash goes first: a file view whose draft is cached mounts its
+    // editor inside the render below and takes the note there.
+    flash = note;
     render();
     const line = $('galley').querySelector('[data-note-slot="' + NOTE_SLOT[body.action] + '"]');
-    if (line) { line.className = 'status' + (res.pushed ? '' : ' alert'); line.textContent = note; }
+    if (line) {
+      line.className = 'status' + (res.pushed ? '' : ' alert');
+      line.textContent = note;
+      flash = null; // the section status carries the note; nothing may linger
+    } else {
+      showFlash();
+    }
   } catch (e) {
     if (status) { status.className = 'status error'; status.textContent = e.message; }
     if (btn) btn.disabled = false;
@@ -1163,6 +1176,7 @@ async function saveFile(path, d) {
     drafts.delete(path);
     flash = pushNote(res);
     render();
+    showFlash();
   } catch (e) {
     status.className = 'status error';
     if (e.status === 409 && /changed/i.test(e.message)) await rebase(path, d, status);
@@ -1220,6 +1234,17 @@ async function deleteFile(path, d, btn, statusEl) {
 }
 
 let flash = null; // one-shot status line after a navigation
+
+// Shows the pending flash on the view that is current now: every view but the file view
+// carries it in the sheet head here, and a file view mounts it into its press bar when
+// the editor mounts (mountEditor). A direct render() never runs the hashchange handler,
+// so every flash set around one must call this, or the note lingers for a later,
+// unrelated view.
+function showFlash() {
+  if (!flash || parseRoute().view === 'file') return;
+  $('galley').querySelector('.sheet-head')?.append(h('p', { class: 'lede', role: 'status', text: flash }));
+  flash = null;
+}
 
 async function afterWrite(res) {
   if (res && res.state) state = { ...res.state, updates: res.state.updates ?? (state && state.updates) };
@@ -1282,11 +1307,7 @@ window.addEventListener('hashchange', () => {
   editor = null;
   render();
   $('galley').scrollTop = 0;
-  // A file view shows the flash in its press bar once it mounts (fileView loads first).
-  if (flash && parseRoute().view !== 'file') {
-    $('galley').querySelector('.sheet-head')?.append(h('p', { class: 'lede', role: 'status', text: flash }));
-    flash = null;
-  }
+  showFlash();
 });
 
 window.addEventListener('beforeunload', (ev) => {
