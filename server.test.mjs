@@ -4508,6 +4508,39 @@ exit 0
     ['secret-wip.txt'], 'the unrelated file stays staged');
   assert.equal(commitSubject(), 'test: edit only keep.md');
 
+  // A glob-like path commits and pushes only its own path: plain git reads a pathspec with
+  // glob matching, so an untracked `notes1.md` would ride `notes[1].md` into the add, the
+  // commit and the push. The server passes each rel with the `:(literal)` prefix.
+  writeFileSync(join(editDir, 'notes1.md'), 'n1\n');
+  r = await putJson({ path: 'notes[1].md', content: 'bracket\n', base: null });
+  body = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(body));
+  assert.equal(body.pushed, true);
+  assert.deepEqual(git(['-C', editDir, 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD'], { encoding: 'utf8' }).stdout.trim().split('\n'),
+    ['notes[1].md'], 'the commit carries only the glob-like path');
+  assert.equal(remoteText('notes[1].md'), 'bracket\n');
+  assert.equal(inRemote('notes1.md'), false, 'the untracked twin never reaches the remote');
+  assert.equal(git(['-C', editDir, 'status', '--porcelain', '--', 'notes1.md'], { encoding: 'utf8' }).stdout.trim(),
+    '?? notes1.md', 'notes1.md stays untracked');
+
+  // The delete side: deleting the glob-like path commits the delete only. The tracked
+  // twin's uncommitted change stays out of the commit and off the remote.
+  const bracketHash = createHash('sha256').update('bracket\n').digest('hex');
+  assert.equal(git(['-C', editDir, 'add', 'notes1.md']).status, 0);
+  assert.equal(git(['-C', editDir, 'commit', '-qm', 'operator: track notes1', '--', 'notes1.md']).status, 0);
+  assert.equal(git(['-C', editDir, 'push', '-q', editBare, 'main']).status, 0);
+  writeFileSync(join(editDir, 'notes1.md'), 'n1 changed\n');
+  r = await delJson({ path: 'notes[1].md', base: bracketHash });
+  body = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(body));
+  assert.equal(body.pushed, true);
+  assert.deepEqual(git(['-C', editDir, 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD'], { encoding: 'utf8' }).stdout.trim().split('\n'),
+    ['notes[1].md'], 'the commit carries the delete only');
+  assert.equal(inRemote('notes[1].md'), false, 'the deletion reached the remote');
+  assert.equal(remoteText('notes1.md'), 'n1\n', 'the twin keeps its committed form on the remote');
+  assert.equal(git(['-C', editDir, 'status', '--porcelain', '--', 'notes1.md'], { encoding: 'utf8' }).stdout.trimEnd(),
+    ' M notes1.md', 'notes1.md stays modified');
+
   // A path that exists as a directory refuses on both write and delete.
   r = await putJson({ path: 'docs', content: 'x', base: null });
   assert.equal(r.status, 400);

@@ -1187,11 +1187,16 @@ function identArgs(dir, env) {
  * @returns {string}
  */
 function commitEdit(dir, rels, message, env, token) {
-  const add = runGit(dir, ['add', '-A', '--', ...rels], env);
+  // `:(literal)` makes git match each rel as that one path only: a glob-like rel
+  // (safeRelPath allows `*`, `?`, `[`, `]`) cannot pull other files into the add, the
+  // commit or the push that follows it. safeRelPath refuses `:`, so the prefix cannot
+  // collide with a rel.
+  const paths = rels.map(rel => `:(literal)${rel}`);
+  const add = runGit(dir, ['add', '-A', '--', ...paths], env);
   if (add.status !== 0) fail(400, `git add failed: ${redactSecrets(add.stderr.trim(), token)}`);
   // The pathspecs keep a path-kind edit from sweeping the operator's unrelated staged index
   // into this commit and the push that follows it.
-  const commit = runGit(dir, [...identArgs(dir, env), 'commit', '-m', message, '--', ...rels], env);
+  const commit = runGit(dir, [...identArgs(dir, env), 'commit', '-m', message, '--', ...paths], env);
   if (commit.status !== 0) fail(400, `git commit failed: ${redactSecrets(commit.stderr.trim(), token)}`);
   const head = runGit(dir, ['rev-parse', 'HEAD'], env);
   if (head.status !== 0) fail(400, `cannot read the new commit for ${rels[0]}`);
