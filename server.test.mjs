@@ -10700,13 +10700,14 @@ exit 0
   // Same listener-recording boot as section 81, with these stub differences: setInterval
   // captures the poll callback so the test fires ticks directly, requestAnimationFrame
   // captures the paint flush for the editor draft, querySelector matches the selectors
-  // the tick's guard and paint's dirty marker read ('.tree-new', '.tree-new input',
+  // the tick's guards and paint's dirty marker read ('.tree-new', '.tree-new input',
   // '.confirm:not([hidden])', 'a[aria-current="page"]') while everything else gets the
   // fresh element answer that renderShell expects, querySelectorAll walks the rendered
   // subtree for bare tag selectors so the picker guard runs against real selects,
   // elements carry parent pointers and isConnected so paint and newEntryButton work,
   // and the fetch stub can hold GET /api/state and POST /api/bundle, so a write can be
-  // started while a tick's request pends.
+  // started while a tick's request pends. The tick's shared tickBlocked() predicate is
+  // pinned directly, with the name field open and after Escape closed it.
   {
     const ids182 = new Map();
     const globals182 = ['document', 'window', 'Node', 'navigator', 'matchMedia', 'localStorage', 'location', 'setInterval', 'requestAnimationFrame', 'fetch'];
@@ -10984,8 +10985,10 @@ exit 0
       release182({ ok: true, status: 200, json: async () => ({ ok: true, commit: 'f'.repeat(64), pushed: true, state: state182 }) });
       assert.ok(await settle182(() => galley182.children[0] !== sheetDuring182), 'the write repaints when it completes');
 
-      // h. The same race for the index: an inline name field opened while the state
-      // request pends must survive the resumed tick — renderTree would drop it.
+      // h. The same race for the index, in its common form: the inline name field opens
+      // while the state request pends, with nothing submitted (no write, so the busy
+      // half alone cannot save the tick). The resumed tick must not rebuild the tree,
+      // or the field is dropped mid-typing.
       const treeEl182 = document182.getElementById('tree');
       const bundleAdd182 = flat182(treeEl182).find((e) => e.tag === 'button' && e.attrs && e.attrs['aria-label'] === 'New bundle');
       assert.ok(bundleAdd182, 'the bundle + rendered in the index');
@@ -10996,18 +10999,14 @@ exit 0
       bundleAdd182.fire('click');
       const treeNew182 = () => flat182(treeEl182).find((e) => e.attrs && e.attrs.class === 'tree-new');
       assert.ok(treeNew182(), 'the inline name field opened while the state request pends');
-      hold182 = true;
-      const nPostsH182 = posts182.length;
-      treeNew182().children[0].value = 'mediatwo';
-      treeNew182().fire('submit');
-      assert.ok(await settle182(() => posts182.length === nPostsH182 + 1), 'the create POSTed while the state request pends');
+      assert.equal(app182.tickBlocked(), true, 'the shared tick predicate sees the open name field');
       holdState182 = false;
       releaseState182({ ok: true, status: 200, json: async () => state182 });
       await tickH182;
-      assert.ok(treeNew182(), 'the resumed tick keeps the index name field');
-      hold182 = false;
-      release182({ ok: true, status: 200, json: async () => ({ ok: true, commit: 'f'.repeat(64), pushed: true, state: state182 }) });
-      assert.ok(await settle182(() => !treeNew182() && posts182.length === nPostsH182 + 1), 'the create completed and its render closed the field');
+      assert.ok(treeNew182(), 'the resumed tick keeps the unsubmitted name field');
+      treeNew182().children[0].fire('keydown', { key: 'Escape', preventDefault() {} });
+      assert.ok(!treeNew182(), 'Escape closed the name field');
+      assert.equal(app182.tickBlocked(), false, 'the shared tick predicate is clear with the field closed');
 
       // e. An open confirm and focus on its button survive a tick: the state refresh
       // runs, but the sheet keeps its identity. Closing the confirm and moving focus

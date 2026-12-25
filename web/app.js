@@ -1356,17 +1356,23 @@ export function galleyInUse() {
     || (focusEl != null && focusEl !== galley && galley.contains(focusEl));
 }
 
+// One predicate for both checkpoints of the poll (before and after its state request):
+// a write runs, the tab is hidden, no snapshot is loaded, or the index holds an inline
+// name field. One call site per checkpoint means they cannot drift apart, and a new
+// guard added here covers both. Exported for the server.test.mjs DOM shim.
+export function tickBlocked() {
+  return busy || document.hidden || !state || !state.source || !!$('tree').querySelector('.tree-new');
+}
+
 // Poll so server-side imports and update checks show up. Never repaint a view with input
-// in it: the index's inline name field skips the whole tick (.tree-new), and a galley
-// holding unfinished work — a picker choice, an open confirm, or keyboard focus — keeps
-// its DOM and only misses that repaint; the state refresh above still runs.
+// in it: the index's inline name field or a write skips the whole tick (tickBlocked),
+// and a galley holding unfinished work — a picker choice, an open confirm, or keyboard
+// focus — keeps its DOM and only misses that repaint; the state refresh above still runs.
 setInterval(async () => {
-  if (busy || document.hidden || !state || !state.source || $('tree').querySelector('.tree-new')) return;
+  if (tickBlocked()) return;
   try {
     await refresh();
-    // A write or an index name field can start while the state request pends: the
-    // resumed tick must not rebuild the tree or the view during that work.
-    if (busy || $('tree').querySelector('.tree-new')) return;
+    if (tickBlocked()) return;
     renderShell();
     renderTree();
     const v = parseRoute().view;
