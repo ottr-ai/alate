@@ -98,17 +98,11 @@ for (const [name, extras] of validated) {
       continue;
     }
     assertSourceInside(src, from); // throws if the source file escapes its project
-    // ALAT-339: the machine file is a refresh destination (writeFileInside re-checks and
-    // refuses at write time), so the same guard runs here as a problems entry: a leaf
-    // symlink inside the project (statSync follows it, assertSourceInside's realpath
-    // accepts it) or a multiply-linked file must refuse the whole run before the first
-    // write, not crash the action loop after earlier captures landed.
-    try {
-      checkDestination(src, from);
-    } catch (err) {
-      problems.push(`${name}/${rel}: ${/** @type {Error} */ (err).message}`);
-      continue;
-    }
+    // Finding 20 (ALAT-315 review): the leaf guard for the machine file moved out of this
+    // pass. A capture never writes the machine file, so a leaf link whose target stays
+    // inside the project (the common CLAUDE.md -> AGENTS.md shape) captures its content;
+    // the guard runs where the run would write through the machine file, at the refresh
+    // action below.
     const to = join(data.dir, 'projects', name, rel);
     checkDestination(data.dir, to);
     // Canonical form (specs/canonical-form.md): the data repo never stores machine bytes,
@@ -153,6 +147,10 @@ try {
 }
 const actions = [];
 const conflicts = [];
+// The refresh actions whose machine file failed the ALAT-339 leaf guard. They refuse the
+// whole run before the first write, with the same listed-problem shape as the plan pass.
+/** @type {{ key: string, from: string, message: string }[]} */
+const refreshRefused = [];
 /** @type {Record<string, string>} */
 const updates = {};
 const noBase = [];
@@ -185,6 +183,16 @@ for (const entry of plan) {
   }
   if (base === null) noBase.push(key);
   if (old && fpMachine === base) { // the snapshot moved elsewhere, the machine still holds the captured state
+    // The refresh writes through the machine file, so the ALAT-339 leaf guard applies
+    // here and only here: a leaf symlink inside the project (statSync follows it,
+    // assertSourceInside's realpath accepts it) or a multiply-linked file refuses the
+    // whole run before the first write, not at the write after earlier captures landed.
+    try {
+      checkDestination(src, from);
+    } catch (err) {
+      refreshRefused.push({ key, from, message: /** @type {Error} */ (err).message });
+      continue;
+    }
     actions.push({ key, rel, from, src, snap: old });
     continue;
   }
@@ -198,12 +206,16 @@ if (conflicts.length) {
     console.error(`conflict: the snapshot ${join(data.dir, 'projects', key)} and the machine file ${from} both changed since the last capture; resolve by hand`);
   process.exit(1);
 }
+if (refreshRefused.length) {
+  console.error(`Nothing synced. Fix:\n  ${refreshRefused.map(m => `${m.key}: ${m.message}`).join('\n  ')}`);
+  process.exit(1);
+}
 // ponytail: preflight is not a transaction — one snapshot copy may land before a later
 // write fails; rerun after fixing the cause. Upgrade to staging+rename if atomicity matters.
 /** @type {{ key: string, from: string, first: { rule: string, at: string | null } }[]} */
 const rejected = [];
-// ALAT-339: a guard throw at write time is a state change that landed between the plan pass
-// and the write (a swap-in, a deletion), so the loop must not abort on it: the throw is
+// ALAT-339: a guard throw at write time is a state change that landed between the leaf
+// check and the write (a swap-in, a deletion), so the loop must not abort on it: the throw is
 // caught per file, the file is listed, and the run exits 1 after the loop with its summary.
 /** @type {{ key: string, from: string, message: string }[]} */
 const writeRefused = [];
@@ -222,10 +234,10 @@ for (const a of actions) {
       }
     }
     // The refresh rewrites a machine file, so the write carries the same guard install-
-    // projects.mjs points at its destinations: the plan pass runs checkDestination on the
-    // machine file first (the nlink and regular-file refusals of the settled shapes), and
-    // this write-time re-check keeps covering a shape that lands after the plan, which
-    // writeFileSync would follow outside the workspace. writeFileInside re-runs
+    // projects.mjs points at its destinations: the refresh action runs checkDestination on
+    // the machine file before any write (the nlink and regular-file refusals of the
+    // settled shapes), and this write-time re-check keeps covering a shape that lands
+    // after that check, which writeFileSync would follow outside the workspace. writeFileInside re-runs
     // checkDestination right before the open and opens O_NOFOLLOW; the file's own mode is
     // passed so the enforced fchmod keeps it unchanged.
     try {

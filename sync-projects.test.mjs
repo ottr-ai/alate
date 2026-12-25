@@ -373,6 +373,50 @@ try {
     assert.deepEqual(JSON.parse(readFileSync(stateB, 'utf8')), seededB, 'the refusal writes no baseline record');
   }
 
+  // Finding 20 (ALAT-315 review), case 3: a context file whose link target leaves the
+  // project still refuses the run. assertSourceInside runs on every captured file no
+  // matter the action class, so a capture can never store bytes from outside the
+  // project. This pins the finding-20 guard move: loosening the leaf guard for the
+  // capture class must not lose the escape refusal. [GREEN today: the escape still
+  // refuses through the uncaught assertSourceInside throw, whose raw stack shape is
+  // not this card's change.]
+  {
+    const dataO = join(tmp, 'dataO');
+    const wsO = join(tmp, 'wsO');
+    mkdirSync(join(dataO, 'projects'), { recursive: true });
+    mkdirSync(join(wsO, 'omicron'), { recursive: true });
+    mkdirSync(join(wsO, 'sibling'), { recursive: true });
+    writeFileSync(join(dataO, 'projects/projects.json'), JSON.stringify({ contextFiles: ['AGENTS.md'], projects: { omicron: [] } }, null, 2) + '\n');
+    writeFileSync(join(wsO, 'sibling/outside.md'), '# outside the project\n');
+    symlinkSync(join(wsO, 'sibling/outside.md'), join(wsO, 'omicron/AGENTS.md'));
+    const rO = spawnSync(process.execPath, [join(repo, 'sync-projects.mjs'), '--root', wsO, '--data', dataO], { encoding: 'utf8' });
+    assert.equal(rO.status, 1, `a link that leaves the project must refuse the capture: ${rO.stdout}`);
+    assert.match(rO.stderr, /Source .*[/\\]omicron[/\\]AGENTS\.md is outside .*[/\\]omicron/, `the refusal names the escaping file and the project: ${rO.stderr}`);
+    assert.equal(existsSync(join(dataO, 'projects', 'omicron', 'AGENTS.md')), false, 'the escape refuses before any write');
+  }
+
+  // Finding 20 (ALAT-315 review), case 1: a plain capture of a project file that is a
+  // symlink to a file inside the project (the common CLAUDE.md -> AGENTS.md shape) must
+  // pass and store the link target's content. The ALAT-339 plan-pass guard ran
+  // checkDestination on every machine file, but a capture never writes the machine file,
+  // so the settled link refused every run of the whole workspace. [RED today: the run
+  // refuses with 'exists and is not a regular file'.]
+  {
+    const dataN = join(tmp, 'dataN');
+    const wsN = join(tmp, 'wsN');
+    mkdirSync(join(dataN, 'projects'), { recursive: true });
+    mkdirSync(join(wsN, 'nov'), { recursive: true });
+    writeFileSync(join(dataN, 'projects/projects.json'), JSON.stringify({ contextFiles: ['AGENTS.md', 'CLAUDE.md'], projects: { nov: [] } }, null, 2) + '\n');
+    writeFileSync(join(wsN, 'nov/AGENTS.md'), '# nov rules\n');
+    symlinkSync('AGENTS.md', join(wsN, 'nov/CLAUDE.md')); // the common CLAUDE.md -> AGENTS.md shape, target inside the project
+    const rN = spawnSync(process.execPath, [join(repo, 'sync-projects.mjs'), '--root', wsN, '--data', dataN], { encoding: 'utf8' });
+    assert.equal(rN.status, 0, `a plain capture must accept a link that stays inside the project: ${rN.stderr}`);
+    assert.equal(readFileSync(join(dataN, 'projects', 'nov', 'CLAUDE.md'), 'utf8'), '# nov rules\n', 'the capture stores the link target content');
+    assert.equal(readFileSync(join(dataN, 'projects', 'nov', 'AGENTS.md'), 'utf8'), '# nov rules\n');
+    assert.doesNotMatch(`${rN.stdout}${rN.stderr}`, /not a regular file/, 'no false regular-file refusal');
+    assert.equal(JSON.parse(readFileSync(join(wsN, '.alate', 'captured-projects.json'), 'utf8'))['nov/CLAUDE.md'], fingerprint('nov/CLAUDE.md', Buffer.from('# nov rules\n')), 'the capture seeds its baseline');
+  }
+
   // Canonical capture (specs/canonical-form.md): CRLF machine text lands as LF in the data
   // repo with a note line, a .cmd captures LF too (install renders CRLF for it), binary
   // bytes pass through identically, and a re-capture of canonical output is unchanged.
