@@ -40,6 +40,10 @@ try {
 
   let r = run();
   assert.equal(r.status, 0, r.stderr);
+  // The four per-file refusal headers ("Nothing synced for these files. ...") print
+  // only when a guard refused something (ALAT-380): a clean run prints none of them —
+  // in particular not the skipped-refresh report behind its refreshRefused.length gate.
+  assert.doesNotMatch(r.stderr, /Nothing synced for these files/, 'a clean run prints no per-file refusal header');
   assert.match(r.stdout, /updated\s+projects.alpha.AGENTS\.md/);
   assert.match(r.stdout, /added\s+projects.alpha.CLAUDE\.md/);
   assert.match(r.stdout, /added\s+projects.beta.scripts.tool\.mjs/);

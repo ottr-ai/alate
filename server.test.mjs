@@ -1934,6 +1934,68 @@ try {
     }
   }
 
+  // 2j. The same 20-character floor pins the configured API key, not only the token
+  // (ALAT-380): loadConfig reads a hand-edited config as-is, so a 19-character key is
+  // prose, and a source holding it imports, while a 20-character key refuses at the
+  // floor and stores nothing. The 19-character server boots with the key already held
+  // in its prose source: a tree without the length floor refuses that boot import, so
+  // the boot row pins the floor on its own.
+  {
+    const keySrc = join(tmp, 'short-key-src');
+    mkdirSync(keySrc, { recursive: true });
+    writeFileSync(join(keySrc, 'README.md'), 'a dummy key alat380-short-key19 lives here\n');
+    const key19 = 'alat380-short-key19';
+    const key20 = 'alat380-floor-key-20';
+    assert.equal(key19.length, 19, 'precondition: the short key holds 19 characters');
+    assert.equal(key20.length, 20, 'precondition: the floor key holds 20 characters');
+    const bootBase = (p, confName) => new Promise((resolve, reject) => {
+      let buf = '';
+      p.stdout.on('data', chunk => {
+        buf += chunk;
+        const l = /alate server on (http:\/\/\S+)\n/.exec(buf);
+        if (l) resolve(l[1]);
+      });
+      p.once('exit', code => reject(new Error(`${confName} server exited early (${code}): ${buf.slice(-400)}`)));
+      setTimeout(() => reject(new Error(`${confName} server did not start: ${buf.slice(-400)}`)), 10_000).unref();
+    });
+    const conf19 = join(tmp, 'server-config-key19.json');
+    writeFileSync(conf19, JSON.stringify({ apiKey: key19 }));
+    const pKey19 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', conf19, '--db', join(tmp, 'state-key19.db'), '--data', keySrc, '--interval', '100000']);
+    try {
+      const key19Base = await bootBase(pKey19, 'short-key');
+      const key19Post = (path, bodyObj) => fetch(new URL(path, key19Base), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: key19Base, Authorization: `Bearer ${key19}` }, body: JSON.stringify(bodyObj) });
+      const key19Files = async () => JSON.parse(await (await fetch(new URL('/api/files', key19Base))).text()).files.map(f => f.path);
+      assert.deepEqual(await key19Files(), ['README.md'], 'the boot import stored the prose file holding the 19-character key');
+      writeFileSync(join(keySrc, 'key19.txt'), key19);
+      const key19Ok = await key19Post('/api/import', { source: keySrc, kind: 'path' });
+      const key19OkText = await key19Ok.text();
+      assert.equal(key19Ok.status, 200, `a keyed import of a source holding the 19-character key imports: ${key19Ok.status} ${key19OkText.slice(0, 200)}`);
+      assert.deepEqual(await key19Files(), ['README.md', 'key19.txt'], 'the 19-character import stores the source');
+    } finally {
+      await stopServer(pKey19);
+    }
+    // The floor key: the same source, one byte more in the configured key.
+    const conf20 = join(tmp, 'server-config-key20.json');
+    writeFileSync(conf20, JSON.stringify({ apiKey: key20 }));
+    const pKey20 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', conf20, '--db', join(tmp, 'state-key20.db'), '--data', keySrc, '--interval', '100000']);
+    try {
+      const key20Base = await bootBase(pKey20, 'floor-key');
+      const key20Post = (path, bodyObj) => fetch(new URL(path, key20Base), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: key20Base, Authorization: `Bearer ${key20}` }, body: JSON.stringify(bodyObj) });
+      const key20Files = async () => JSON.parse(await (await fetch(new URL('/api/files', key20Base))).text()).files.map(f => f.path);
+      assert.deepEqual(await key20Files(), ['README.md', 'key19.txt'], 'the boot import stores the source; neither boot file holds the floor key');
+      writeFileSync(join(keySrc, 'key20.txt'), key20);
+      const keyFloor = await key20Post('/api/import', { source: keySrc, kind: 'path' });
+      const keyFloorText = await keyFloor.text();
+      assert.equal(keyFloor.status, 403, `a keyed import of a source holding the 20-character key refuses: ${keyFloor.status} ${keyFloorText.slice(0, 200)}`);
+      assert.ok(keyFloorText.includes(`refusing a source file that contains the server's own API key or token: key20.txt`), `the refusal names the secret check and the file: ${keyFloorText.slice(0, 200)}`);
+      assert.ok(!keyFloorText.includes(key20), 'the refusal never echoes the key value');
+      assert.deepEqual(await key20Files(), ['README.md', 'key19.txt'], 'the refused 20-character import stores nothing');
+      assert.equal((await fetch(new URL('/api/file?path=key20.txt', key20Base))).status, 404, 'the 20-character key file is not stored');
+    } finally {
+      await stopServer(pKey20);
+    }
+  }
+
   // 2h. A symlinked source keeps the live project root the link's parent (ALAT-319
   // review): the inventory derives the live workspace from dirname(resolved.dir), and
   // overwriting resolved.dir with the walk realpath moved it to the symlink target's
