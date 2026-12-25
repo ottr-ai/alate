@@ -147,8 +147,9 @@ try {
 }
 const actions = [];
 const conflicts = [];
-// The refresh actions whose machine file failed the ALAT-339 leaf guard. They refuse the
-// whole run before the first write, with the same listed-problem shape as the plan pass.
+// The refresh actions whose machine file failed the ALAT-339 leaf guard. A refused
+// refresh skips only that file (ALAT-371, finding 32): the machine copy keeps its
+// bytes, every other file still syncs, and the run exits 1 with the listed files.
 /** @type {{ key: string, from: string, message: string }[]} */
 const refreshRefused = [];
 /** @type {Record<string, string>} */
@@ -185,8 +186,9 @@ for (const entry of plan) {
   if (old && fpMachine === base) { // the snapshot moved elsewhere, the machine still holds the captured state
     // The refresh writes through the machine file, so the ALAT-339 leaf guard applies
     // here and only here: a leaf symlink inside the project (statSync follows it,
-    // assertSourceInside's realpath accepts it) or a multiply-linked file refuses the
-    // whole run before the first write, not at the write after earlier captures landed.
+    // assertSourceInside's realpath accepts it) or a multiply-linked file skips only
+    // this refresh and is listed below — the other files still sync, and the exit
+    // code still shows the incomplete run.
     try {
       checkDestination(src, from);
     } catch (err) {
@@ -204,10 +206,6 @@ if (conflicts.length) {
   console.error('Nothing synced. Resolve by hand, then rerun:');
   for (const { key, from } of conflicts)
     console.error(`conflict: the snapshot ${join(data.dir, 'projects', key)} and the machine file ${from} both changed since the last capture; resolve by hand`);
-  process.exit(1);
-}
-if (refreshRefused.length) {
-  console.error(`Nothing synced. Fix:\n  ${refreshRefused.map(m => `${m.key}: ${m.message}`).join('\n  ')}`);
   process.exit(1);
 }
 // ponytail: preflight is not a transaction — one snapshot copy may land before a later
@@ -267,6 +265,11 @@ if (noBaseStale.length) {
     console.error(`no baseline: the snapshot ${m.to} and the machine file ${m.from} differ and no capture baseline exists; wrote nothing for it (machine sha256 ${m.fpMachine}, snapshot sha256 ${m.fpSnap})`);
   console.error('tip: for the first capture of a fresh data repo copied from examples/data, rerun with --first');
 }
+if (refreshRefused.length) {
+  console.error('Nothing synced for these files. Fix the project files, then rerun:');
+  for (const m of refreshRefused)
+    console.error(`refresh skipped: ${m.key}: ${m.message}; the snapshot cannot refresh that machine file, so replace it with a plain regular file or drop it from projects.json, then rerun`);
+}
 if (writeRefused.length) {
   console.error('Nothing synced for these files. Fix the project files, then rerun:');
   for (const m of writeRefused)
@@ -282,4 +285,4 @@ if (stateUsable && Object.keys(updates).length) {
     console.log(`note: ${statePath}: could not write the capture baseline (${/** @type {Error} */ (err).message}); the next capture runs without one`);
   }
 }
-if (noBaseStale.length || rejected.length || writeRefused.length) process.exit(1);
+if (noBaseStale.length || rejected.length || refreshRefused.length || writeRefused.length) process.exit(1);

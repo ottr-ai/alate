@@ -1673,6 +1673,61 @@ try {
         assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the -shm-link walk');
         unlinkSync(join(staleSrc, 'state-leak-shm.json'));
       }
+      // A key-only file (ALAT-371): bytes that hold just the key value — no config
+      // shape, no link to any guarded file — refuse on the byte match alone, and the
+      // snapshot keeps the files it already stored.
+      writeFileSync(join(staleSrc, 'key-only.txt'), leakKey);
+      {
+        const res = await post('/api/import', importBody(staleSrc), true);
+        const text = await res.text();
+        assert.equal(res.status, 403, `a keyed walk meeting a key-only file is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.ok(text.includes(`refusing a source file that contains the server's own API key or token: key-only.txt`), `the refusal names the secret check and the file: ${text.slice(0, 200)}`);
+        assert.ok(!text.includes(leakKey), 'the key-only refusal never echoes the apiKey value');
+        assert.equal((await kfGet('/api/file?path=key-only.txt')).status, 404, 'the key-only file is not stored');
+        const filesBody = await (await kfGet('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin'], `the key-only walk stored nothing: ${filesBody.slice(0, 200)}`);
+        assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the key-only walk');
+        unlinkSync(join(staleSrc, 'key-only.txt'));
+      }
+      // The same refusal on the edit path (ALAT-371): a keyed write into a source that
+      // holds a key-only file re-imports the source after its write, and that walk
+      // refuses before the snapshot takes the edited file.
+      writeFileSync(join(staleSrc, 'key-only.txt'), leakKey);
+      {
+        const res = await keyedPut({ path: 'key-edit-probe.md', content: 'keyed create beside the key-only file\n', base: null, message: 'test: keyed edit meets the key-only file' });
+        const text = await res.text();
+        assert.equal(res.status, 403, `a keyed edit whose re-import walk meets a key-only file is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.ok(!text.includes(leakKey), 'the key-only edit refusal never echoes the apiKey value');
+        const filesBody = await (await kfGet('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin'], `the key-only edit stored nothing: ${filesBody.slice(0, 200)}`);
+        unlinkSync(join(staleSrc, 'key-only.txt'));
+        rmSync(join(staleSrc, 'key-edit-probe.md'), { force: true }); // a tree without the write-path check keeps the probe file
+      }
+      // A multi-link data file is ordinary content (ALAT-371): the walk refuses no file
+      // for its link count alone, so a source holding one imports and round-trips, and
+      // the re-import after the file is gone restores the single-file snapshot. A tree
+      // with the link-count refusal answers 403 here, so the 200 pins the change. The
+      // refusal rows above leave their innocent probe files on the disk in both trees
+      // (the walk refuses after the write), so this first storing import clears them.
+      rmSync(join(staleSrc, 'link-probe.md'), { force: true });
+      rmSync(join(staleSrc, 'db-link-probe.md'), { force: true });
+      writeFileSync(join(staleSrc, 'multi.bin'), 'multi-link data\n');
+      linkSync(join(staleSrc, 'multi.bin'), join(leakParent, 'multi-twin.bin'));
+      {
+        const res = await post('/api/import', importBody(staleSrc), true);
+        const text = await res.text();
+        assert.equal(res.status, 200, `a keyed import of a source holding a multi-link data file imports: ${res.status} ${text.slice(0, 200)}`);
+        assert.equal((await (await kfGet('/api/file?path=multi.bin')).json()).content, 'multi-link data\n', 'the multi-link file round-trips through the snapshot');
+        const filesBody = await (await kfGet('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin', 'multi.bin'], `the multi-link import stores the data file: ${filesBody.slice(0, 200)}`);
+        unlinkSync(join(leakParent, 'multi-twin.bin'));
+        unlinkSync(join(staleSrc, 'multi.bin'));
+        const reRes = await post('/api/import', importBody(staleSrc), true);
+        const reText = await reRes.text();
+        assert.equal(reRes.status, 200, `the re-import after the multi-link file is gone answers 200: ${reRes.status} ${reText.slice(0, 200)}`);
+        const reFiles = JSON.parse(await (await kfGet('/api/files')).text()).files.map(f => f.path);
+        assert.deepEqual(reFiles, ['data.bin'], `the re-import restores the single-file snapshot: ${JSON.stringify(reFiles)}`);
+      }
       // The rotation move: the config bytes captured before a key rotation hold the
       // previous key and the still-live token, so only the token match can refuse them
       // after the rotation. /api/key returns the new key once and stops the old bearer,
@@ -1797,6 +1852,85 @@ try {
       assert.ok(lines4[0].includes('remove the named file from the data source'), `the hard-link refusal carries the link advice: ${JSON.stringify(lines4[0])}`);
       assert.ok(!lines4[0].includes('move the config and the database out of the data directory'), `the hard-link refusal carries no directory advice: ${JSON.stringify(lines4[0])}`);
       assert.ok(!outcome4.buf.split('\n').some(l => /^\s+at /.test(l)), `no stack trace in the hard-link refusal: ${JSON.stringify(outcome4.buf)}`);
+    }
+
+    // The third 403 class at boot (the API-key byte match): a data source that holds
+    // only the key bytes — no config shape, no link to any guarded file — refuses on
+    // the secret match alone, and the line carries the file advice without ever
+    // echoing the key value.
+    {
+      const keySource = mkdtempSync(join(tmp, 'boot-guard-secret-'));
+      writeFileSync(join(keySource, 'key-only.txt'), bootKey);
+      const outcome5 = await new Promise((resolve, reject) => {
+        let buf = '';
+        const p5 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(outsideConf, 'server-config.json'), '--db', join(outsideDb, 'keyed.db'), '--data', keySource, '--interval', '100000']);
+        p5.stdout?.on('data', chunk => { buf += chunk; });
+        p5.stderr?.on('data', chunk => { buf += chunk; });
+        p5.once('close', (code, signal) => resolve({ code, signal, buf }));
+        setTimeout(() => reject(new Error(`secret boot-guard server did not exit: ${buf.slice(-300)}`)), 10_000).unref();
+      });
+      assert.equal(outcome5.code, 1, `the key-only boot refuses: code ${outcome5.code} signal ${outcome5.signal} output ${JSON.stringify(outcome5.buf.slice(-400))}`);
+      assert.ok(!outcome5.buf.includes('alate server on '), 'the key-only boot never serves');
+      const lines5 = outcome5.buf.split('\n').filter(l => l.trim() !== '');
+      assert.equal(lines5.length, 1, `the key-only boot prints exactly one line: ${JSON.stringify(outcome5.buf)}`);
+      assert.ok(lines5[0].includes('refusing a source file that contains the server'), `the secret refusal names the secret class: ${JSON.stringify(lines5[0])}`);
+      assert.ok(lines5[0].includes('remove the named file from the data source'), `the secret refusal carries the file advice: ${JSON.stringify(lines5[0])}`);
+      assert.ok(!lines5[0].includes('move the config and the database out of the data directory'), `the secret refusal carries no directory advice: ${JSON.stringify(lines5[0])}`);
+      assert.ok(!outcome5.buf.includes(bootKey), 'the secret refusal never echoes the key value');
+      assert.ok(!outcome5.buf.split('\n').some(l => /^\s+at /.test(l)), `no stack trace in the secret refusal: ${JSON.stringify(outcome5.buf)}`);
+    }
+  }
+
+  // 2i. A token shorter than 20 characters never refuses a source (ALAT-371): a short
+  // value is prose, not a credential — GH_TOKEN=dummy matches "a dummy file" in an
+  // ordinary README — so a source holding that prose binds at boot, a 19-character
+  // token import answers 200, and a 20-character token refuses at the floor and
+  // stores nothing. A tree without the length floor refuses the prose at boot, so the
+  // boot row below pins the floor on its own.
+  {
+    const tokSrc = join(tmp, 'short-token-src');
+    mkdirSync(tokSrc, { recursive: true });
+    writeFileSync(join(tokSrc, 'README.md'), 'a dummy file lives here\n');
+    const tok19 = 'alat371-short-tok19';
+    const tok20 = 'alat371-length-tok20';
+    assert.equal(tok19.length, 19, 'precondition: the short token holds 19 characters');
+    assert.equal(tok20.length, 20, 'precondition: the floor token holds 20 characters');
+    const pTok = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(tmp, 'server-config-tok.json'), '--db', join(tmp, 'state-tok.db'), '--data', tokSrc, '--interval', '100000'], { ...serverEnv, GH_TOKEN: 'dummy' });
+    try {
+      const tokBoot = await new Promise((resolve, reject) => {
+        let buf = '';
+        pTok.stdout.on('data', chunk => {
+          buf += chunk;
+          const k = /alate API key: (\S+)\n/.exec(buf);
+          const l = /alate server on (http:\/\/\S+)\n/.exec(buf);
+          if (k && l) resolve({ base: l[1], key: k[1] });
+        });
+        pTok.once('exit', code => reject(new Error(`short-token server exited early (${code}): ${buf.slice(-400)}`)));
+        setTimeout(() => reject(new Error(`short-token server did not start: ${buf.slice(-400)}`)), 10_000).unref();
+      });
+      const tokPost = (path, bodyObj) => fetch(new URL(path, tokBoot.base), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: tokBoot.base, Authorization: `Bearer ${tokBoot.key}` }, body: JSON.stringify(bodyObj) });
+      const tokGet = path => fetch(new URL(path, tokBoot.base));
+      const tokFiles = async () => JSON.parse(await (await tokGet('/api/files')).text()).files.map(f => f.path);
+      assert.deepEqual(await tokFiles(), ['README.md'], 'the boot import stored the prose file');
+      writeFileSync(join(tokSrc, 'tok19.txt'), tok19);
+      assert.equal((await tokPost('/api/settings', { token: tok19 })).status, 200, 'the 19-character token is stored');
+      const tokOk = await tokPost('/api/import',
+        { source: tokSrc, kind: 'path' });
+      const tokOkText = await tokOk.text();
+      assert.equal(tokOk.status, 200, `a keyed import of a source holding the 19-character token imports: ${tokOk.status} ${tokOkText.slice(0, 200)}`);
+      assert.deepEqual(await tokFiles(), ['README.md', 'tok19.txt'], 'the 19-character import stores the source');
+      writeFileSync(join(tokSrc, 'tok20.txt'), tok20);
+      assert.equal((await tokPost('/api/settings', { token: tok20 })).status, 200, 'the 20-character token is stored');
+      const tokFloor = await tokPost('/api/import',
+        { source: tokSrc, kind: 'path' });
+      const tokFloorText = await tokFloor.text();
+      assert.equal(tokFloor.status, 403, `a keyed import of a source holding the 20-character token refuses: ${tokFloor.status} ${tokFloorText.slice(0, 200)}`);
+      assert.ok(tokFloorText.includes(`refusing a source file that contains the server's own API key or token: tok20.txt`), `the refusal names the secret check and the file: ${tokFloorText.slice(0, 200)}`);
+      assert.ok(!tokFloorText.includes(tok20), 'the refusal never echoes the token value');
+      assert.deepEqual(await tokFiles(), ['README.md', 'tok19.txt'], 'the refused 20-character import stores nothing');
+      assert.equal((await tokGet('/api/file?path=tok20.txt')).status, 404, 'the 20-character token file is not stored');
+    } finally {
+      await stopServer(pTok);
     }
   }
 
@@ -4328,6 +4462,36 @@ exit 0
   assert.ok(existsSync(join(editDir, 'docs', 'new.md')), 'stale delete kept the file');
   assert.equal(commitSubject(), 'alate: edit docs/new.md', 'no new commit on conflict');
 
+  // ALAT-371: an editor write whose new content holds the server's own API key refuses
+  // before anything is applied: no commit, no push, a clean checkout, an unchanged
+  // snapshot. The PUT route and the entry route share the save dispatch, so both refuse.
+  // A tree without the write-path check still answers 403 here — but its 403 comes from
+  // the re-import walk, after the commit and the push already carried the key to the
+  // remote — so the push and checkout rows below pin the write-path check on its own.
+  const remoteCount = () => Number(git(['--git-dir', editBare, 'rev-list', '--count', 'main'], { encoding: 'utf8' }).stdout.trim());
+  {
+    const beforeCount = remoteCount();
+    const beforeFiles = (await (await get('/api/files')).json()).files.map(f => f.path);
+    const keyPut = await putJson({ path: 'key-probe.md', content: `probe beside ${apiKey}\n`, base: null, message: 'test: key probe' });
+    const keyText = await keyPut.text();
+    assert.equal(keyPut.status, 403, `a path-source PUT whose content holds the server's own API key is refused: ${keyPut.status} ${keyText.slice(0, 200)}`);
+    assert.ok(keyText.includes(`refusing a source file that contains the server's own API key or token: key-probe.md`), `the refusal names the write-path check and the file: ${keyText.slice(0, 200)}`);
+    assert.ok(!keyText.includes(apiKey), 'the write refusal never echoes the apiKey value');
+    assert.equal(remoteCount(), beforeCount, 'the refused PUT pushed nothing to the bare remote');
+    assert.equal(git(['-C', editDir, 'status', '--porcelain'], { encoding: 'utf8' }).stdout.trim(), '', 'the refused PUT leaves a clean checkout');
+    assert.ok(!existsSync(join(editDir, 'key-probe.md')), 'the refused PUT wrote no file into the tree');
+    assert.equal((await get('/api/file?path=key-probe.md')).status, 404, 'the refused PUT stored nothing');
+    assert.deepEqual((await (await get('/api/files')).json()).files.map(f => f.path), beforeFiles, 'the refused PUT leaves the snapshot unchanged');
+    const keyEntry = await fetch(new URL('/api/entry', base), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ action: 'create', kind: 'rule', name: 'key-entry', content: `---\ndescription: key entry probe\n---\n\n${apiKey}\n` }) });
+    const keyEntryText = await keyEntry.text();
+    assert.equal(keyEntry.status, 403, `an entry create whose content holds the server's own API key is refused: ${keyEntry.status} ${keyEntryText.slice(0, 200)}`);
+    assert.ok(keyEntryText.includes(`refusing a source file that contains the server's own API key or token: key-entry.md`), `the entry refusal names the write-path check and the file: ${keyEntryText.slice(0, 200)}`);
+    assert.ok(!keyEntryText.includes(apiKey), 'the entry refusal never echoes the apiKey value');
+    assert.equal(remoteCount(), beforeCount, 'the refused entry create pushed nothing to the bare remote');
+    assert.equal(git(['-C', editDir, 'status', '--porcelain'], { encoding: 'utf8' }).stdout.trim(), '', 'the refused entry create leaves a clean checkout');
+    assert.deepEqual((await (await get('/api/files')).json()).files.map(f => f.path), beforeFiles, 'the refused entry create leaves the snapshot unchanged');
+  }
+
   // An edit commits only its own path: unrelated staged work never enters the commit or the push.
   writeFileSync(join(editDir, 'secret-wip.txt'), 'wip\n');
   assert.equal(git(['-C', editDir, 'add', 'secret-wip.txt']).status, 0);
@@ -4494,6 +4658,25 @@ exit 0
   assert.equal(remoteText('repo-file.md'), 'repo edit\n', 'edit pushed to the bare remote');
   file = await (await get('/api/file?path=repo-file.md')).json();
   assert.equal(file.content, 'repo edit\n');
+
+  // ALAT-371: the same write-path refusal on a repo source: the PUT refuses before the
+  // clone is made, so no commit is written and the bare remote never receives the key.
+  // A tree without the check still answers 403 from the re-import walk of the clone,
+  // after the push already carried the key, so the push row below pins the check on
+  // its own.
+  {
+    const beforeCount = remoteCount();
+    const beforeFiles = (await (await get('/api/files')).json()).files.map(f => f.path);
+    r = await putJson({ path: 'repo-key-probe.md', content: `repo probe beside ${apiKey}\n`, base: null, message: 'test: repo key probe' });
+    const repoKeyText = await r.text();
+    assert.equal(r.status, 403, `a repo-source PUT whose content holds the server's own API key is refused: ${r.status} ${repoKeyText.slice(0, 200)}`);
+    assert.ok(repoKeyText.includes(`refusing a source file that contains the server's own API key or token: repo-key-probe.md`), `the repo refusal names the write-path check and the file: ${repoKeyText.slice(0, 200)}`);
+    assert.ok(!repoKeyText.includes(apiKey), 'the repo refusal never echoes the apiKey value');
+    assert.equal(remoteCount(), beforeCount, 'the refused repo PUT pushed nothing to the bare remote');
+    assert.equal(inRemote('repo-key-probe.md'), false, 'the refused repo PUT committed nothing to the bare remote');
+    assert.equal((await get('/api/file?path=repo-key-probe.md')).status, 404, 'the refused repo PUT stored nothing');
+    assert.deepEqual((await (await get('/api/files')).json()).files.map(f => f.path), beforeFiles, 'the refused repo PUT leaves the snapshot unchanged');
+  }
 
   // Shaping: a space-named path is a legal file; message null falls back to the default;
   // the caller's message is flattened to one trimmed line in the commit subject.
@@ -8177,6 +8360,85 @@ exit 0
       const refuseErr = await err10(() => dash.importSource(dash.loadState(dbR), join(w10, 'miss10'), undefined, null, dbR));
       dash.setProtectedImportDirs(null);
       assert.deepEqual([refuseErr.status, refuseErr.message], [403, 'refusing a path import over the server config or database directory']);
+    }
+
+    // -- Property (ALAT-371): the one secret rule holds for generated sources over the
+    // six variants. A clean source, and one holding a multi-link data file, imports
+    // fully with every file round-tripping. A poisoned source refuses with a 403 that
+    // stores nothing, and no refusal ever echoes a secret value. The import is async,
+    // so forAll generates the samples and the loop below runs each one with forAll's
+    // failure shape.
+    {
+      const propKey = 'alat371-prop-key-8f4c2a6e9b1d7f3a5c0e8d2b4a6f8c0e';
+      const propToken = 'alat371-prop-token-2d8b4f6a0c9e3a7b1d5f8c2e4b6a0d9f';
+      const propConf = join(tmp, 'prop371-config.json');
+      const propDb = join(tmp, 'prop371-state.db');
+      writeFileSync(propConf, `${propKey}\n`);
+      writeFileSync(propDb, 'snapshot db bytes\n');
+      dash.setProtectedImportFiles([propConf, propDb]);
+      dash.setProtectedImportSecret(propKey);
+      const propVariants = ['clean', 'clean-link', 'key', 'token', 'config-link', 'db-link'];
+      const propNames = ['one.md', 'two.txt', 'three.md'];
+      const propBodies = ['benign one body\n', 'benign two body\n', 'benign three body\n'];
+      const propRoot = mkdtempSync(join(tmp, 'prop371-src-'));
+      const propSeed = process.env.PROP_RUNS === undefined ? 42 : Date.now() >>> 0;
+      const samples = [];
+      forAll(rand => ({
+        variant: propVariants[Math.floor(rand() * propVariants.length)],
+        picked: propNames.map((name, i) => [name, propBodies[i], i === 0 || rand() < 0.5]),
+      }), sample => { samples.push(sample); });
+      let propRun = 0;
+      const propSeen = new Set();
+      try {
+        for (let i = 0; i < samples.length; i++) {
+          const { variant, picked } = samples[i];
+          try {
+            const run = propRun++;
+            const dir = join(propRoot, `r${run}`);
+            mkdirSync(dir, { recursive: true });
+            const files = picked.filter(([, , keep]) => keep);
+            assert.ok(files.length >= 1, 'the generator keeps at least one file');
+            for (const [name, body] of files) writeFileSync(join(dir, name), body);
+            if (variant === 'clean-link') linkSync(join(dir, files[0][0]), join(propRoot, `twin-${run}`));
+            if (variant === 'key') writeFileSync(join(dir, 'poison.md'), `${propKey}\n`);
+            if (variant === 'token') writeFileSync(join(dir, 'poison.md'), `${propToken}\n`);
+            if (variant === 'config-link') linkSync(propConf, join(dir, 'poison.json'));
+            if (variant === 'db-link') linkSync(propDb, join(dir, 'poison.json'));
+            propSeen.add(variant);
+            const db = new DatabaseSync(':memory:');
+            try {
+              db.exec('CREATE TABLE state (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL); CREATE TABLE files (path TEXT PRIMARY KEY, content BLOB NOT NULL); CREATE TABLE exec_index (id INTEGER PRIMARY KEY CHECK (id = 1), paths TEXT NOT NULL)');
+              if (variant === 'clean' || variant === 'clean-link') {
+                const st = await dash.importSource(dash.loadState(db), dir, 'path', propToken, db);
+                assert.equal(st.source.kind, 'path', `${variant}: a clean source imports`);
+                const stored = dash.listStoredFiles(db).map(r => ({ ...r }));
+                assert.deepEqual(stored.map(f => f.path), files.map(([name]) => name).sort(), `${variant}: the import stores every generated file: ${JSON.stringify(stored)}`);
+                for (const [name, body] of files) {
+                  const row = dash.readStoredFile(db, name);
+                  assert.equal(row.content, body, `${variant}: ${name} round-trips through the snapshot`);
+                  assert.equal(row.bytes, Buffer.byteLength(body), `${variant}: ${name} keeps its byte count`);
+                }
+              } else {
+                const err = await err10(() => dash.importSource(dash.loadState(db), dir, 'path', propToken, db));
+                assert.equal(err.status, 403, `${variant}: a poisoned source refuses with 403: ${err.message}`);
+                const stem = variant === 'config-link' || variant === 'db-link'
+                  ? 'refusing a source file that is the server config or database file: '
+                  : `refusing a source file that contains the server's own API key or token: `;
+                assert.ok(err.message.startsWith(stem), `${variant}: the refusal names its check: ${err.message}`);
+                assert.ok(!err.message.includes(propKey) && !err.message.includes(propToken), `${variant}: the refusal never echoes a secret value: ${err.message}`);
+                assert.deepEqual(dash.listStoredFiles(db).map(r => ({ ...r })), [], `${variant}: the refused walk stores nothing`);
+              }
+            } finally { db.close(); }
+            if (variant === 'clean-link') rmSync(join(propRoot, `twin-${run}`), { force: true });
+          } catch (err) {
+            throw new Error(`property failed: seed=${propSeed} run=${i} input=${JSON.stringify(samples[i])}: ${/** @type {Error} */ (err).message}`);
+          }
+        }
+      } finally {
+        dash.setProtectedImportFiles(null);
+        dash.setProtectedImportSecret(null);
+      }
+      assert.deepEqual([...propSeen].sort(), [...propVariants].sort(), 'the generated runs cover every variant');
     }
 
     // -- computeChanges: rules/skills/plugins/extensions/user/projects deltas.

@@ -844,13 +844,13 @@ function setProtectedImportDirs(dirs) {
 // realpath containment passes (the link's own path sits inside the source) and the read
 // would store the linked bytes. The walk reads each identity (dev+ino) from disk right
 // before the walk, never cached from boot, because saveConfig renames a fresh config
-// over the old file on every save. Identity alone cannot close the class: a link planted
-// before a save keeps the old inode, which the set no longer names, and the -wal/-shm
-// sidecars never ride the set. The walk therefore also refuses any regular file with
-// more than one hard link (git stores no hard links, so a multi-link source file is a
-// plant, not checkout content), and any file whose bytes hold the server's API key: the
-// save's rename also drops the old inode's link count, so the link-count check cannot
-// catch the planted link, but its bytes still carry the key.
+// over the old file on every save. The set names the -wal and -shm sidecars of the
+// database too: they hold database pages, and a link to one would store them. Identity
+// alone cannot close every shape: a link planted before a save keeps the old inode,
+// which the set no longer names, and its bytes still show the config that inode held.
+// The secret match below refuses those bytes, and a copy or a rename of the config
+// with them. The walk refuses no file for its link count alone: a multi-link source
+// file can be ordinary content (a tree copied with `cp -al`).
 /** @type {string[] | null} */
 let protectedImportFiles = null;
 /** @param {string[] | null} files @returns {void} */
@@ -858,17 +858,35 @@ function setProtectedImportFiles(files) {
   protectedImportFiles = files;
 }
 
-// The server's own API key rides the op like the files do: the walk refuses any source
-// file whose bytes hold it, which covers the config under a name that identity and the
-// link count cannot match — a link planted before a save, a copy or a rename (see the
-// walk's secret check). The stored GitHub token rides every op already as token, and the
-// walk matches it too: bytes captured before a key rotation hold the old key, which no
-// needle names any more, while the token stays live. null disables the key check.
+// The server's own API key rides the op like the files do; the shared
+// refuseProtectedSecret rule above applies it. The stored GitHub token rides every op
+// already as token, and the rule matches it too: bytes captured before a key rotation
+// hold the previous key, which no needle names any more, while the token stays live.
+// null disables the key check.
 /** @type {string | null} */
 let protectedImportSecret = null;
 /** @param {string | null} secret @returns {void} */
 function setProtectedImportSecret(secret) {
   protectedImportSecret = secret;
+}
+
+// Minimum length of a value the secret match takes for a real credential: below it the
+// byte match fires on ordinary prose (GH_TOKEN=dummy matches "a dummy file"), so a
+// shorter value never refuses a source. The README names the floor.
+const MIN_SECRET_LENGTH = 20;
+/**
+ * The one secret rule the import walk and the write path share: refuse when the bytes
+ * hold the server's API key or its stored token, and only when the value is long
+ * enough to be a real credential (MIN_SECRET_LENGTH). rel names the file in the
+ * message; the message never carries the secret itself.
+ * @param {string} rel @param {Buffer} content @param {string | undefined} token @returns {void}
+ */
+function refuseProtectedSecret(rel, content, token) {
+  const secret = protectedImportSecret;
+  if ((!!secret && secret.length >= MIN_SECRET_LENGTH && content.includes(secret)) ||
+      (!!token && token.length >= MIN_SECRET_LENGTH && content.includes(token))) {
+    throw Object.assign(new Error(`refusing a source file that contains the server's own API key or token: ${rel}`), { status: 403 });
+  }
 }
 
 // resolvedIn: an already-resolved { dir, temp, source } to import directly (the editor's
@@ -959,32 +977,20 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null) {
           if (!fileReal.startsWith(walkRoot + sep)) throw Object.assign(new Error(`snapshot path escapes the checked source: ${rel}`), { status: 400 });
           if (entry.isDirectory()) walk(file, rel);
           else if (entry.isFile()) {
-            // A hard link to the config or database file realpaths to its own path inside
-            // walkRoot, so the containment check above passes for it. Identity catches a
-            // link planted after the last save; saveConfig renames a fresh config over the
-            // old file on every save, so a link planted before a save keeps an inode this
-            // set no longer names, and the -wal/-shm sidecars are never in the set at all.
-            // Git stores no hard links, so any regular file here with more than one link
-            // is a plant, not checkout content (see protectedImportFiles).
+            // A hard link to the config, the database or a database sidecar realpaths to
+            // its own path inside walkRoot, so the containment check above passes for it.
+            // Identity catches a link planted after the last save; saveConfig renames a
+            // fresh config over the old file on every save, so a link planted before a
+            // save keeps an inode this set no longer names — the planted link still shows
+            // the bytes that inode holds, and the secret check below refuses them. The
+            // walk refuses no file for its link count alone: a multi-link source file can
+            // be ordinary content (see protectedImportFiles).
             const st = statSync(file);
             if (protectedFileIds !== null && protectedFileIds.some(([dev, ino]) => st.dev === dev && st.ino === ino)) {
               throw Object.assign(new Error(`refusing a source file that is the server config or database file: ${rel}`), { status: 403 });
             }
-            if (st.nlink > 1) {
-              throw Object.assign(new Error(`refusing a source file with more than one hard link: ${rel}`), { status: 403 });
-            }
-            // The save's rename also drops the old inode's link count, so the check above
-            // cannot catch a link planted before a save (ALAT-360 probe: the planted link
-            // reads nlink 1 after the save). The bytes still carry the API key, so any
-            // walked file that holds it is the config under another name — link, copy or
-            // rename — and the snapshot must never store or serve it. The stored GitHub
-            // token matches too: bytes captured before a key rotation hold the previous
-            // key, which no needle names any more, while the token stays live until the
-            // host revokes it.
             const content = readFileSync(file);
-            if ((protectedImportSecret !== null && content.includes(protectedImportSecret)) || (!!token && content.includes(token))) {
-              throw Object.assign(new Error(`refusing a source file that contains the server's own API key or token: ${rel}`), { status: 403 });
-            }
+            refuseProtectedSecret(rel, content, token);
             insert.run(rel, content);
           }
           else throw Object.assign(new Error(`snapshot path is not a regular file: ${rel}`), { status: 400 });
@@ -1312,6 +1318,10 @@ async function applyFileEdit(state, db, edit, token) {
  * @returns {Promise<EditResult>}
  */
 async function dispatchSave(state, db, ops, token) {
+  // The secret rule runs on the new content before anything is applied, committed or
+  // pushed: a refused write leaves no commit, no push and a clean checkout (ALAT-371,
+  // finding 28). DELETE ops carry no content and skip the check.
+  for (const op of ops) if (op.bytes !== null) refuseProtectedSecret(op.rel, op.bytes, token);
   return state.source.kind === 'repo'
     ? editRepoSource(state, db, state.source, ops, token)
     : editPathSource(state, db, state.source, ops, token);

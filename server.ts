@@ -194,13 +194,13 @@ if (process.platform !== 'win32') chmodSync(dbFile, 0o600)
 // by default, the snapshot database sits beside it. importSource checks the resolved
 // source against them right before its walk, in the worker (web/dashboard.mjs).
 const importGuardDirs = [dirname(CONFIG_FILE), dirname(dbFile)]
-// The two files themselves, not only their directories: a hard link to either inside a
-// source directory passes the walk's realpath containment (the link's own path sits
-// inside the source), so the walk matches these by identity (dev+ino), not by name or
-// path. The walk also refuses any regular file with more than one hard link, which
-// covers a link planted before a save (the rename gives the config a new inode) and the
-// -wal/-shm sidecars, which this set does not name.
-const importGuardFiles = [CONFIG_FILE, dbFile]
+// The two files themselves, not only their directories, plus the database's -wal and
+// -shm sidecars: a hard link to any of them inside a source directory passes the walk's
+// realpath containment (the link's own path sits inside the source), so the walk
+// matches these by identity (dev+ino), not by name or path. A link planted before a
+// save keeps the old config inode, which this set no longer names; the walk's secret
+// match refuses its bytes instead, and no file is refused for its link count alone.
+const importGuardFiles = [CONFIG_FILE, dbFile, `${dbFile}-wal`, `${dbFile}-shm`]
 // Names the protected directory a refused boot import hit: the worker's comparison
 // (web/dashboard.mjs importSource) recomputed on the main thread for the operator-facing
 // boot line. null keeps the worker's own message (a protected directory that vanished
@@ -1233,14 +1233,13 @@ if (dashState.source) {
       if (!(err && typeof err === 'object' && 'status' in err && err.status === 403)) throw err
       const offender = bootProtectedDir(source)
       const message = err instanceof Error ? err.message : String(err)
-      // Four 403 classes reach the boot import (web/dashboard.mjs): the directory
-      // containment, the hard-link identity check, the link-count check and the API-key
-      // byte match. Each gets advice that clears it: moving the config and database out
-      // does not remove a planted link or a copied file, and removing one of those does
-      // not move a directory out. bootProtectedDir is non-null only for the directory
-      // class, because the file checks run after containment passed.
+      // Three 403 classes reach the boot import (web/dashboard.mjs): the directory
+      // containment, the identity check for the config, the database and its sidecars,
+      // and the secret byte match. Each gets advice that clears it: moving the config
+      // and database out does not remove a planted link or a copied file, and removing
+      // one of those does not move a directory out. bootProtectedDir is non-null only
+      // for the directory class, because the file checks run after containment passed.
       const fileRefusal = message.startsWith('refusing a source file that is the server config or database file')
-        || message.startsWith('refusing a source file with more than one hard link')
         || message.startsWith('refusing a source file that contains the server')
       console.error(offender
         ? `refusing to start: the data source ${source} holds the protected directory ${offender}; move the config and the database out of the data directory`
