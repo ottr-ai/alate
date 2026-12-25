@@ -42,6 +42,16 @@ try {
     const pinEcho = `SkillSpector ${pin}`;
     const CLEAN = '{"issues":[],"suppressed":[],"suppressed_count":0}';
 
+    // README.md's whole-run refusal list for install-user.mjs must name every reserved
+    // snapshot root with the home dir it would land in (send-back 1, ALAT-396): a refusal
+    // the list omits is a gate a data-repo author never sees. user/alate and user/ottr
+    // both belong there.
+    const readmeInstallRow = readFileSync(fileURLToPath(new URL('./README.md', import.meta.url)), 'utf8')
+      .split('\n').find(line => line.startsWith('| `install-user.mjs` |'));
+    assert.ok(readmeInstallRow, 'README.md must have an install-user.mjs row');
+    assert.ok(readmeInstallRow.includes('`user/alate`') && readmeInstallRow.includes('~/.alate'), 'README.md must list the user/alate whole-run refusal');
+    assert.ok(readmeInstallRow.includes('`user/ottr`') && readmeInstallRow.includes('~/.ottr'), 'README.md must list the user/ottr whole-run refusal');
+
     const skillMd = name => `---\nname: ${name}\ndescription: Test skill.\n---\nBody\n`;
     const report = (issues = [], suppressed = [], extra = {}) => JSON.stringify({ issues, suppressed, suppressed_count: suppressed.length, ...extra });
     // The gate's finding key, written from the spec formula; the fixture bytes are plain LF
