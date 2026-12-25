@@ -12174,6 +12174,64 @@ exit 0
     }
   }
 
+  // ---- Guard ops fail closed (ALAT-411): every guarded op carries the whole guard
+  // context (lib/server-worker.mjs applyGuards), and the setters refuse undefined, so
+  // an op that leaves a value out errors instead of silently disabling a guard. ----
+  {
+    const dash411 = await import('./web/dashboard.mjs?alat411');
+    const worker411 = await import('./lib/server-worker.mjs?alat411');
+    const guardDir = mkdtempSync(join(tmpdir(), 'alat411-guard-'));
+    const guardDb = join(guardDir, 'guard.db');
+    try {
+      // Each of the five guard setters throws on undefined (the fail-open class) and
+      // still takes an explicit null, the disable value.
+      for (const [name, fn] of Object.entries({
+        setCountTokenHost: dash411.setCountTokenHost,
+        setTrustedPathSource: dash411.setTrustedPathSource,
+        setProtectedImportDirs: dash411.setProtectedImportDirs,
+        setProtectedImportFiles: dash411.setProtectedImportFiles,
+        setProtectedImportSecret: dash411.setProtectedImportSecret,
+      })) {
+        assert.throws(() => fn(undefined), { name: 'TypeError', message: new RegExp(`^${name}: `) }, `${name} refuses an undefined guard value`);
+        fn(null);
+      }
+      // The worker op path: an op whose guard leaves out secret must reject with the
+      // setter's error, never run the import with the key check disabled.
+      await assert.rejects(
+        worker411.runImport({ dbFile: guardDb, state: {}, spec: 'unused', kind: undefined, token: undefined, guard: { tokenHost: null, trustedDir: null, protectedDirs: null, protectedFiles: null } }),
+        /setProtectedImportSecret: undefined fails open/,
+        'an op whose guard leaves out secret fails closed',
+      );
+      // A caller that awaited one op must still be able to exit: the reply port re-refs
+      // past the spawn-time unref (the persistent listeners), so callWorker refs it per
+      // op and unrefs it once no op is in flight. Without that, the first reply holds
+      // the loop forever and this child hangs to the spawnSync timeout instead of
+      // exiting by itself after printing the rejection.
+      const clientPath = pathToFileURL(resolve(dirname(fileURLToPath(import.meta.url)), 'lib/server-worker.mjs')).href;
+      const childScript = join(guardDir, 'guard-child.mjs');
+      writeFileSync(childScript, [
+        "import { mkdtempSync, rmSync } from 'node:fs';",
+        "import { tmpdir } from 'node:os';",
+        "import { join } from 'node:path';",
+        `const worker = await import(${JSON.stringify(clientPath)});`,
+        "const dir = mkdtempSync(join(tmpdir(), 'alat411-child-'));",
+        'try {',
+        `  await worker.runImport({ dbFile: join(dir, 'guard.db'), state: {}, spec: 'unused', kind: undefined, token: undefined, guard: { tokenHost: null, trustedDir: null, protectedDirs: null, protectedFiles: null } });`,
+        "  console.log('CHILD-RESOLVED-UNEXPECTED');",
+        "} catch (err) {",
+        "  console.log('CHILD-REJECTED:', err.message);",
+        '}',
+        'rmSync(dir, { recursive: true, force: true });',
+        "// no explicit exit: the process must drain once no op is in flight",
+      ].join('\n'));
+      const child = spawnSync(process.execPath, [childScript], { timeout: 30_000, encoding: 'utf8' });
+      assert.equal(child.status, 0, `the guard child exits by itself: status ${child.status} signal ${child.signal} stdout ${child.stdout?.slice(0, 200)} stderr ${child.stderr?.slice(0, 200)}`);
+      assert.match(child.stdout, /CHILD-REJECTED: setProtectedImportSecret/);
+    } finally {
+      rmSync(guardDir, { recursive: true, force: true });
+    }
+  }
+
   // ---- Worker-thread isolation (OTTR-807): imports, provision snapshots and their
   // cleanup run in lib/server-worker.mjs, so GET /health keeps answering while they run. ----
   // Endpoint stubs that refuse fast, so the boot-time update check never leaves loopback

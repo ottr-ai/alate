@@ -201,6 +201,13 @@ const importGuardDirs = [dirname(CONFIG_FILE), dirname(dbFile)]
 // save keeps the old config inode, which this set no longer names; the walk's secret
 // match refuses its bytes instead, and no file is refused for its link count alone.
 const importGuardFiles = [CONFIG_FILE, dbFile, `${dbFile}-wal`, `${dbFile}-shm`]
+// One guard context per dashboard op (lib/server-worker.mjs applyGuards): every import
+// or write op carries the same five values as one object, so a dropped value throws in
+// the worker instead of silently disabling a guard.
+interface GuardContext { tokenHost: string | null; trustedDir: string | null; protectedDirs: string[]; protectedFiles: string[]; secret: string | null }
+function guardContext(): GuardContext {
+  return { tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey }
+}
 // Names the protected directory a refused boot import hit: the worker's comparison
 // (web/dashboard.mjs importSource) recomputed on the main thread for the operator-facing
 // boot line. null keeps the worker's own message (a protected directory that vanished
@@ -804,7 +811,7 @@ async function selectSource(spec: string, kind?: string, token = dashToken(), fr
       // would answer 409 until restart.
       if (running) throw Object.assign(new Error('provision already running'), { status: 409 })
       importing = true
-      const next = await runImport({ dbFile, state: dashState, spec, kind, token, tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey, keyed })
+      const next = await runImport({ dbFile, state: dashState, spec, kind, token, guard: guardContext(), keyed })
       const changed = dashState.source?.spec !== next.source.spec || dashState.source?.kind !== next.source.kind
       const newCommit = next.source.kind === 'repo' && !!next.source.importedSha && next.source.importedSha !== dashState.source?.importedSha
       dashState = next
@@ -1124,7 +1131,7 @@ async function fileEdit(req: FastifyRequest, reply: FastifyReply, del: boolean) 
   }
   const body = (req.body ?? {}) as FileEditBody
   return queuedDashboardWrite(reply, async () => {
-    const res = await runEdit({ dbFile, state: dashState, edit: { ...body, delete: del }, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey, keyed: authorized(req) || cookieAuthed(req) })
+    const res = await runEdit({ dbFile, state: dashState, edit: { ...body, delete: del }, token: dashToken(), guard: guardContext(), keyed: authorized(req) || cookieAuthed(req) })
     return writeResult(res)
   })
 }
@@ -1151,7 +1158,7 @@ app.post<{ Body: BundleActionBody | undefined }>('/api/bundle', { bodyLimit: 64 
   }
   const body = (req.body ?? {}) as BundleActionBody
   return queuedDashboardWrite(reply, async () => {
-    const res = await runBundleAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey, keyed: authorized(req) || cookieAuthed(req) })
+    const res = await runBundleAction({ dbFile, state: dashState, body, token: dashToken(), known, guard: guardContext(), keyed: authorized(req) || cookieAuthed(req) })
     return writeResult(res)
   })
 })
@@ -1170,7 +1177,7 @@ app.post<{ Body: Record<string, unknown> | undefined }>('/api/entry', { bodyLimi
     plugins: new Set(inventory.user.plugins.map(p => p.name)),
   }
   const body = req.body ?? {}
-  return queuedDashboardWrite(reply, async () => writeResult(await runEntryAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey, keyed: authorized(req) || cookieAuthed(req) })))
+  return queuedDashboardWrite(reply, async () => writeResult(await runEntryAction({ dbFile, state: dashState, body, token: dashToken(), known, guard: guardContext(), keyed: authorized(req) || cookieAuthed(req) })))
 })
 
 // Dashboard settings: stored GitHub key (write-only) and auto-update opt-in. Guarded like /api/import.

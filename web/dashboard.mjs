@@ -772,8 +772,16 @@ function countApiBase(host) {
 // either. An invalid ambient host sends nothing.
 /** @type {string | null} */
 let countTokenHost = null;
-/** @param {string | null | undefined} host @returns {void} */
+// A guard setter never takes undefined: a missing value silently disables the guard
+// (refuseProtectedSecret would skip its key check) instead of clearing it. An op that
+// carries no value is a caller bug, so the setter throws; null stays the disable value.
+/** @param {string} name @param {unknown} value @returns {void} */
+function refuseUndefinedGuard(name, value) {
+  if (value === undefined) throw new TypeError(`${name}: undefined fails open; pass the guard value or null`);
+}
+/** @param {string | null} host @returns {void} */
 function setCountTokenHost(host) {
+  refuseUndefinedGuard('setCountTokenHost', host);
   countTokenHost = typeof host === 'string' && host !== '' ? host : null;
 }
 /** @param {string | undefined} token @param {string} host @param {string | null} [recorded=null] @returns {string | undefined} */
@@ -888,6 +896,7 @@ export async function remoteAhead(name, base, head, token, host, tokenHost = nul
 let protectedImportDirs = null;
 /** @param {string[] | null} dirs @returns {void} */
 function setProtectedImportDirs(dirs) {
+  refuseUndefinedGuard('setProtectedImportDirs', dirs);
   protectedImportDirs = dirs;
 }
 
@@ -907,6 +916,7 @@ function setProtectedImportDirs(dirs) {
 let protectedImportFiles = null;
 /** @param {string[] | null} files @returns {void} */
 function setProtectedImportFiles(files) {
+  refuseUndefinedGuard('setProtectedImportFiles', files);
   protectedImportFiles = files;
 }
 
@@ -919,6 +929,7 @@ function setProtectedImportFiles(files) {
 let protectedImportSecret = null;
 /** @param {string | null} secret @returns {void} */
 function setProtectedImportSecret(secret) {
+  refuseUndefinedGuard('setProtectedImportSecret', secret);
   protectedImportSecret = secret;
 }
 
@@ -1187,6 +1198,7 @@ function applyToTree(dir, rel, base, bytes) {
 let trustedSourceDir = null;
 /** @param {string | null} dir @returns {void} */
 function setTrustedPathSource(dir) {
+  refuseUndefinedGuard('setTrustedPathSource', dir);
   try { trustedSourceDir = dir === null ? null : realpathSync(dir); } catch { trustedSourceDir = null; }
 }
 /** @returns {string | null} */
