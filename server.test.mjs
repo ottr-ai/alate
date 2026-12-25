@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { forAll, isGitSegment, keepTemp } from './lib/data.mjs';
 
@@ -1441,6 +1442,35 @@ try {
           await assertCleanSnapshot(kfGet, 'after the refused hard-link import');
         } finally {
           unlinkSync(join(linked, 'server-config.json'));
+        }
+      }
+      // Containment row, relative --config (ALAT-348): the server can boot with config
+      // and database paths relative to its cwd. The worker resolves each protected
+      // directory before the climb, so a walk root above the server's cwd refuses; a
+      // climb over the lexical ancestors stops at '.' and never reaches it.
+      {
+        const relCwd = mkdtempSync(join(tmp, 'rel-cfg-'));
+        mkdirSync(join(relCwd, 'conf'), { recursive: true });
+        const relKey = 'alat348-rel-key-7f4a2c9e1b8d5a3f6c0e2d4b9a7f5c3e';
+        const relToken = 'alat348-rel-token-5d3c1b9a7e4f2c8d6a3b9c1e7f4d2a8';
+        writeFileSync(join(relCwd, 'conf', 'server-config.json'), JSON.stringify({ apiKey: relKey, token: relToken }));
+        const pRel = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', 'conf/server-config.json', '--db', 'state-rel.db', '--interval', '100000'], serverEnv, { cwd: relCwd });
+        try {
+          const relBase = await waitListen(pRel, 'relative-config server');
+          const relPost = (path, bodyObj) => fetch(new URL(path, relBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: relBase, Authorization: `Bearer ${relKey}` }, body: JSON.stringify(bodyObj) });
+          const relGet = path => fetch(new URL(path, relBase));
+          // The source rides a variable: zero-deps reads `import` plus a second quote
+          // pair on one line as a module specifier (the 2g header documents the shape).
+          const relSource = '/';
+          const res = await relPost('/api/import', importBody(relSource));
+          const text = await res.text();
+          assert.equal(res.status, 403, `a keyed import of the filesystem root refuses with a relative --config: ${res.status} ${text.slice(0, 200)}`);
+          assert.match(text, /refusing a path import over the server config or database directory/, 'the relative-config refusal names the containment check');
+          assert.ok(!text.includes(relKey), 'the relative-config refusal never echoes the apiKey value');
+          const relFiles = JSON.parse(await (await relGet('/api/files')).text()).files.map(f => f.path);
+          assert.deepEqual(relFiles, [], `the root import with a relative --config stored nothing: ${JSON.stringify(relFiles)}`);
+        } finally {
+          await stopServer(pRel);
         }
       }
       // Containment row, contains (ALAT-319 review): this server's db sits outside the
@@ -9678,6 +9708,71 @@ exec /usr/bin/git "\$@"
       dash.setProtectedImportDirs(null);
       assert.deepEqual([rootErr.status, rootErr.message], [403, 'refusing a path import over the server config or database directory']);
       assert.deepEqual(dash.listStoredFiles(dbRoot).map(r => ({ ...r })), [], 'the refused root import stores nothing');
+    }
+
+    // -- The climb resolves each protected directory first (ALAT-348): a symlinked
+    // config directory's real ancestors sit at the link target, so the climb must start
+    // at the resolved directory. The import of the target's real parent refuses; a
+    // climb over the link's lexical ancestors walks into the config directory instead.
+    {
+      const symRoot = join(w10, 'sym10');
+      const symConf = join(symRoot, 'real', 'conf');
+      mkdirSync(symConf, { recursive: true });
+      writeFileSync(join(symConf, 'server-config.json'), '{"apiKey":"alat348-sym-key-7f4a2c9e1b8d5a3f6c0e2d4b9a7f5c3e"}');
+      mkdirSync(join(symRoot, 'elsewhere'), { recursive: true });
+      symlinkSync(symConf, join(symRoot, 'elsewhere', 'link'));
+      const dbSym = mkDb10('alat10-sym.db');
+      dash.setProtectedImportDirs([join(symRoot, 'elsewhere', 'link')]);
+      let symErr = null;
+      try { symErr = await err10(() => dash.importSource(dash.loadState(dbSym), join(symRoot, 'real'), 'path', undefined, dbSym)); }
+      finally { dash.setProtectedImportDirs(null); }
+      assert.ok(symErr, 'the symlinked-config import refuses');
+      assert.deepEqual([symErr.status, symErr.message], [403, 'refusing a path import over the server config or database directory']);
+      assert.deepEqual(dash.listStoredFiles(dbSym).map(r => ({ ...r })), [], 'the symlinked-config import stores nothing');
+    }
+
+    // -- The climb compares dev+ino, not resolved spellings (ALAT-348): an injected
+    // statSync reports an unrelated directory with the protected directory's identity,
+    // the shape a case-variant path resolves to on a case-insensitive filesystem. The
+    // import of the alias refuses by identity; a realpath string compare passes it and
+    // stores the alias's files.
+    {
+      const fsCjs = createRequire(import.meta.url)('node:fs');
+      const realStatSync = fsCjs.statSync;
+      const pinConf = join(w10, 'pin10-conf');
+      const pinAlias = join(w10, 'pin10-alias');
+      mkdirSync(pinConf, { recursive: true });
+      mkdirSync(pinAlias, { recursive: true });
+      writeFileSync(join(pinConf, 'server-config.json'), '{"apiKey":"alat348-pin-key-7f4a2c9e1b8d5a3f6c0e2d4b9a7f5c3e"}');
+      writeFileSync(join(pinAlias, 'server-config.json'), '{"apiKey":"alat348-pin-key-7f4a2c9e1b8d5a3f6c0e2d4b9a7f5c3e"}');
+      const pinStat = realStatSync(pinConf);
+      fsCjs.statSync = (p, o) => (p === pinAlias ? pinStat : realStatSync(p, o));
+      syncBuiltinESMExports();
+      try {
+        const dbPin = mkDb10('alat10-pin.db');
+        dash.setProtectedImportDirs([pinConf]);
+        let pinErr = null;
+        try { pinErr = await err10(() => dash.importSource(dash.loadState(dbPin), pinAlias, 'path', undefined, dbPin)); }
+        finally { dash.setProtectedImportDirs(null); }
+        assert.ok(pinErr, 'the identity-alias import refuses');
+        assert.deepEqual([pinErr.status, pinErr.message], [403, 'refusing a path import over the server config or database directory']);
+        assert.deepEqual(dash.listStoredFiles(dbPin).map(r => ({ ...r })), [], 'the identity-alias import stores nothing');
+      } finally {
+        fsCjs.statSync = realStatSync;
+        syncBuiltinESMExports();
+      }
+    }
+
+    // -- The walk's contains test (ALAT-348): relative() semantics, so a walk root at
+    // the filesystem root reads as containment and a sibling that shares the spelling
+    // prefix does not. A revert to the walkRoot + sep prefix compare fails the first
+    // row: no real path starts with '//' at a '/' walk root.
+    {
+      assert.equal(dash.insideRoot('/', '/etc/passwd'), true, "insideRoot('/', '/etc/passwd') is containment: the prefix compare reads '//' and refuses every child");
+      assert.equal(dash.insideRoot('/', '/'), false, 'a child equal to the parent is not strictly inside');
+      assert.equal(dash.insideRoot('/a/b', '/a/b/c'), true, 'a nested child is inside');
+      assert.equal(dash.insideRoot('/a/b', '/a/bc'), false, 'a sibling sharing the spelling prefix is not inside');
+      assert.equal(dash.insideRoot('/a/b', '/a'), false, 'the parent is not inside its child');
     }
 
     // -- Property (ALAT-371): the one secret rule holds for generated sources over the

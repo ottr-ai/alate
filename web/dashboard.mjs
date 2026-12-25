@@ -1078,8 +1078,13 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null, key
     } catch { /* a vanished walk root fails the walk below */ }
     if (rootId !== null) {
       for (const dir of protectedImportDirs) {
-        try { statSync(dir); } catch { continue; }
-        for (let cur = dir; ;) {
+        // Resolve before the climb: the raw dir can sit relative to the server's cwd or
+        // reach the config directory through a symlink, and neither spelling's lexical
+        // ancestors are the directory's real ancestors. A dir that does not resolve is
+        // the skip (ALAT-319 review): nothing stored can leak through it.
+        let cur;
+        try { cur = realpathSync(dir); } catch { continue; }
+        for (;;) {
           let matched = false;
           try {
             const st = statSync(cur);
@@ -2235,4 +2240,4 @@ async function remoteHead(name, ref, token, host = '', recorded = null) {
   });
 }
 
-export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, refuseProtectedSecret, setCountTokenHost, setTokenRepo, setProtectedImportDirs, setProtectedImportFiles, setProtectedImportSecret, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline, groupAlive, killGitGroup };
+export { scanInventory, importSource, insideRoot, isGitWorkTree, isWritableDir, loadState, remoteHead, refuseProtectedSecret, setCountTokenHost, setTokenRepo, setProtectedImportDirs, setProtectedImportFiles, setProtectedImportSecret, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline, groupAlive, killGitGroup };
