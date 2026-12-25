@@ -1,8 +1,8 @@
 // Self-check for scripts/mutation-delta.mjs: node scripts/mutation-delta.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { buildMutateSpecs, matchGlob, mergeRanges, parseUnifiedDiffZero, selectFiles, worktreeDiff } from './mutation-delta.mjs';
@@ -456,7 +456,7 @@ console.log(`EVIDENCE seed=${SEED} runs=${runs} ok`);
 
 // CLI behavior: usage, unknown-ref and non-HEAD head-ref failures exit 2 before any
 // Stryker spawn, so these spawns are chain-safe. A successful full run is never spawned
-// here; the accepted two-ref form only runs through the guarded skip path below.
+// here; the throwaway-repo cases below run the whole gate with a fake Stryker bin.
 const root = fileURLToPath(new URL('..', import.meta.url)).replace(/\/+$/, '');
 const script = join(root, 'scripts', 'mutation-delta.mjs');
 let cli = spawnSync(process.execPath, [script], { cwd: root, encoding: 'utf8' });
@@ -484,26 +484,216 @@ cli = spawnSync(process.execPath, [script, 'HEAD', 'no-such-head-ref-xyz'], { cw
 assert.equal(cli.status, 2, cli.stderr);
 assert.ok(cli.stderr.includes('no-such-head-ref-xyz'), cli.stderr);
 
-// Skip path: a ref whose worktree diff touches no mutate-set file runs no Stryker and
-// exits 0 with a skip line per config. Guarded: a tree with uncommitted mutate-set
-// edits would really spawn Stryker, so the case only runs when that diff is empty
-// (true in the chain's checkout).
-const mutateSet = [...serverCfg.mutate, ...cliCfg.mutate];
-const dirtyMutated = spawnSync('git', ['-c', 'core.quotepath=off', 'diff', '-U0', '--no-color', 'HEAD', '--', ...mutateSet], { cwd: root, encoding: 'utf8' });
-if (!dirtyMutated.error && dirtyMutated.status === 0 && dirtyMutated.stdout.trim() === '') {
-  cli = spawnSync(process.execPath, [script, 'HEAD'], { cwd: root, encoding: 'utf8' });
-  assert.equal(cli.status, 0, cli.stderr);
-  assert.ok(cli.stdout.includes('server config: no changed lines in its mutate set since HEAD; skipped'), cli.stdout);
-  assert.ok(cli.stdout.includes('cli config: no changed lines in its mutate set since HEAD; skipped'), cli.stdout);
-  assert.ok(cli.stdout.includes('total wall'), cli.stdout);
-  // The two-ref form starts the selection the same way: base HEAD with head HEAD diffs
-  // the empty worktree diff, so both configs print their skip line and exit 0.
-  cli = spawnSync(process.execPath, [script, 'HEAD', 'HEAD'], { cwd: root, encoding: 'utf8' });
-  assert.equal(cli.status, 0, cli.stderr);
-  assert.ok(cli.stdout.includes('server config: no changed lines in its mutate set since HEAD; skipped'), cli.stdout);
-  assert.ok(cli.stdout.includes('cli config: no changed lines in its mutate set since HEAD; skipped'), cli.stdout);
-} else {
-  console.log('note: skipped the skip-path CLI case; the worktree diff touches mutate-set files');
+// End-to-end cases for the delta gate, each inside a throwaway git repo. mkDeltaRepo
+// copies the gate script into <repo>/scripts: the script derives its root from its own
+// file location, so the copy makes the whole gate run against the scratch repo. That is
+// what removes the old host-state gate, and no assertion below reads the real
+// checkout's git state.
+//
+// FAKE_BIN is the fake Stryker CLI source. CommonJS, because the scratch repo has no
+// package.json. It pins the Stryker facts the fix relies on: a missing incremental
+// baseline merges nothing, a present baseline re-adds every stored mutant outside the
+// current mutate scope, and the exit code fails when the score of all result mutants
+// sits below thresholds.break. The source holds no backticks and no template
+// placeholders, because it lives inside a template literal.
+const FAKE_BIN = `// Fake Stryker CLI. CommonJS, because the scratch repo has no package.json. The gate
+// spawns it with cwd at the repo root, like the real gate spawns the real CLI.
+const fs = require('node:fs');
+const path = require('node:path');
+const pathToFileURL = require('node:url').pathToFileURL;
+
+// Record the argv first: a crash later in the run still leaves this invocation on the
+// record file.
+fs.appendFileSync(process.env.FAKE_STRYKER_RECORD, JSON.stringify(process.argv.slice(2)) + '\\n');
+
+const args = process.argv.slice(2);
+
+(async () => {
+  const runAt = args.indexOf('run');
+  const rest = runAt === -1 ? args : args.slice(runAt + 1);
+  // The config file argument, when present, sits before the first flag: the real CLI
+  // parses option values after their flags, so a value token can never be the
+  // positional [configFile]. The server config passes no config argument, the cli
+  // config passes stryker.cli.config.mjs.
+  const configArg = rest.length > 0 && !rest[0].startsWith('-') ? rest[0] : null;
+  const mutateAt = args.indexOf('--mutate');
+  if (mutateAt === -1 || args[mutateAt + 1] === undefined) {
+    console.error('fake stryker: no --mutate value; refusing to guess');
+    process.exit(3);
+  }
+  const configName = configArg === null ? 'stryker.config.mjs' : configArg;
+  const config = (await import(pathToFileURL(path.join(process.cwd(), configName)))).default;
+  // The --incrementalFile flag value wins over the config value, like the real option
+  // merge (config-reader.js deepMerge puts CLI options last). The fallback to the
+  // config value is what makes scenario A red before the fix: the unfixed gate passes
+  // no flag, so the bin reads the shared stale cache.
+  const incAt = args.indexOf('--incrementalFile');
+  const baselinePath = incAt === -1 ? config.incrementalFile : args[incAt + 1];
+
+  // The in-scope mutant list: one Killed mutant per range, at the range start line.
+  const mutants = [];
+  for (const spec of args[mutateAt + 1].split(',')) {
+    const colon = spec.lastIndexOf(':');
+    const dash = spec.indexOf('-', colon + 1);
+    mutants.push({
+      file: spec.slice(0, colon),
+      start: Number(spec.slice(colon + 1, dash)),
+      end: Number(spec.slice(dash + 1)),
+      status: 'Killed',
+    });
+  }
+
+  // Emulate the real incremental differ: it re-adds every stored mutant outside the
+  // current mutate scope (node_modules/@stryker-mutator/core/dist/src/mutants/
+  // incremental-differ.js lines 132-158, "Make sure that old mutants that didn't run
+  // this time around aren't forgotten"). A stale shared cache therefore drags the
+  // score with out-of-scope survivors. A missing baseline file merges nothing, like
+  // MutantTestPlanner.incrementalDiff without a read incremental report.
+  if (baselinePath !== undefined && fs.existsSync(baselinePath)) {
+    const baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
+    for (const [file, data] of Object.entries(baseline.files || {})) {
+      for (const stored of (data.mutants || [])) {
+        const line = stored.location.start.line;
+        const inScope = mutants.some(m => m.file === file && line >= m.start && line <= m.end);
+        if (!inScope) {
+          mutants.push({ file, start: line, end: line, status: stored.status });
+        }
+      }
+    }
+  }
+
+  // The real exit rule: fail when the score of all result mutants sits below
+  // thresholds.break.
+  const killed = mutants.filter(m => m.status === 'Killed').length;
+  const score = 100 * killed / mutants.length;
+  process.exit(score < config.thresholds.break ? 1 : 0);
+})().catch(error => {
+  console.error('fake stryker failed: ' + (error instanceof Error ? error.message : String(error)));
+  process.exit(3);
+});
+`;
+
+// mkDeltaRepo builds the throwaway repo that both end-to-end cases run in. It copies
+// the gate script into <repo>/scripts and writes a fake CommonJS Stryker bin at the
+// exact bin path the gate spawns, two minimal configs in the shape of the real ones,
+// the tracked fixtures, and one init commit. Seeding of stale incremental caches stays
+// in the scenarios. The helper never deletes the repo; each scenario cleans up in a
+// finally, so a failed assert cannot leak a temp dir.
+const mkDeltaRepo = () => {
+  const repo = mkdtempSync(join(tmpdir(), 'alat-delta-repo-'));
+  const recordFile = join(repo, 'fake-stryker-record.jsonl');
+  mkdirSync(join(repo, 'scripts'), { recursive: true });
+  // The gate script imports only node: builtins, so the copy runs standalone.
+  copyFileSync(script, join(repo, 'scripts', 'mutation-delta.mjs'));
+  mkdirSync(join(repo, 'node_modules', '@stryker-mutator', 'core', 'bin'), { recursive: true });
+  writeFileSync(join(repo, 'node_modules', '@stryker-mutator', 'core', 'bin', 'stryker.js'), FAKE_BIN);
+  writeFileSync(join(repo, 'stryker.config.mjs'), "export default { mutate: ['server.ts'], incremental: true, incrementalFile: 'stryker-incremental.json', thresholds: { break: 90 } };\n");
+  writeFileSync(join(repo, 'stryker.cli.config.mjs'), "export default { mutate: ['lib/extra.mjs'], incremental: true, incrementalFile: 'stryker-incremental-cli.json', thresholds: { break: 76 } };\n");
+  const numbered = length => Array.from({ length }, (_, i) => `// line ${i + 1}`).join('\n') + '\n';
+  writeFileSync(join(repo, 'server.ts'), numbered(60));
+  mkdirSync(join(repo, 'lib'));
+  writeFileSync(join(repo, 'lib', 'extra.mjs'), numbered(60));
+  writeFileSync(join(repo, 'README.md'), '# scratch repo\n');
+  const git = (...args) => spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+  git('init', '-q');
+  git('config', 'user.email', 'gate@example.com');
+  git('config', 'user.name', 'delta gate');
+  git('add', '-A');
+  git('commit', '-qm', 'init');
+  // Every gate spawn carries the record path, so the fake bin can append its argv.
+  const runGate = gateArgs => spawnSync(process.execPath, [join(repo, 'scripts', 'mutation-delta.mjs'), ...gateArgs], { cwd: repo, encoding: 'utf8', env: { ...process.env, FAKE_STRYKER_RECORD: recordFile } });
+  return { repo, recordFile, git, runGate };
+};
+
+// Scenario A, the acceptance pin: both shared incremental caches hold a seeded survivor
+// at line 50, outside the changed line, and the worktree change is fully killed, so the
+// fake bin reports every in-scope mutant as Killed. The delta run must exit 0: with the
+// fix, each Stryker invocation gets a fresh --incrementalFile under the temp dir, so
+// the seed survivor never re-enters the result and the score stays the changed lines'
+// score. Before the fix, the gate passed no --incrementalFile, the fake bin fell back
+// to the config's shared cache, the differ emulation re-added the seed survivor, and
+// the score dropped below the config's break threshold, so the same run exited 1.
+{
+  const { repo, recordFile, runGate } = mkDeltaRepo();
+  const seedServer = join(repo, 'stryker-incremental.json');
+  const seedCli = join(repo, 'stryker-incremental-cli.json');
+  try {
+    // Seed both stale shared caches after the init commit: untracked files never enter
+    // git diff HEAD, so the seed cannot change the computed ranges.
+    writeFileSync(seedServer, JSON.stringify({
+      files: {
+        'server.ts': {
+          mutants: [{ id: 'seed-server', status: 'Survived', location: { start: { line: 50, column: 1 }, end: { line: 50, column: 2 } } }],
+        },
+      },
+    }));
+    writeFileSync(seedCli, JSON.stringify({
+      files: {
+        'lib/extra.mjs': {
+          mutants: [{ id: 'seed-cli', status: 'Survived', location: { start: { line: 50, column: 1 }, end: { line: 50, column: 2 } } }],
+        },
+      },
+    }));
+    const seedServerBefore = readFileSync(seedServer, 'utf8');
+    const seedCliBefore = readFileSync(seedCli, 'utf8');
+    // Uncommitted worktree edits: line 2 of each mutate-set file, one replaced line
+    // each, so the computed range per file is exactly 2-2.
+    for (const [file, replacement] of [[join(repo, 'server.ts'), '// line 2 edited'], [join(repo, 'lib', 'extra.mjs'), '// line 2 edited too']]) {
+      const lines = readFileSync(file, 'utf8').split('\n');
+      lines[1] = replacement;
+      writeFileSync(file, lines.join('\n'));
+    }
+    const run = runGate(['HEAD']);
+    assert.equal(run.status, 0, `delta run failed\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
+    assert.ok(run.stdout.includes('server config: exit 0'), run.stdout);
+    assert.ok(run.stdout.includes('cli config: exit 0'), run.stdout);
+
+    const record = readFileSync(recordFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(record.length, 2, `expected 2 recorded invocations, got ${record.length}: ${JSON.stringify(record)}`);
+    const flagValue = (argv, flag) => {
+      const at = argv.indexOf(flag);
+      assert.notEqual(at, -1, `missing ${flag} in ${JSON.stringify(argv)}`);
+      return argv[at + 1];
+    };
+    // Pin the computed ranges: the server config sees only server.ts line 2, the cli
+    // config only lib/extra.mjs line 2.
+    assert.equal(flagValue(record[0], '--mutate'), 'server.ts:2-2', JSON.stringify(record[0]));
+    assert.equal(flagValue(record[1], '--mutate'), 'lib/extra.mjs:2-2', JSON.stringify(record[1]));
+    const serverInc = flagValue(record[0], '--incrementalFile');
+    const cliInc = flagValue(record[1], '--incrementalFile');
+    assert.notEqual(serverInc, cliInc, 'both configs shared one incremental file');
+    for (const [label, inc] of [['server', serverInc], ['cli', cliInc]]) {
+      assert.ok(isAbsolute(inc), `${label} incremental file is not absolute: ${inc}`);
+      assert.ok(inc.startsWith(tmpdir()), `${label} incremental file is not under the temp dir: ${inc}`);
+      assert.ok(!inc.startsWith(repo), `${label} incremental file sits inside the repo: ${inc}`);
+      assert.equal(existsSync(inc), false, `${label} incremental file survived the run: ${inc}`);
+    }
+    // The fresh incremental files carry the run reports, so the shared caches must be
+    // byte-identical before and after the run.
+    assert.equal(readFileSync(seedServer, 'utf8'), seedServerBefore, 'the shared server incremental cache changed');
+    assert.equal(readFileSync(seedCli, 'utf8'), seedCliBefore, 'the shared cli incremental cache changed');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+// Scenario B, the skip path through the throwaway repo: the worktree change touches
+// only README.md, and no config selects README.md, so both configs print their skip
+// line, the gate exits 0, and no Stryker spawn happens. The old version of this case
+// read the real checkout's diff and skipped itself on a dirty tree; the scratch repo
+// makes the case unconditional.
+{
+  const { repo, recordFile, runGate } = mkDeltaRepo();
+  try {
+    writeFileSync(join(repo, 'README.md'), '# scratch repo\n\nEdited, but no mutate-set file changed.\n');
+    const run = runGate(['HEAD']);
+    assert.equal(run.status, 0, `delta run failed\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
+    assert.ok(run.stdout.includes('server config: no changed lines in its mutate set since HEAD; skipped'), run.stdout);
+    assert.ok(run.stdout.includes('cli config: no changed lines in its mutate set since HEAD; skipped'), run.stdout);
+    assert.equal(existsSync(recordFile), false, 'the fake Stryker bin ran although no mutate-set file changed');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 }
 
 console.log('mutation-delta.test.mjs passed');

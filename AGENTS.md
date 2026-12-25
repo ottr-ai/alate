@@ -99,7 +99,10 @@ works for a dry run).
   runs the second config even when the first failed, so one run collects the findings of both halves. A
   config whose mutate set holds no changed line since the ref is skipped with a printed notice. A run
   fails when the changed lines' mutation score sits below that config's break threshold: that failure is
-  the finding. A delta run shares the configs' incremental files.
+  the finding. A delta run passes a fresh `--incrementalFile` in a temporary
+  directory and deletes that directory after the run. A prior full run's incremental
+  file then cannot add mutants outside the changed lines into the result, so the
+  score stays the changed lines' score.
   Measured wall time, proof range `ae2a7ac` (server.ts +41/-14, 70 mutants; the CLI config had no
   changed lines in its mutate set and skips in that case): the 2026-12-24 proof run spent 4m14s on the
   dry run and tested 46 of 70 mutants in the next 13.8 minutes (11 survived at that cut), then hit the

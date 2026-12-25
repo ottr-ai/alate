@@ -13,11 +13,18 @@
 // comma-split range patterns for the same file, so every spec repeats the exact
 // repo-relative path per range. Stryker never errors pre-dry-run on an empty mutate
 // list, so a config whose selected intersection is empty is skipped here instead.
+//
+// Each delta run passes a fresh --incrementalFile in a temporary directory that the loop
+// deletes after the run. A prior full run's cache would merge mutants outside the changed
+// ranges into the result (the incremental differ re-adds old out-of-scope mutants), so the
+// score would stop being the changed lines' score. The fresh file also keeps the shared
+// caches untouched, because Stryker writes the delta report to the fresh path.
 // Both configs always run, even after a failure: a release review collects findings
 // from both halves — this deliberately differs from the && chain in test:mutation.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -347,13 +354,19 @@ export const main = async () => {
       for (const [path, ranges] of selected) {
         console.log(`[mutation-delta] ${name} config: ${path}: ${ranges.map(([start, end]) => `${start}-${end}`).join(', ')}`);
       }
-      const start = Date.now();
-      const run = spawnSync(process.execPath, [bin, 'run', ...(configArg === null ? [] : [configArg]), '--mutate', specs], {
-        cwd: root,
-        stdio: 'inherit',
-      });
-      console.log(`[mutation-delta] ${name} config: exit ${run.status ?? 1}, wall ${formatWall(Date.now() - start)}`);
-      if ((run.status ?? 1) !== 0) failed = true;
+      const deltaTmp = mkdtempSync(join(tmpdir(), 'alate-mutation-delta-'));
+      const incrementalFile = join(deltaTmp, `${name}-stryker-incremental.json`);
+      try {
+        const start = Date.now();
+        const run = spawnSync(process.execPath, [bin, 'run', ...(configArg === null ? [] : [configArg]), '--incrementalFile', incrementalFile, '--mutate', specs], {
+          cwd: root,
+          stdio: 'inherit',
+        });
+        console.log(`[mutation-delta] ${name} config: exit ${run.status ?? 1}, wall ${formatWall(Date.now() - start)}`);
+        if ((run.status ?? 1) !== 0) failed = true;
+      } finally {
+        rmSync(deltaTmp, { recursive: true, force: true });
+      }
     }
     console.log(`[mutation-delta] total wall ${formatWall(Date.now() - totalStart)}`);
     process.exitCode = failed ? 1 : 0;
