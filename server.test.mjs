@@ -14108,6 +14108,45 @@ exit 0
     }
   }
 
+  // ALAT-365: a worker crash must not let the dead worker's late exit event reject the
+  // next op. ALATE_TEST_WORKER_CRASH_DIR makes one cleanup kill its worker thread
+  // mid-op; the client must rebuild the worker and the second op must settle from the
+  // rebuilt worker's reply. On the a7dbbde client the crashed thread's exit event lands
+  // after the rebuild and rejects the second op with "worker exited before replying".
+  // The probe runs as a child: a healthy unref'd worker holds its MessagePort ref and
+  // would hang this process at the drain.
+  {
+    const probe365 = join(tmp, 'alat365-crash-probe.mjs');
+    writeFileSync(probe365, `// ALAT-365 probe: crash the worker, then run a second op on the rebuilt worker.
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const { runCleanup } = await import(pathToFileURL(process.argv[2]));
+
+const tmp = mkdtempSync(join(tmpdir(), 'alat365-probe-'));
+const crashDir = join(tmp, 'victim');
+mkdirSync(crashDir, { recursive: true });
+const liveDir = join(tmp, 'live');
+mkdirSync(liveDir, { recursive: true });
+writeFileSync(join(liveDir, 'note.md'), 'the rebuilt worker removes this dir\\n');
+process.env.ALATE_TEST_WORKER_CRASH_DIR = crashDir;
+const crashed = runCleanup(crashDir);
+await assert.rejects(crashed, /worker crash seam/, 'the crash seam rejects the op it held');
+const rebuilt = runCleanup(liveDir);
+await rebuilt;
+assert.equal(existsSync(liveDir), false, 'the second op ran on the rebuilt worker');
+rmSync(tmp, { recursive: true, force: true });
+console.log('ALAT365-PROBE: PASS');
+process.exit(0);
+`);
+    const res365 = spawnSync(process.execPath, [probe365, join(repoRoot, 'lib/server-worker.mjs')], { timeout: 120_000, encoding: 'utf8' });
+    assert.equal(res365.status, 0, `the second op must resolve on the rebuilt worker: exit ${res365.status} signal ${res365.signal}\nstdout: ${res365.stdout || ''}\nstderr: ${(res365.stderr || '').slice(-400)}`);
+    assert.ok((res365.stdout || '').includes('ALAT365-PROBE: PASS'), 'the probe settled both ops and reported PASS');
+  }
+
   // Windows cannot deliver a cooperative signal: node's signal argument there is a
   // force-terminate that runs no handler (child_process.d.ts), so the fixture's win32
   // branch must route every teardown stage to the handler-free tree kill. The platform
