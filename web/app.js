@@ -411,20 +411,32 @@ const KINDS = [
 const arrayOf = (v) => (Array.isArray(v) ? v : []);
 
 // Every bundle action rides the file editor's save path, so the answer carries
-// the editor's result shape. On success the note becomes the one-shot flash and
-// the overview re-renders from the new state; on failure the message lands in
-// the section's status line. There is no confirm() step: every action is one
-// git commit and reversible (specs/bundles.md, Editing section).
+// the editor's result shape. On success the note lands in the action's section
+// status line (alert-styled when the push failed) and the overview re-renders
+// from the new state; on failure the message lands in the section's status
+// line. There is no confirm() step: every action is one git commit and
+// reversible (specs/bundles.md, Editing section).
 const apiBundle = (body) => api('POST', '/api/bundle', body);
+
+// Where each action's result note lands. render() rebuilds the sheet, so the note is
+// written after it to the fresh element, found by its data-note-slot marker. The two
+// actions whose own section disappears with the re-render (create turns the tree form
+// into board rows, turn-on replaces the turn-on section with the board) share the
+// Bundles section's status line.
+const NOTE_SLOT = { create: 'bundles', 'turn-on': 'bundles', assign: 'projects', unassign: 'projects', add: 'shelf' };
 
 async function runBundleAction(body, btn, status) {
   if (status) { status.className = 'status'; status.textContent = 'Committing and pushing…'; }
   if (btn) btn.disabled = true;
+  const route = location.hash;
   try {
     const res = await apiBundle(body);
     await afterWrite(res);
-    flash = pushNote(res);
+    const note = pushNote(res);
+    if (location.hash !== route) { flash = note; render(); return; } // the visitor moved; the fresh view shows the note
     render();
+    const line = $('galley').querySelector('[data-note-slot="' + NOTE_SLOT[body.action] + '"]');
+    if (line) { line.className = 'status' + (res.pushed ? '' : ' alert'); line.textContent = note; }
   } catch (e) {
     if (status) { status.className = 'status error'; status.textContent = e.message; }
     if (btn) btn.disabled = false;
@@ -567,7 +579,7 @@ function overviewView() {
       : h('p', { class: 'note', text: 'No plugins in this data repo.' })));
 
 
-  const projectsStatus = h('p', { class: 'status', role: 'alert' });
+  const projectsStatus = h('p', { class: 'status', role: 'alert', 'data-note-slot': 'projects' });
   const projectBlocks = projects.named.map((p) => {
     const entries = Array.isArray(p.entries) ? p.entries : [];
     const drift = entries.filter((e) => DRIFT.has(e.status)).length;
@@ -626,12 +638,14 @@ function overviewView() {
   // Without bundles content the section shows the turn-on note, the confirm step, and its
   // button instead (specs/bundles.md, "Turn on bundles" and Display).
   if (bundles.length) {
+    const bundlesStatus = h('p', { class: 'status', role: 'alert', 'data-note-slot': 'bundles' });
     sheet.append(part('Bundles', String(bundles.length),
-      h('ul', { class: 'kind-list bundle-list' }, bundles.map((b) => bundleLine(b, projects.named)))));
+      h('ul', { class: 'kind-list bundle-list' }, bundles.map((b) => bundleLine(b, projects.named))),
+      bundlesStatus));
 
     // Not in any bundle (the shelf): every skill and plugin whose shelf flag is set, each
     // with a picker that adds it to the chosen bundle. With none the section says so.
-    const shelfStatus = h('p', { class: 'status', role: 'alert' });
+    const shelfStatus = h('p', { class: 'status', role: 'alert', 'data-note-slot': 'shelf' });
     const names = bundles.map((b) => (b && b.name ? String(b.name) : '')).filter(Boolean);
     const shelfItems = [
       ...arrayOf(user.skills).filter((s) => s && s.shelf).map((s) => ({ name: String(s.name ?? ''), kind: 'skill' })),

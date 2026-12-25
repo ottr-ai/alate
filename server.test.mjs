@@ -10124,6 +10124,9 @@ exit 0
   // the confirm step, and its button (specs/bundles.md "Turn on bundles", ALAT-192).
   {
     const ids180 = new Map();
+    // Elements the stub cannot place as real siblings (form.after(summary)): the test
+    // picks them out of this registry instead of a position in the tree.
+    const spawned180 = [];
     const globals180 = ['document', 'window', 'Node', 'navigator', 'matchMedia', 'localStorage', 'location', 'setInterval', 'fetch'];
     const saved180 = Object.fromEntries(globals180.map((g) => [g, Object.getOwnPropertyDescriptor(globalThis, g)]));
     class StubNode180 {}
@@ -10166,9 +10169,25 @@ exit 0
       // Listeners are recorded per type; fire() invokes them, so the test drives the real handlers.
       addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
       fire(type, ev) { for (const fn of this.listeners[type] || []) fn(ev || { preventDefault() {} }); }
-      querySelector() { return new StubEl180('a'); }
+      // Real match for the note-slot lookup runBundleAction does after a re-render;
+      // other selectors keep the throwaway answer the stub always gave, except the
+      // tree-new probe, whose form sits unattached in this stub.
+      querySelector(sel) {
+        const m = /^\[data-note-slot="([^"]+)"\]$/.exec(String(sel));
+        if (m) {
+          const walk = (el) => el.attrs && el.attrs['data-note-slot'] === m[1]
+            ? el
+            : (el.children || []).map(walk).find(Boolean) || null;
+          const hit = walk(this);
+          if (hit) return hit;
+          return null;
+        }
+        if (String(sel) === '.tree-new input') return null;
+        return new StubEl180('a');
+      }
       querySelectorAll() { return []; }
       focus() {}
+      after(...kids) { for (const k of kids) if (k != null && k !== false) spawned180.push(k); }
     }
     const document180 = {
       documentElement: new StubEl180('html'),
@@ -10260,10 +10279,12 @@ exit 0
     };
     // Every POST /api/bundle body is recorded; failAt180 makes the POST with that 1-based
     // ordinal answer the 400 shape, which the api() helper turns into a thrown Error with
-    // .status and the message from data.error.
+    // .status and the message from data.error. pushFails180 makes the next committed POST
+    // answer pushed: false with that warning, the editor's failed-push shape.
     const posts180 = [];
     const gets180 = [];
     let failAt180 = null;
+    let pushFails180 = null;
     const fetch180 = async (url, opts = {}) => {
       const u = String(url);
       const method = String(opts.method || 'GET').toUpperCase();
@@ -10272,6 +10293,11 @@ exit 0
         if (failAt180 !== null && posts180.length >= failAt180) {
           failAt180 = null;
           return { ok: false, status: 400, json: async () => ({ error: 'bundles/web: unknown skill "ghost"' }) };
+        }
+        if (pushFails180 !== null) {
+          const warning = pushFails180;
+          pushFails180 = null;
+          return { ok: true, status: 200, json: async () => ({ ok: true, commit: 'd'.repeat(64), pushed: false, warning, state: state180 }) };
         }
         return { ok: true, status: 200, json: async () => ({ ok: true, commit: 'd'.repeat(64), pushed: true, state: state180 }) };
       }
@@ -10335,6 +10361,13 @@ exit 0
         assert.ok(gets180.filter((g) => g.url.includes('/api/files')).length > g0, 'afterWrite re-fetched /api/files');
         return posts180[n].body;
       };
+      // The result note the action leaves in its section status line: a fresh element
+      // after the re-render, found by its data-note-slot marker (runBundleAction).
+      const noteIn180 = (label, slot) => {
+        const part = part180(label, flat180(galley180.children[0]));
+        return part ? flat180(part).find((e) => e.attrs && e.attrs['data-note-slot'] === slot
+          && e.attrs.role === 'alert' && String(e.attrs.class || '').startsWith('status')) : null;
+      };
 
       // 1. The Bundles part: one line per bundle with its count, its users, and its file
       // links; no per-item controls and no create form on the Overview.
@@ -10382,17 +10415,24 @@ exit 0
       assert.equal(aside180(alpha3, 'Skills', 'workeronly'), 'from workers/alpha');
       assert.equal(aside180(alpha3, 'Apt', 'libsdl2'), 'from gamedev-2d');
 
-      // 4. Every control posts its exact body; each success re-renders and re-fetches the index.
+      // 4. Every control posts its exact body; each success re-renders and re-fetches the index,
+      // and leaves its result note in the section's status line, never in the one-shot flash.
       // a. Remove gamedev-2d from alpha with its chip control.
       const unassign4a = flat180(block180(flat180(galley180.children[0]), 'alpha')).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'Remove gamedev-2d from alpha');
       assert.deepEqual(await doAction180(() => unassign4a.fire('click')),
         { action: 'unassign', project: 'alpha', bundle: 'gamedev-2d' });
+      const note4a = noteIn180('Projects', 'projects');
+      assert.ok(note4a && note4a.attrs.class === 'status' && note4a.textContent === 'Pushed ddddddd. agent-data has the change.',
+        'the unassign note lands in the Projects status line');
       // b. Add the shelf skill mshelf to core from its row.
       const shelf4b = part180('Not in any bundle', flat180(galley180.children[0]));
       const row4b = flat180(shelf4b).find((e) => e.tag === 'li' && e.children[0].textContent === 'mshelf');
       row4b.children.find((c) => c.tag === 'select').value = 'core';
       assert.deepEqual(await doAction180(() => row4b.children.find((c) => c.tag === 'button' && c.textContent === 'Add to bundle').fire('click')),
         { action: 'add', kind: 'skill', name: 'mshelf', bundle: 'core' });
+      const note4b = noteIn180('Not in any bundle', 'shelf');
+      assert.ok(note4b && note4b.attrs.class === 'status' && note4b.textContent === 'Pushed ddddddd. agent-data has the change.',
+        'the shelf add note lands in the shelf status line');
       // c. Add gamedev-2d to beta: choosing a bundle first enables the Add button.
       const beta4c = block180(flat180(galley180.children[0]), 'beta');
       const pick4c = flat180(beta4c).find((e) => e.tag === 'select' && e.attrs['aria-label'] === 'Add a bundle to beta');
@@ -10402,6 +10442,34 @@ exit 0
       pick4c.fire('change');
       assert.equal(add4c.disabled, false, 'choosing a bundle enables Add');
       assert.deepEqual(await doAction180(() => add4c.fire('click')), { action: 'assign', project: 'beta', bundle: 'gamedev-2d' });
+      const note4c = noteIn180('Projects', 'projects');
+      assert.ok(note4c && note4c.attrs.class === 'status' && note4c.textContent === 'Pushed ddddddd. agent-data has the change.',
+        'the assign note lands in the Projects status line');
+      // A committed action whose push failed: the note stays beside the control and
+      // carries the alert style with the server's warning (ALAT-369).
+      pushFails180 = 'the push failed: no upstream for main';
+      const unassign4d = flat180(block180(flat180(galley180.children[0]), 'alpha')).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'Remove gamedev-2d from alpha');
+      assert.deepEqual(await doAction180(() => unassign4d.fire('click')),
+        { action: 'unassign', project: 'alpha', bundle: 'gamedev-2d' });
+      const note4d = noteIn180('Projects', 'projects');
+      assert.ok(note4d && note4d.attrs.class === 'status alert'
+        && note4d.textContent === 'Committed ddddddd, but did not push: the push failed: no upstream for main',
+        'a failed push leaves the alert-styled warning in the Projects status line');
+      // e. Create a bundle from the index + on the bundles folder: the tree form and its
+      // status line die with the re-render, so the note lands in the Bundles section.
+      const tree180 = document180.getElementById('tree');
+      const addBundle180 = flat180(tree180).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'New bundle');
+      assert.ok(addBundle180, 'the bundles folder carries the + create control');
+      addBundle180.fire('click');
+      const createForm180 = spawned180.find((e) => e.tag === 'form' && e.attrs.class === 'tree-new');
+      assert.ok(createForm180, 'the press opens the inline name field');
+      const nameInput180 = createForm180.children.find((c) => c.tag === 'input' && c.attrs['aria-label'] === 'New bundle name');
+      assert.ok(nameInput180, 'the form carries the bundle name field');
+      nameInput180.value = 'newkit';
+      assert.deepEqual(await doAction180(() => createForm180.fire('submit', { preventDefault() {} })), { action: 'create', name: 'newkit' });
+      const note4e = noteIn180('Bundles', 'bundles');
+      assert.ok(note4e && note4e.attrs.class === 'status' && note4e.textContent === 'Pushed ddddddd. agent-data has the change.',
+        'the create note lands in the Bundles status line');
 
       // 5. A refused action: the Projects status carries the message, the button unlocks again.
       failAt180 = posts180.length + 1;
@@ -10477,6 +10545,9 @@ exit 0
       assert.ok(board6, 'the success answer shows the bundles board');
       assert.ok(flat180(board6).some((e) => e.tag === 'li' && e.children[0] && e.children[0].attrs && e.children[0].attrs.class === 'item' && e.children[0].textContent === 'core'), 'the board lists the core bundle line from the answer state');
       assert.ok(!afterTurn6.some((e) => e.attrs && e.attrs.id === 'turn-on-bundles'), 'no turn-on button after bundles exist');
+      const note6 = flat180(board6).find((e) => e.attrs && e.attrs['data-note-slot'] === 'bundles' && e.attrs.class === 'status');
+      assert.ok(note6 && note6.textContent === 'Pushed eeeeeee. agent-data has the change.',
+        'the turn-on note lands in the Bundles status line of the new board');
       // A refused turn-on (a stale page racing a second click): the refusal lands
       // in the section status, the button unlocks, and nothing re-renders.
       const refusedFetch192 = async (url, opts = {}) => {
