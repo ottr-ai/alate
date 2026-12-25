@@ -618,8 +618,12 @@ app.post<{ Body: ConfigBody | undefined }>('/config', {
       saveConfig(config)
     }
   } catch (err) {
-    config.token = prevToken
-    config.projectsRoot = prevProjectsRoot
+    // Compare-and-set restore: a switch queued behind this one (another /config call or
+    // POST /api/settings) can set its own token or projectsRoot while this request waits
+    // on the import chain. Restore only a field this request still owns; an unconditional
+    // restore would make the later success persist the value this request read.
+    if (config.token === nextToken) config.token = prevToken
+    if (config.projectsRoot === nextProjectsRoot) config.projectsRoot = prevProjectsRoot
     saveConfig(config)
     return clientError(reply, err)
   }

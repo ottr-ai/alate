@@ -12966,6 +12966,48 @@ exit 0
   }
 
   {
+    // ALAT-394 race: two POST /config switches queue on the import chain. The first
+    // switch fails inside the worker op; the second switch sets its own token while the
+    // first waits. The failed switch must compare the value it set against the live
+    // config before it restores: an unconditional restore writes the first token back
+    // under the second success, and the stored config then disagrees with the answer
+    // the second request gave. The worker delay holds the failing op while the second
+    // route runs, so the interleaving is exact and never depends on clone wall time.
+    const raceCfg = join(tmp, 'server-config-config-token-race.json');
+    writeFileSync(raceCfg, JSON.stringify({ apiKey: null }));
+    // Own tiny fixture: the shared `data` fixture is renamed away by an earlier test.
+    const raceGood = join(tmp, 'config-race-source');
+    mkdirSync(raceGood, { recursive: true });
+    writeFileSync(join(raceGood, 'rule.md'), '---\ndescription: config race rule\n---\n\nBody\n');
+    // An existing dir without .git: repoValid passes, the clone fails inside the worker op.
+    const raceBad = join(tmp, 'config-race-bad-repo');
+    mkdirSync(raceBad, { recursive: true });
+    const raceRootA = join(tmp, 'config-race-root-a');
+    const raceRootB = join(tmp, 'config-race-root-b');
+    mkdirSync(raceRootA, { recursive: true });
+    mkdirSync(raceRootB, { recursive: true });
+    const raceSrv = spawnServer(['--port', '0', '--config', raceCfg, '--db', join(tmp, 'state-config-race.db')], { ...testServerEnv, ALATE_TEST_WORKER_DELAY_MS: '600' });
+    try {
+      const { apiKey: raceKey, base: raceBase } = await awaitStartup(raceSrv);
+      const raceAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${raceKey}` };
+      let r = await fetch(new URL(`${raceBase}/config`), { method: 'POST', headers: raceAuth, body: JSON.stringify({ path: raceGood, token: 'alate-test-token-race-0', projectsRoot: raceRootA }) });
+      assert.equal(r.status, 200, JSON.stringify(await r.json()));
+      const raceFailP = fetch(new URL(`${raceBase}/config`), { method: 'POST', headers: raceAuth, body: JSON.stringify({ repo: raceBad, token: 'alate-test-token-race-a', projectsRoot: raceRootB }) });
+      const raceOkP = fetch(new URL(`${raceBase}/config`), { method: 'POST', headers: raceAuth, body: JSON.stringify({ path: raceGood, token: 'alate-test-token-race-b' }) });
+      const raceFailRes = await raceFailP;
+      const raceFailText = await raceFailRes.text();
+      assert.equal(raceFailRes.status, 400, `the first queued switch must fail: ${raceFailText}`);
+      const raceOkRes = await raceOkP;
+      const raceOkText = await raceOkRes.text();
+      assert.equal(raceOkRes.status, 200, `the second queued switch must succeed: ${raceOkText}`);
+      assert.equal(JSON.parse(raceOkText).tokenSet, true, 'the second request answers tokenSet true');
+      const storedRace = JSON.parse(readFileSync(raceCfg, 'utf8'));
+      assert.equal(storedRace.token, 'alate-test-token-race-b', `the second token must survive the failed restore of the first switch, got ${JSON.stringify(storedRace.token)}`);
+      assert.equal(storedRace.projectsRoot, raceRootA, `the own restore of the first switch still applies, got ${JSON.stringify(storedRace.projectsRoot)}`);
+    } finally { await stopServer(raceSrv); }
+  }
+
+  {
     // The running re-check inside selectSource must release the queue counter when it
     // refuses. A refusal that skipped the callback's finally would leave opsQueued above
     // zero forever: every later POST /provision would answer 409 `import or file write
