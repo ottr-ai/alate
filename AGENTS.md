@@ -75,6 +75,16 @@ works for a dry run).
   logic changes (it runs both mutation configs). It is slow, so it is not
   part of the fast chain.
   Work turns skip `npm run test:mutation` and say so in their report.
+  A work turn also skips `npm run test:mutation:delta`. This rule applies
+  also when the card acceptance names that command, and the report then names
+  the replaced acceptance line. When a card names surviving mutants, prove
+  each kill with a targeted run: apply each named mutant to a scratch copy,
+  or mutate only the named lines. The new test must fail on the mutant and
+  pass on the original code. When a review files a card for surviving
+  mutants, the review writes this targeted proof as the acceptance, and the
+  card does not require a run of `test:mutation` or `test:mutation:delta`.
+  Reviews, architecture work, and gate-restoration cards still run the
+  mutation gates.
   Only reviews (the Review button and every release) and explicit architecture
   work run it. Architecture work asks to review the architecture or test
   quality, or uses the codebase-design or ponytail-audit skill.
