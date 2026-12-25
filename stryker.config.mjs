@@ -188,5 +188,47 @@ export default {
   //   'user/*[r][e][t][r][o]/*'` = 1, same as the unbracketed pattern), and `[c]` is a faithful
   //   literal-class escape (175: `'a?b' GLOB 'a[?]b'` = 1). A kill would need a vendored skill
   //   named with a GLOB special.
+  // ALAT-397 delta survivors (d9ba07b..ff7fad2) triaged after the killing tests landed (the
+  // 2g2 purge rows and import corners in server.test.mjs; every other mutant on the changed
+  // lines was applied to a scratch copy and failed the new suite). The equivalents that
+  // remain, each with its proof:
+  // - server.ts prefixes initializer (:1220): push appends the real prefixes to the mutant's
+  //   array too, so both filter identically once a guard dir sits inside the source; without
+  //   pushes the junk entry can only match rows starting with 'Stryker was here', which no
+  //   walked path is (walk paths are source-relative entries):
+  //   `node -e "const rows=['cfg/a.md','cfg/z.md','notes/key-note.txt','innocent.txt','../conf/leak.txt','db../f.txt','copy/config-copy.json'];const orig=[];const mut=['Stryker was here'];for(const p of['cfg/','db../']){orig.push(p);mut.push(p)};const f=a=>JSON.stringify(rows.filter(p=>a.some(x=>p.startsWith(x))));console.log(f(orig)===f(mut),rows.some(p=>['Stryker was here'].some(x=>p.startsWith(x))))"`
+  //   → `true false`.
+  // - server.ts `dashState.source?.kind` chain drop (:1221): the purge's only call site sits
+  //   inside `if (dashState.source)` and every stored source shape carries kind:
+  //   `node -e "const shapes=[{kind:'path',name:'x'},{kind:'repo',name:'x'}];console.log(shapes.every(s=>(s?.kind)===(s.kind)))"`
+  //   → `true`.
+  // - server.ts `root !== null` → true (:1224): when root is null (a moved source),
+  //   relative(null, dir) throws inside the per-dir try, which leaves prefixes empty:
+  //   `node -e "const {relative}=require('node:path');try{relative(null,'/tmp')}catch(e){console.log('relative(null, dir) throws',e.name)}"`
+  //   → `relative(null, dir) throws TypeError`.
+  // - server.ts `bytes !== null` → true and `bytes !== null || bytes.length > 0` (:1243): no
+  //   guard file can be missing at the purge — loadConfig's catch creates a missing config
+  //   (server.ts:130) before it, and the forced WAL open creates both sidecars — and for
+  //   non-null bytes both mutants evaluate as the original:
+  //   `node -e "const {DatabaseSync}=require('node:sqlite');const {mkdtempSync,readdirSync}=require('node:fs');const {join}=require('node:path');const {tmpdir}=require('node:os');const d=mkdtempSync(join(tmpdir(),'wal-'));const db=new DatabaseSync(join(d,'x.db'));db.exec('PRAGMA journal_mode = WAL');console.log(readdirSync(d).sort().join(','))"`
+  //   → `x.db,x.db-shm,x.db-wal`.
+  // - server.ts `bytes.length === content.length` → true (:1243): Buffer.equals is
+  //   length-aware, so the dropped guard cannot change the verdict:
+  //   `node -e "console.log(Buffer.from('abc').equals(Buffer.from('ab')), Buffer.from('abc').equals(Buffer.from('abc')))"`
+  //   → `false true`.
+  // - dashboard.mjs `host: ''` in the file-branch spec (:624): cloneRepo reads only
+  //   parsed.name and parsed.ref, and the file branch never calls dataHost:
+  //   `node -e 'const s=require("node:fs").readFileSync("web/dashboard.mjs","utf8");const b=s.slice(s.indexOf("function cloneRepo"),s.indexOf("// ---- Imported-commit label"));console.log("parsed.host reads in cloneRepo:",(b.match(/parsed\.host/g)||[]).length)'`
+  //   → `parsed.host reads in cloneRepo: 0`.
+  // - dashboard.mjs remoteUrl host default (:643): every call site supplies the host, so
+  //   the default never applies: `grep -n 'remoteUrl(' web/dashboard.mjs` shows one
+  //   definition and three call sites (`remoteUrl(parsed.name, host)` in cloneRepo,
+  //   `remoteUrl(src.name, src.host)` in the edit path, `remoteUrl(name, host)` in
+  //   remoteHead), each with the second argument.
+  // - dashboard.mjs `let host = ''` (:696): the initial value is read only for file: URL
+  //   specs, where remoteUrl returns the name before touching host; every non-file spec
+  //   reassigns host through dataHost before remoteUrl runs:
+  //   `node -e 'const isFileSpec=s=>{try{return new URL(s).protocol==="file:"}catch{return false}};const remoteUrl=(name,host="Stryker was here!")=>{if(require("node:fs").existsSync(name)||isFileSpec(name))return name;return "https://"+(host||"github.com")+"/"+name};console.log(remoteUrl("file:///tmp/alate"))'`
+  //   → `file:///tmp/alate`.
   thresholds: { high: 80, low: 60, break: 90 },
 };

@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { forAll, keepTemp } from './lib/data.mjs';
+import { forAll, isGitSegment, keepTemp } from './lib/data.mjs';
 
 import { checklistRows, diffLines, listNames, setListName } from './web/diff.mjs';
 import { gitSpawnDeadline, originCovers, withoutOrigin, withOwnText } from './web/dashboard.mjs';
@@ -2227,6 +2227,319 @@ try {
     }
   }
 
+  // 2g2. Boot purge rows the 2g upgrade fixture does not seed (ALAT-397): the key half
+  // of the secret rule (a row holding config.apiKey alone — the 2g rows all carry the
+  // token, which dashToken() names without setProtectedImportSecret), the byte identity
+  // of a guard file (a row byte-equal to the config, a row whose length only collides,
+  // and a 0-byte row against the 0-byte -wal), the prefix shapes (a guard directory
+  // outside the source, one whose relative path ends in '..', one equal to the source
+  // root, and a repo-kind stored source, where the prefix block must stay silent), and
+  // the sorted purge order with its ', ' join. The short test keys (under the 20-char
+  // MIN_SECRET_LENGTH floor) keep the secret rule inert in the identity and prefix
+  // fixtures, so each row pins exactly one check class.
+  {
+    const seedSnapshotDb = (dbFile, source, rows) => {
+      const seed = new DatabaseSync(dbFile);
+      seed.exec('PRAGMA journal_mode = WAL');
+      seed.exec(`
+        CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, content BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS exec_index (id INTEGER PRIMARY KEY CHECK (id = 1), paths TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS updates (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS update_seen (key TEXT PRIMARY KEY, seenAt TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS osv_cache (id TEXT PRIMARY KEY, fetchedAt TEXT NOT NULL, record TEXT);
+      `);
+      seed.prepare('INSERT INTO state (id, value) VALUES (1, ?)').run(JSON.stringify({ source, inventory: null, previous: null, changes: null }));
+      const insert = seed.prepare('INSERT INTO files (path, content) VALUES (?, ?)');
+      for (const [path, content] of rows) insert.run(path, content);
+      seed.close();
+    };
+    const waitBoot = (p, label) => new Promise((resolve, reject) => {
+      let buf = '';
+      p.stdout.on('data', chunk => {
+        buf += chunk;
+        const l = /alate server on (http:\/\/\S+)\n/.exec(buf);
+        if (l) resolve(l[1]);
+      });
+      p.once('exit', code => reject(new Error(`${label} exited early (${code}): ${buf.slice(-300)}`)));
+      setTimeout(() => reject(new Error(`${label} did not start: ${buf.slice(-300)}`)), 10_000).unref();
+    });
+    const collectErr = p => {
+      const chunks = [];
+      p.stderr.on('data', chunk => chunks.push(chunk));
+      return () => Buffer.concat(chunks).toString();
+    };
+    const assertPurgeLine = (errText, label) => {
+      const lines = errText.split('\n').filter(l => l.includes('purged') && l.includes('stored snapshot'));
+      assert.equal(lines.length, 1, `${label}: exactly one purge line: ${JSON.stringify(errText.slice(0, 400))}`);
+      return lines[0];
+    };
+    const purgeKey = 'alat397-key-9d3e1b8a5f6c0e2d4b9a7f5c3e7f4a2c';
+    const purgeToken = 'alat397-token-5a1c9e7b3d2f8e6a4c0b9d7f5e3c1a8b';
+    const pathSource = name => ({ kind: 'path', spec: name, name, host: '', ref: '', importedSha: '', commitLabel: '', importedAt: '2026-01-01T00:00:00.000Z' });
+
+    // The key half of the secret rule, plus the sorted purge order and the ', ' join:
+    // the rows are seeded with cfg/z.md before cfg/a.md, so the purge line must list
+    // them sorted. innocent.txt pins the rows the purge must keep.
+    {
+      const p1Parent = mkdtempSync(join(tmp, 'purge-p1-'));
+      const p1Src = join(p1Parent, 'data');
+      const p1Conf = join(p1Src, 'cfg');
+      mkdirSync(p1Conf, { recursive: true });
+      const p1Db = join(p1Conf, 'state-p1.db');
+      writeFileSync(join(p1Conf, 'server-config.json'), JSON.stringify({ apiKey: purgeKey, token: purgeToken }));
+      seedSnapshotDb(p1Db, pathSource(resolve(p1Src)), [
+        ['cfg/z.md', Buffer.from('# z\n')],
+        ['cfg/a.md', Buffer.from('# a\n')],
+        ['notes/key-note.txt', Buffer.concat([Buffer.from('note: '), Buffer.from(purgeKey)])],
+        ['innocent.txt', Buffer.from('a benign source file.\n')],
+      ]);
+      const p1 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(p1Conf, 'server-config.json'), '--db', p1Db, '--interval', '100000']);
+      try {
+        const p1Err = collectErr(p1);
+        const p1Base = await waitBoot(p1, 'p1 purge server');
+        const p1Get = path => fetch(new URL(path, p1Base));
+        const p1Files = JSON.parse(await (await p1Get('/api/files')).text()).files.map(f => f.path);
+        assert.deepEqual(p1Files, ['innocent.txt'], `the key-only row is purged with the cfg rows: ${JSON.stringify(p1Files)}`);
+        for (const name of ['cfg/a.md', 'cfg/z.md', 'notes/key-note.txt']) {
+          assert.equal((await p1Get(`/api/file?path=${name}`)).status, 404, `GET /api/file no longer serves the stored row ${name}`);
+        }
+        const p1Line = assertPurgeLine(p1Err(), 'p1');
+        assert.ok(p1Line.includes('cfg/a.md, cfg/z.md, notes/key-note.txt'), `the purge line lists the rows sorted and joined with ', ': ${p1Line.slice(0, 300)}`);
+        assert.ok(!p1Line.includes(purgeKey) && !p1Line.includes(purgeToken), 'the purge line never carries a secret value');
+      } finally {
+        await stopServer(p1);
+      }
+    }
+
+    // The prefix shapes: the config directory sits outside the source (rel '../conf')
+    // and the database directory inside it under the name 'db..' (rel 'db..'). A guard
+    // directory outside the source must never become a prefix, and 'db..' must still
+    // match by startsWith, not endsWith.
+    {
+      const p2Parent = mkdtempSync(join(tmp, 'purge-p2-'));
+      const p2Src = join(p2Parent, 'data');
+      const p2Out = join(p2Parent, 'conf');
+      const p2In = join(p2Src, 'db..');
+      mkdirSync(p2Out, { recursive: true });
+      mkdirSync(p2In, { recursive: true });
+      const p2Db = join(p2In, 'state-p2.db');
+      writeFileSync(join(p2Out, 'server-config.json'), JSON.stringify({ apiKey: 'short397' }));
+      seedSnapshotDb(p2Db, pathSource(resolve(p2Src)), [
+        ['db../f.txt', Buffer.from('# f\n')],
+        ['../conf/leak.txt', Buffer.from('leak shape\n')],
+        ['innocent2.txt', Buffer.from('a benign source file.\n')],
+      ]);
+      const p2 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(p2Out, 'server-config.json'), '--db', p2Db, '--interval', '100000']);
+      try {
+        const p2Err = collectErr(p2);
+        const p2Base = await waitBoot(p2, 'p2 purge server');
+        const p2Files = JSON.parse(await (await fetch(new URL('/api/files', p2Base))).text()).files.map(f => f.path).sort();
+        assert.deepEqual(p2Files, ['../conf/leak.txt', 'innocent2.txt'], `the outside guard directory purges nothing and the db.. row is purged: ${JSON.stringify(p2Files)}`);
+        const p2Line = assertPurgeLine(p2Err(), 'p2');
+        assert.ok(p2Line.includes('db../f.txt') && !p2Line.includes('../conf/leak.txt'), `the purge line names only the db.. row: ${p2Line.slice(0, 300)}`);
+      } finally {
+        await stopServer(p2);
+      }
+    }
+
+    // A guard directory equal to the source root: relative() returns '' and the
+    // `rel &&` guard must keep the empty prefix from matching every row.
+    {
+      const p3Parent = mkdtempSync(join(tmp, 'purge-p3-'));
+      const p3Src = join(p3Parent, 'data');
+      mkdirSync(p3Src, { recursive: true });
+      const p3Db = join(p3Src, 'state-p3.db');
+      writeFileSync(join(p3Src, 'server-config.json'), JSON.stringify({ apiKey: 'short397' }));
+      seedSnapshotDb(p3Db, pathSource(resolve(p3Src)), [
+        ['innocent3.txt', Buffer.from('a benign source file.\n')],
+        ['note3.txt', Buffer.from('note\n')],
+      ]);
+      const p3 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(p3Src, 'server-config.json'), '--db', p3Db, '--interval', '100000']);
+      try {
+        const p3Err = collectErr(p3);
+        const p3Base = await waitBoot(p3, 'p3 purge server');
+        const p3Files = JSON.parse(await (await fetch(new URL('/api/files', p3Base))).text()).files.map(f => f.path).sort();
+        assert.deepEqual(p3Files, ['innocent3.txt', 'note3.txt'], `the root-equal guard directory purges nothing: ${JSON.stringify(p3Files)}`);
+        assert.ok(!p3Err().includes('purged'), `the root-equal guard directory prints no purge line: ${p3Err().slice(0, 200)}`);
+      } finally {
+        await stopServer(p3);
+      }
+    }
+
+    // A repo-kind stored source: the prefix block keys on kind === 'path', so a repo
+    // source gets no prefixes even when its stored name resolves and the config
+    // directory sits inside it.
+    {
+      const p4Parent = mkdtempSync(join(tmp, 'purge-p4-'));
+      const p4Repo = join(p4Parent, 'repo');
+      const p4Conf = join(p4Repo, 'cfg');
+      mkdirSync(p4Conf, { recursive: true });
+      const p4Db = join(p4Conf, 'state-p4.db');
+      const p4Real = realpathSync(p4Repo);
+      writeFileSync(join(p4Conf, 'server-config.json'), JSON.stringify({ apiKey: 'short397' }));
+      seedSnapshotDb(p4Db, { kind: 'repo', spec: p4Real, name: p4Real, host: '', ref: '', importedSha: '', commitLabel: '', importedAt: '2026-01-01T00:00:00.000Z' }, [
+        ['cfg/x.txt', Buffer.from('# x\n')],
+        ['innocent4.txt', Buffer.from('a benign source file.\n')],
+      ]);
+      const p4 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(p4Conf, 'server-config.json'), '--db', p4Db, '--interval', '100000']);
+      try {
+        const p4Err = collectErr(p4);
+        const p4Base = await waitBoot(p4, 'p4 purge server');
+        const p4Files = JSON.parse(await (await fetch(new URL('/api/files', p4Base))).text()).files.map(f => f.path).sort();
+        assert.deepEqual(p4Files, ['cfg/x.txt', 'innocent4.txt'], `a repo-kind source gets no prefixes: ${JSON.stringify(p4Files)}`);
+        assert.ok(!p4Err().includes('purged'), `a repo-kind source prints no purge line: ${p4Err().slice(0, 200)}`);
+      } finally {
+        await stopServer(p4);
+      }
+    }
+
+    // The identity check: a row byte-equal to the config file (its short test key keeps
+    // the secret rule inert), a row whose length only collides with the config's, a
+    // 0-byte row against the 0-byte -wal the server's open creates, and clean rows.
+    // Config and database directories sit outside the source, so no prefix rule can
+    // flag anything here.
+    {
+      const qParent = mkdtempSync(join(tmp, 'purge-q1-'));
+      const qSrc = join(qParent, 'data');
+      const qConf = join(qParent, 'conf');
+      mkdirSync(qSrc, { recursive: true });
+      mkdirSync(qConf, { recursive: true });
+      const qDb = join(qConf, 'state-q.db');
+      writeFileSync(join(qConf, 'server-config.json'), JSON.stringify({ apiKey: 'short397' }));
+      const qConfigBytes = readFileSync(join(qConf, 'server-config.json'));
+      seedSnapshotDb(qDb, pathSource(resolve(qSrc)), [
+        ['copy/config-copy.json', qConfigBytes],
+        ['copy/collide.txt', Buffer.alloc(qConfigBytes.length, 65)],
+        ['keep/zero.bin', Buffer.alloc(0)],
+        ['keep/plain.txt', Buffer.from('a benign source file.\n')],
+      ]);
+      const q1 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(qConf, 'server-config.json'), '--db', qDb, '--interval', '100000']);
+      try {
+        const q1Err = collectErr(q1);
+        const q1Base = await waitBoot(q1, 'q1 purge server');
+        const q1Get = path => fetch(new URL(path, q1Base));
+        const q1Files = JSON.parse(await (await q1Get('/api/files')).text()).files.map(f => f.path).sort();
+        assert.deepEqual(q1Files, ['copy/collide.txt', 'keep/plain.txt', 'keep/zero.bin'], `only the byte-equal row is purged: ${JSON.stringify(q1Files)}`);
+        assert.equal((await q1Get('/api/file?path=copy/config-copy.json')).status, 404, 'GET /api/file no longer serves the byte-equal row');
+        const q1Line = assertPurgeLine(q1Err(), 'q1');
+        assert.ok(q1Line.includes('copy/config-copy.json') && !q1Line.includes('keep/zero.bin') && !q1Line.includes('copy/collide.txt'), `the purge line names only the byte-equal row: ${q1Line.slice(0, 300)}`);
+      } finally {
+        await stopServer(q1);
+      }
+    }
+
+    // The import corners the gate rows above cannot reach (ALAT-397): a file: URL
+    // import under an invalid ambient ALATE_GITHUB_HOST must clone (the cloneRepo guard
+    // must not consult the host for it), a key-free repo import of a spec the verdict
+    // classifies as remote refuses through the resolver with 400, and a key-free
+    // kind=path import over such a spec is refused by the gate with 401 before the
+    // resolver runs.
+    {
+      const fileRepo = join(tmp, 'purge-fileurl-repo');
+      mkdirSync(fileRepo, { recursive: true });
+      writeFileSync(join(fileRepo, 'notes.md'), 'FILEURL-MARKER-397\n');
+      assert.equal(git(['init', fileRepo]).status, 0);
+      assert.equal(git(['-C', fileRepo, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', fileRepo, '-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-m', 'fileurl']).status, 0);
+      const importKey = 'alat397-import-key-4c0b9d7f5e3c1a8b9d3e1b8a5f6c0e2d';
+      const importConf = join(tmp, 'purge-import-config.json');
+      writeFileSync(importConf, JSON.stringify({ apiKey: importKey }));
+      const importEnv = { ...serverEnv };
+      delete importEnv.ALATE_TEST_GH_BASE;
+      importEnv.ALATE_GITHUB_HOST = 'https://bad host';
+      const importSrv = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', importConf, '--db', join(tmp, 'purge-import-state.db'), '--interval', '100000'], importEnv);
+      try {
+        const importBase = await waitBoot(importSrv, 'import server');
+        const importPost = (bodyObj, keyed) => fetch(new URL('/api/import',
+          importBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: importBase, ...(keyed ? { Authorization: `Bearer ${importKey}` } : {}) }, body: JSON.stringify(bodyObj) });
+        const fileRes = await importPost({ source: pathToFileURL(fileRepo).href, kind: 'repo' }, true);
+        const fileText = await fileRes.text();
+        assert.equal(fileRes.status, 200, `a file: URL import ignores the invalid ambient host: ${fileRes.status} ${fileText.slice(0, 200)}`);
+        const fileGet = await fetch(new URL('/api/file?path=notes.md', importBase));
+        assert.equal(JSON.parse(await fileGet.text()).content, 'FILEURL-MARKER-397\n', 'the file: URL import serves the cloned file');
+        const badRes = await importPost({ source: 'octo/name', kind: 'repo' }, false);
+        const badText = await badRes.text();
+        assert.equal(badRes.status, 400, `a key-free remote import refuses through the resolver with an invalid ambient host: ${badRes.status} ${badText.slice(0, 200)}`);
+        assert.ok(badText.includes('ALATE_GITHUB_HOST'), `the refusal names the variable: ${badText.slice(0, 200)}`);
+        const pathRes = await importPost({ source: 'octo/name', kind: 'path' }, false);
+        const pathText = await pathRes.text();
+        assert.equal(pathRes.status, 401, `a key-free kind=path import over a remote-classifiable spec is refused by the gate: ${pathRes.status} ${pathText.slice(0, 200)}`);
+        assert.equal(JSON.parse(pathText).error, 'unauthorized', 'the gate answers unauthorized');
+      } finally {
+        await stopServer(importSrv);
+      }
+      // A local dir@ref spec: the ref must reach the clone, so the import checks out
+      // the ref's commit instead of dropping the '@ref' tail into the clone URL. The
+      // spec is relative two-segment ('octo/refrepo@rel-1') because parseDataSpec's
+      // owner/name forms refuse an absolute path with a ref tail; the server's cwd
+      // moves to the fixture dir so existsSync resolves the local dir there.
+      const refCwd = join(tmp, 'purge-ref-cwd');
+      const refRepo = join(refCwd, 'octo', 'refrepo');
+      mkdirSync(refRepo, { recursive: true });
+      writeFileSync(join(refRepo, 'notes.md'), 'REF-MARK-1\n');
+      assert.equal(git(['init', refRepo]).status, 0);
+      assert.equal(git(['-C', refRepo, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', refRepo, '-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-m', 'first']).status, 0);
+      assert.equal(git(['-C', refRepo, 'branch', 'rel-1']).status, 0);
+      writeFileSync(join(refRepo, 'notes.md'), 'REF-MARK-2\n');
+      assert.equal(git(['-C', refRepo, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', refRepo, '-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-m', 'second']).status, 0);
+      const refSha = git(['-C', refRepo, 'rev-parse', 'rel-1'], { encoding: 'utf8' }).stdout.trim();
+      const refKey = 'alat397-refkey-1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d';
+      const refConf = join(tmp, 'purge-ref-config.json');
+      writeFileSync(refConf, JSON.stringify({ apiKey: refKey }));
+      const refSrv = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', refConf, '--db', join(tmp, 'purge-ref-state.db'), '--interval', '100000'], serverEnv, { cwd: refCwd });
+      try {
+        const refBase = await waitBoot(refSrv, 'ref server');
+        const refRes = await fetch(new URL('/api/import',
+          refBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: refBase, Authorization: `Bearer ${refKey}` }, body: JSON.stringify({ source: 'octo/refrepo@rel-1', kind: 'repo' }) });
+        const refText = await refRes.text();
+        assert.equal(refRes.status, 200, `a local dir@ref repo import clones the ref: ${refRes.status} ${refText.slice(0, 200)}`);
+        const refState = JSON.parse(await (await fetch(new URL('/api/state', refBase))).text()).source;
+        assert.equal(refState.ref, 'rel-1', `the import stores the ref: ${JSON.stringify(refState)}`);
+        assert.equal(refState.importedSha, refSha, `the import checks out the ref's commit: ${refState.importedSha} vs ${refSha}`);
+        const refGet = await fetch(new URL('/api/file?path=notes.md', refBase));
+        const refContent = await refGet.text();
+        assert.equal(JSON.parse(refContent).content, 'REF-MARK-1\n', `the import serves the ref's file content: ${refContent.slice(0, 120)}`);
+      } finally {
+        await stopServer(refSrv);
+      }
+      // A remote clone URL is built from the spec's own host, not the ambient
+      // ALATE_GITHUB_HOST, and the fixture host only substitutes through the git config
+      // seam: the insteadOf rewrite serves a local repo for the spec's host and a dead
+      // path for the ambient host, so a URL that used the wrong host cannot clone.
+      {
+        const ghA = join(tmp, 'purge-gha', 'octo', 'missing');
+        mkdirSync(ghA, { recursive: true });
+        writeFileSync(join(ghA, 'remote.md'), 'REMOTE-MARK-397\n');
+        assert.equal(git(['init', ghA]).status, 0);
+        assert.equal(git(['-C', ghA, 'add', '-A']).status, 0);
+        assert.equal(git(['-C', ghA, '-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-m', 'remote']).status, 0);
+        const hostCfg = join(tmp, 'purge-host-gitconfig');
+        writeFileSync(hostCfg, `[url "${pathToFileURL(join(tmp, 'purge-gha')).href}/"]\n\tinsteadOf = https://spec-host.invalid/\n[url "${pathToFileURL(join(tmp, 'purge-ghb-dead')).href}/"]\n\tinsteadOf = https://env-host.invalid/\n`);
+        const hostEnv = { ...serverEnv, ALATE_TEST_GIT_CONFIG_GLOBAL: hostCfg, ALATE_GITHUB_HOST: 'env-host.invalid' };
+        delete hostEnv.ALATE_TEST_GH_BASE;
+        const hostKey = 'alat397-hostkey-2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e';
+        const hostConf = join(tmp, 'purge-host-config.json');
+        writeFileSync(hostConf, JSON.stringify({ apiKey: hostKey }));
+        const hostSrv = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', hostConf, '--db', join(tmp, 'purge-host-state.db'), '--interval', '100000'], hostEnv);
+        try {
+          const hostBase = await waitBoot(hostSrv, 'host server');
+          const hostRes = await fetch(new URL('/api/import',
+            hostBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: hostBase }, body: JSON.stringify({ source: 'spec-host.invalid/octo/missing', kind: 'repo' }) });
+          const hostText = await hostRes.text();
+          assert.equal(hostRes.status, 200, `a remote import clones from the spec's own host: ${hostRes.status} ${hostText.slice(0, 200)}`);
+          const hostGet = await fetch(new URL('/api/file?path=remote.md', hostBase));
+          const hostContent = await hostGet.text();
+          assert.equal(JSON.parse(hostContent).content, 'REMOTE-MARK-397\n', `the clone came from the spec host's fixture: ${hostContent.slice(0, 120)}`);
+        } finally {
+          await stopServer(hostSrv);
+        }
+      }
+    }
+  }
+
   // 2h. A symlinked source keeps the live project root the link's parent (ALAT-319
   // review): the inventory derives the live workspace from dirname(resolved.dir), and
   // overwriting resolved.dir with the walk realpath moved it to the symlink target's
@@ -3530,6 +3843,17 @@ exit 0
   assert.ok(!aliasStored.some(p => p.startsWith('GIT~1/') || p.startsWith('.git./')), `the alias segments store nothing: ${JSON.stringify(aliasStored)}`);
   assert.ok(aliasStored.includes('keep/legit~1.md'), `a legal tilde name stores: ${JSON.stringify(aliasStored)}`);
 
+  // The alias rule itself, unit-level (ALAT-398): the multi-dot and multi-digit edge
+  // forms (NTFS strips every trailing dot and space, and the 8.3 tail is GIT~<digits>),
+  // the anchors (a name that merely holds the forms stays legal), and the plain forms
+  // the walk and write rows around here already cover behaviorally.
+  {
+    const refuse = ['.git', '.GIT', '.git.', '.git ', '.git..', '.git. .', 'git~1', 'GIT~1', 'git~9', 'GIT~10', 'git~2', 'git~123'];
+    const accept = ['mygit~1', 'git~1abc', 'git~abc', '.gitignore', 'sub.git', 'legit~1.md', 'a.git.b'];
+    for (const s of refuse) assert.equal(isGitSegment(s), true, `isGitSegment refuses ${JSON.stringify(s)}`);
+    for (const s of accept) assert.equal(isGitSegment(s), false, `isGitSegment accepts ${JSON.stringify(s)}`);
+  }
+
   // S2: contextFiles of the wrong shape is ignored with a warning
   const data2 = join(tmp, 'data2');
   mkdirSync(join(data2, 'projects'), { recursive: true });
@@ -4695,12 +5019,18 @@ exit 0
   }
   // ALAT-386 on the write path: every segment that reaches .git refuses before the tree
   // write, so a Windows alias name ('.git.', '.git ', 'GIT~1') cannot land in the
-  // source tree's git config. A file whose name merely holds '~1' stays legal.
-  for (const bad of ['.git.', '.git ', 'GIT~1/config', 'sub/git~2/y.md']) {
+  // source tree's git config — the multi-dot, multi-digit and leading-segment forms
+  // included (ALAT-398). A file whose name merely holds '~1' stays legal.
+  for (const bad of ['.git.', '.git ', 'GIT~1/config', 'sub/git~2/y.md', '.git..', '.git. .', 'GIT~10/config', 'git~2/hooks/x']) {
     assert.equal((await putJson({ path: bad, content: 'x\n', base: null })).status, 400, bad);
   }
   assert.equal((await (await putJson({ path: 'GIT~1/config', content: 'x\n', base: null })).json()).error, 'unsafe file path: GIT~1/config', 'the alias refusal names the path');
   assert.ok(!existsSync(join(editDir, '.git.')) && !existsSync(join(editDir, 'GIT~1')), 'the refused alias writes touched no tree path');
+  for (const ok of ['mygit~1', 'git~1abc']) {
+    const okRes = await putJson({ path: ok, content: 'legal alias-free name\n', base: null, message: `test: store ${ok}` });
+    assert.equal(okRes.status, 200, `${ok}: ${JSON.stringify(await okRes.json())}`);
+    assert.equal(readFileSync(join(editDir, ok), 'utf8'), 'legal alias-free name\n');
+  }
   r = await putJson({ path: 'legit~1.md', content: 'legal tilde file\n', base: null, message: 'test: legit tilde name' });
   assert.equal(r.status, 200, JSON.stringify(await r.json()));
   assert.equal(readFileSync(join(editDir, 'legit~1.md'), 'utf8'), 'legal tilde file\n');
