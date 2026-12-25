@@ -5,7 +5,7 @@ import type { ChildProcess } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { AddressInfo } from 'node:net'
@@ -1290,10 +1290,18 @@ function purgeStoredProtectedRows(): void {
     let root: string | null = null
     try { root = realpathSync(dashState.source.name) } catch { /* a moved source keeps the byte checks */ }
     if (root !== null) {
+      // Test seam: ALATE_TEST_PATH_PLATFORM selects the win32 relative() and separator on a
+      // POSIX runner (the ALATE_TEST_SIGNAL_PLATFORM pattern), so the nested-guard-dir
+      // purge test does not depend on the runner OS. The stored row paths use '/', so the
+      // OS separator that relative() returns is normalized before the push: a win32
+      // relative() returns `cfg\sub`, and the raw `cfg\sub/` prefix matches no stored row.
+      const win32Paths = (process.env.ALATE_TEST_PATH_PLATFORM ?? process.platform) === 'win32'
+      const purgeRelative = win32Paths ? win32.relative : relative
+      const purgeSep = win32Paths ? win32.sep : sep
       for (const dir of importGuardDirs) {
         try {
-          const rel = relative(root, realpathSync(dir))
-          if (rel && !rel.startsWith('..') && !isAbsolute(rel)) prefixes.push(`${rel}/`)
+          const rel = purgeRelative(root, realpathSync(dir))
+          if (rel && !rel.startsWith('..') && !isAbsolute(rel)) prefixes.push(rel.split(purgeSep).join('/'))
         } catch { /* the next guard dir still gets its check */ }
       }
     }

@@ -2506,6 +2506,42 @@ try {
       }
     }
 
+    // The win32 shape (ALAT-409, the relative() call injected through
+    // ALATE_TEST_PATH_PLATFORM — not dependent on the runner OS): a guard directory
+    // nested inside the source gives relative() a two-component path, and the stored row
+    // paths use '/'. The OS separator must be normalized before the prefix push: the raw
+    // `nested\cfg/` prefix matches no stored row, so a secret-free row below a nested
+    // config or database directory would survive the purge on a native Windows server.
+    // The nested/other row pins the normalized prefixes against an over-broad 'nested/'
+    // match.
+    {
+      const pnParent = mkdtempSync(join(tmp, 'purge-pn-'));
+      const pnSrc = join(pnParent, 'data');
+      const pnConf = join(pnSrc, 'nested', 'cfg');
+      const pnDbDir = join(pnSrc, 'nested', 'db');
+      mkdirSync(pnConf, { recursive: true });
+      mkdirSync(pnDbDir, { recursive: true });
+      const pnDb = join(pnDbDir, 'state-pn.db');
+      writeFileSync(join(pnConf, 'server-config.json'), JSON.stringify({ apiKey: 'short397' }));
+      seedSnapshotDb(pnDb, pathSource(resolve(pnSrc)), [
+        ['nested/cfg/x.txt', Buffer.from('# nested\n')],
+        ['nested/other/x.txt', Buffer.from('# other\n')],
+        ['innocent-pn.txt', Buffer.from('a benign source file.\n')],
+      ]);
+      const pn = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(pnConf, 'server-config.json'), '--db', pnDb, '--interval', '100000'], { ...serverEnv, ALATE_TEST_PATH_PLATFORM: 'win32' });
+      try {
+        const pnErr = collectErr(pn);
+        const pnBase = await waitBoot(pn, 'pn purge server');
+        const pnFiles = JSON.parse(await (await fetch(new URL('/api/files', pnBase))).text()).files.map(f => f.path).sort();
+        assert.deepEqual(pnFiles, ['innocent-pn.txt', 'nested/other/x.txt'], `the nested guard-dir row is purged and the nested non-guard row stays: ${JSON.stringify(pnFiles)}`);
+        const pnLine = assertPurgeLine(pnErr(), 'pn');
+        assert.ok(pnLine.includes('nested/cfg/x.txt'), `the purge line names the nested guard-dir row: ${pnLine.slice(0, 300)}`);
+        assert.ok(!pnLine.includes('nested/other/x.txt'), 'the purge line does not name the nested non-guard row');
+      } finally {
+        await stopServer(pn);
+      }
+    }
+
     // A guard directory equal to the source root: relative() returns '' and the
     // `rel &&` guard must keep the empty prefix from matching every row.
     {
