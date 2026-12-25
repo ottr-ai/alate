@@ -1967,7 +1967,8 @@ try {
       const key19Files = async () => JSON.parse(await (await fetch(new URL('/api/files', key19Base))).text()).files.map(f => f.path);
       assert.deepEqual(await key19Files(), ['README.md'], 'the boot import stored the prose file holding the 19-character key');
       writeFileSync(join(keySrc, 'key19.txt'), key19);
-      const key19Ok = await key19Post('/api/import', { source: keySrc, kind: 'path' });
+      const key19Ok = await key19Post('/api/import',
+        { source: keySrc, kind: 'path' });
       const key19OkText = await key19Ok.text();
       assert.equal(key19Ok.status, 200, `a keyed import of a source holding the 19-character key imports: ${key19Ok.status} ${key19OkText.slice(0, 200)}`);
       assert.deepEqual(await key19Files(), ['README.md', 'key19.txt'], 'the 19-character import stores the source');
@@ -1984,7 +1985,8 @@ try {
       const key20Files = async () => JSON.parse(await (await fetch(new URL('/api/files', key20Base))).text()).files.map(f => f.path);
       assert.deepEqual(await key20Files(), ['README.md', 'key19.txt'], 'the boot import stores the source; neither boot file holds the floor key');
       writeFileSync(join(keySrc, 'key20.txt'), key20);
-      const keyFloor = await key20Post('/api/import', { source: keySrc, kind: 'path' });
+      const keyFloor = await key20Post('/api/import',
+        { source: keySrc, kind: 'path' });
       const keyFloorText = await keyFloor.text();
       assert.equal(keyFloor.status, 403, `a keyed import of a source holding the 20-character key refuses: ${keyFloor.status} ${keyFloorText.slice(0, 200)}`);
       assert.ok(keyFloorText.includes(`refusing a source file that contains the server's own API key or token: key20.txt`), `the refusal names the secret check and the file: ${keyFloorText.slice(0, 200)}`);
