@@ -3826,15 +3826,13 @@ exit 0
   r = await postImport(JSON.stringify({ source: data, kind: 'bogus' }));
   assert.equal(r.status, 400);
 
-  // ALAT-410: the import walk skips only the exact .git name — every repo clone carries
-  // one, and on Windows '.GIT' names the same directory — so the clone's hooks and
-  // config never enter the stored snapshot; a file whose name merely holds '~1' stays
-  // stored. Every other segment isGitSegment matches is an alias form ('.GIT', '.git.',
-  // '.git ', 'git~<n>'): ordinary content on POSIX, a .git alias on NTFS, and the
-  // editor's safeRelPath refuses the same set for writes (ALAT-386). The walk refuses
-  // the import with the path named instead of dropping the entry silently: readdirSync
-  // returns long names, so Windows meets only the plain name here, and a silent skip on
-  // POSIX would lose committed files from the snapshot and the provision without a note.
+  // ALAT-410: the import walk skips only the exact .git name, which every repo clone
+  // carries, so the clone's hooks and config never enter the stored snapshot; a file
+  // whose name merely holds '~1' stays stored. Every other segment isGitSegment matches
+  // is an alias form ('.GIT', '.git.', '.git ', 'git~<n>'), and the editor's safeRelPath
+  // refuses the same set for writes (ALAT-386). The walk refuses the import with the
+  // path named: a silent skip would lose committed files from the snapshot and the
+  // provision without a note.
   const dataGit = join(tmp, 'data-git-plain');
   mkdirSync(join(dataGit, '.git', 'refs'), { recursive: true });
   mkdirSync(join(dataGit, 'keep'), { recursive: true });

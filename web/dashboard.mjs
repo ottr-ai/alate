@@ -991,14 +991,14 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null) {
       const walk = (dir, sub = '') => {
         for (const entry of readdirSync(dir, { withFileTypes: true })) {
           const rel = sub ? `${sub}/${entry.name}` : entry.name;
-          // Only the exact .git name skips: every repo clone carries one, and on Windows
-          // '.GIT' names the same directory, so the clone's hooks and config never enter
-          // the stored snapshot. Every other segment isGitSegment matches is an alias
-          // form ('.GIT', '.git.', '.git ', 'git~<n>'): ordinary content on POSIX, a
-          // .git alias on NTFS, and safeRelPath refuses the same set for writes. The
-          // walk refuses it with the path named (ALAT-410): a silent skip would drop
-          // ordinary files from the snapshot and the provision without a note.
-          // readdirSync returns long names, so Windows meets only the plain name here.
+          // Only the exact .git name skips. Every repo clone carries one, and the skip
+          // keeps its hooks and config out of the stored snapshot. Every other segment
+          // that isGitSegment matches is an alias form ('.GIT', '.git.', '.git ',
+          // 'git~<n>'): an alias of .git on NTFS or a case-insensitive volume, ordinary
+          // content elsewhere. safeRelPath refuses the same set for writes. The walk
+          // refuses it with the path named (ALAT-410): a silent skip would drop ordinary
+          // files from the snapshot and the provision without a note. On Windows,
+          // readdirSync returns long names, so the short name GIT~1 of .git never shows.
           if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '__pycache__') continue;
           if (isGitSegment(entry.name)) throw Object.assign(new Error(`refusing a .git alias segment: ${rel}`), { status: 400 });
           if (entry.isSymbolicLink() || /[\\:\0]/.test(rel)) throw Object.assign(new Error(`unsafe snapshot path: ${rel}`), { status: 400 });
