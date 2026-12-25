@@ -14171,6 +14171,88 @@ process.exit(0);
     }
   }
 
+  // ALAT-395: a dashboard commit must refresh config.update, not only dashState.update.
+  // /health reads config.update (lastChecked, remoteSha): writeResult stopped its refresh
+  // at dashState.update, so behind and lastChecked kept the last dashCheck's values until
+  // the next tick (up to the 900 s interval). Dedicated server: an hour-long dash interval
+  // so no dashCheck can refresh the stored block during the case, and a local bare remote
+  // under the ALATE_TEST_GH_BASE tree so the edit's push and ls-remote never touch the
+  // network.
+  {
+    const cfg395 = join(tmp, 'server-config-395.json');
+    const db395 = join(tmp, 'state-395.db');
+    const bare395 = join(tmp, 'gh', 'demo', 'alat395'); // ALATE_TEST_GH_BASE serves demo/alat395
+    const seed395 = join(tmp, 'seed395');
+    assert.equal(git(['init', '-q', '--bare', '-b', 'main', bare395]).status, 0);
+    mkdirSync(join(seed395, 'user', 'omp', 'agent'), { recursive: true });
+    mkdirSync(join(seed395, 'user', 'omp', 'plugins'), { recursive: true });
+    mkdirSync(join(seed395, 'projects'), { recursive: true });
+    writeFileSync(join(seed395, 'demo-rule.md'), '---\ndescription: demo rule\n---\n\nBody\n');
+    writeFileSync(join(seed395, 'AGENTS.md'), '# data repo instructions\n');
+    writeFileSync(join(seed395, 'user', 'omp', 'agent', 'config.yml'), 'model: test\n');
+    writeFileSync(join(seed395, 'user', 'omp', 'plugins', 'package.json'), JSON.stringify({ dependencies: {} }));
+    writeFileSync(join(seed395, 'projects', 'projects.json'), JSON.stringify({ contextFiles: [], projects: {} }));
+    assert.equal(git(['-C', seed395, 'init', '-q', '-b', 'main']).status, 0);
+    assert.equal(git(['-C', seed395, 'add', '-A']).status, 0);
+    assert.equal(git(['-C', seed395, '-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-qm', 'init']).status, 0);
+    assert.equal(git(['-C', seed395, 'push', '-q', bare395, 'HEAD:main']).status, 0);
+    const child395 = spawnServer(['--port', '0', '--config', cfg395, '--db', db395, '--interval', '3600', '--update-interval', '3600']);
+    try {
+      const { apiKey: key395, base: base395 } = await new Promise((res, rej) => {
+        let buf = '';
+        child395.stdout.on('data', chunk => {
+          buf += chunk;
+          const k = /alate API key: (\S+)\n/.exec(buf);
+          const l = /alate server on (http:\/\/127\.0\.0\.1:\d+)\n/.exec(buf);
+          if (k && l) res({ apiKey: k[1], base: l[1] });
+        });
+        child395.once('exit', code => rej(new Error(`ALAT-395 server exited early (${code})`)));
+        setTimeout(() => rej(new Error(`ALAT-395 server did not start; got: ${buf}`)), 10_000).unref();
+      });
+      // The path string ends its line: zero-deps.test.mjs reads `import'` plus a later quote as a module specifier.
+      const importPath = '/api/import'
+      const call395 = (path, method = 'GET', bodyObj) => fetch(new URL(path, base395), {
+        method,
+        ...(bodyObj === undefined ? {} : { body: JSON.stringify(bodyObj) }),
+        headers: { ...(bodyObj === undefined ? {} : { 'Content-Type': 'application/json' }), Authorization: `Bearer ${key395}` },
+      });
+      let r395 = await call395(importPath, 'POST', { source: 'https://github.com/demo/alat395.git', kind: 'repo' });
+      assert.equal(r395.status, 200, `the ALAT-395 fixture imports: ${JSON.stringify(await r395.json()).slice(0, 300)}`);
+      r395 = await call395('/provision', 'POST', {});
+      assert.equal(r395.status, 200);
+      const provBody395 = await r395.json();
+      assert.equal(provBody395.ok, true, `the fixture provisions green: ${JSON.stringify(provBody395.results?.map(x => [x.script, x.code, x.output.slice(-300)]))}`);
+      const before395 = await (await call395('/health')).json();
+      assert.equal(before395.pending, false, 'the provisioned baseline is current before the edit');
+      assert.equal(before395.update.behind, false, 'nothing is behind before the edit');
+      assert.ok(before395.update.lastChecked, 'the import records lastChecked');
+      const ruleFile = await (await call395('/api/file?path=demo-rule.md')).json();
+      assert.equal(ruleFile.binary, false);
+      r395 = await call395('/api/file', 'PUT', { path: 'demo-rule.md', base: ruleFile.hash, content: `${ruleFile.content}\nALAT-395 edit\n`, message: 'test: alat-395 dashboard commit' });
+      assert.equal(r395.status, 200, `the repo-source PUT commits: ${JSON.stringify(await r395.json()).slice(0, 300)}`);
+      const put395 = await (await call395('/api/state')).json();
+      assert.equal(put395.update?.remoteSha, put395.source?.importedSha, 'the write pointed dashState.update at the new commit');
+      // /health right after the edit: the stored update block answers fresh, not with the
+      // last dashCheck's values. pending is true here by design: the new commit is not
+      // provisioned yet (the provision route keeps pending false only for its own commit).
+      const after395 = await (await call395('/health')).json();
+      assert.notEqual(after395.update.lastChecked, before395.update.lastChecked, 'the dashboard write refreshes config.update.lastChecked at once, not at the next dashCheck');
+      assert.equal(after395.update.behind, true, 'the provisioned baseline is behind the new commit right after the edit');
+      assert.equal(after395.pending, true, 'the unprovisioned commit stays pending');
+      // Provisioning the new commit settles the pair: pending false, behind false, and the
+      // edit's lastChecked survives (no dashCheck ran in between: the hour-long interval).
+      r395 = await call395('/provision', 'POST', {});
+      assert.equal(r395.status, 200);
+      const prov2395 = await r395.json();
+      assert.equal(prov2395.ok, true, `the edited snapshot provisions green: ${JSON.stringify(prov2395.results?.map(x => [x.script, x.code, x.output.slice(-300)]))}`);
+      const settled395 = await (await call395('/health')).json();
+      assert.equal(settled395.pending, false, 'pending is false once the dashboard commit is provisioned');
+      assert.equal(settled395.update.behind, false, 'behind is false once the dashboard commit is provisioned: writeResult pointed config.update.remoteSha at the new commit');
+      assert.equal(settled395.update.lastChecked, after395.update.lastChecked, 'the provision does not clobber the edit\'s lastChecked');
+    } finally {
+      await stopServer(child395);
+    }
+  }
 } finally {
   const left = await stopAllServers();
   assert.deepEqual(left, [], `teardown left ${left.length} server(s) alive: ${left.map(p => p.pid).join(', ')}`);

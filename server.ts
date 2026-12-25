@@ -1068,12 +1068,20 @@ async function queuedDashboardWrite(reply: FastifyReply, work: () => Promise<{ [
 
 // The write landed: point the repo source's update block at the new commit (the same
 // refresh selectSource does after an import), persist, and queue the snapshot-change
-// update check. Returns the editor's response payload shape.
+// update check. /health reads config.update, not dashState.update: the repo branch below
+// points the stored block (remoteSha, lastChecked) at the new commit too, so behind and
+// lastChecked answer fresh instead of the last dashCheck's values. Returns the editor's
+// response payload shape.
 function writeResult(res: { state: StateDef; commit: string; pushed: boolean; warning?: string }): { [key: string]: unknown } {
   dashState = res.state
   dashState.update = dashState.source.kind === 'repo'
     ? { checkedAt: new Date().toISOString(), remoteSha: dashState.source.importedSha, available: false, ahead: null }
     : null
+  if (dashState.update) {
+    config.update.remoteSha = dashState.source.importedSha ?? ''
+    config.update.lastChecked = dashState.update.checkedAt
+    saveConfig(config)
+  }
   persistDash()
   // Every committed edit changed the stored snapshot, path edits included; the
   // stored update rows follow at once, never at the next timer tick.
