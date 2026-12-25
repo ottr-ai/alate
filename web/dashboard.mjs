@@ -990,11 +990,17 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null) {
       /** @param {string} dir @param {string} [sub] */
       const walk = (dir, sub = '') => {
         for (const entry of readdirSync(dir, { withFileTypes: true })) {
-          // The .git skip also covers the NTFS alias segments isGitSegment names: on
-          // Windows 'GIT~1' and '.git.' name the .git directory, and walking it would
-          // store hooks and config the snapshot must never carry.
-          if (isGitSegment(entry.name) || entry.name === 'node_modules' || entry.name === '__pycache__') continue;
           const rel = sub ? `${sub}/${entry.name}` : entry.name;
+          // Only the exact .git name skips: every repo clone carries one, and on Windows
+          // '.GIT' names the same directory, so the clone's hooks and config never enter
+          // the stored snapshot. Every other segment isGitSegment matches is an alias
+          // form ('.GIT', '.git.', '.git ', 'git~<n>'): ordinary content on POSIX, a
+          // .git alias on NTFS, and safeRelPath refuses the same set for writes. The
+          // walk refuses it with the path named (ALAT-410): a silent skip would drop
+          // ordinary files from the snapshot and the provision without a note.
+          // readdirSync returns long names, so Windows meets only the plain name here.
+          if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '__pycache__') continue;
+          if (isGitSegment(entry.name)) throw Object.assign(new Error(`refusing a .git alias segment: ${rel}`), { status: 400 });
           if (entry.isSymbolicLink() || /[\\:\0]/.test(rel)) throw Object.assign(new Error(`unsafe snapshot path: ${rel}`), { status: 400 });
           const file = join(dir, entry.name);
           // assertSourceInside re-realpaths the root per call, so a top-level symlink

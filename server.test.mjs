@@ -3826,22 +3826,61 @@ exit 0
   r = await postImport(JSON.stringify({ source: data, kind: 'bogus' }));
   assert.equal(r.status, 400);
 
-  // ALAT-386: the import walk skips every segment that reaches a .git directory, so the
-  // NTFS alias names ('.git.', 'GIT~1') and their contents never enter the stored
-  // snapshot; a file whose name merely holds '~1' stays stored.
-  const dataGit = join(tmp, 'data-git-alias');
-  mkdirSync(join(dataGit, 'GIT~1'), { recursive: true });
-  mkdirSync(join(dataGit, '.git.'), { recursive: true });
+  // ALAT-410: the import walk skips only the exact .git name — every repo clone carries
+  // one, and on Windows '.GIT' names the same directory — so the clone's hooks and
+  // config never enter the stored snapshot; a file whose name merely holds '~1' stays
+  // stored. Every other segment isGitSegment matches is an alias form ('.GIT', '.git.',
+  // '.git ', 'git~<n>'): ordinary content on POSIX, a .git alias on NTFS, and the
+  // editor's safeRelPath refuses the same set for writes (ALAT-386). The walk refuses
+  // the import with the path named instead of dropping the entry silently: readdirSync
+  // returns long names, so Windows meets only the plain name here, and a silent skip on
+  // POSIX would lose committed files from the snapshot and the provision without a note.
+  const dataGit = join(tmp, 'data-git-plain');
+  mkdirSync(join(dataGit, '.git', 'refs'), { recursive: true });
   mkdirSync(join(dataGit, 'keep'), { recursive: true });
-  writeFileSync(join(dataGit, 'GIT~1', 'hooks.md'), 'git hooks must not store\n');
-  writeFileSync(join(dataGit, '.git.', 'config.md'), 'git config must not store\n');
+  writeFileSync(join(dataGit, '.git', 'config'), 'git config must not store\n');
   writeFileSync(join(dataGit, 'keep', 'legit~1.md'), 'a legal tilde name stores\n');
   writeFileSync(join(dataGit, 'demo-rule.md'), '---\ndescription: demo rule\n---\n\nBody\n');
   r = await postImport(JSON.stringify({ source: dataGit, kind: 'path' }));
   assert.equal(r.status, 200);
   const aliasStored = (await (await get('/api/files')).json()).files.map(f => f.path);
-  assert.ok(!aliasStored.some(p => p.startsWith('GIT~1/') || p.startsWith('.git./')), `the alias segments store nothing: ${JSON.stringify(aliasStored)}`);
+  assert.ok(!aliasStored.some(p => p === '.git/config' || p.startsWith('.git/')), `the plain .git stores nothing: ${JSON.stringify(aliasStored)}`);
   assert.ok(aliasStored.includes('keep/legit~1.md'), `a legal tilde name stores: ${JSON.stringify(aliasStored)}`);
+
+  // One fixture per alias class: the bare file name (the finding's example), a
+  // directory alias, and the case variant Windows treats as the same directory. Each
+  // import refuses with 400 and its error names the refused path, so no entry is ever
+  // dropped without a message; the ROLLBACK keeps the previous snapshot whole.
+  const refuseGitAlias = async (dir, rel) => {
+    writeFileSync(join(dir, 'demo-rule.md'), '---\ndescription: demo rule\n---\n\nBody\n');
+    const res = await postImport(JSON.stringify({ source: dir, kind: 'path' }));
+    assert.equal(res.status, 400, `${rel}: the alias import refuses`);
+    const error = (await res.json()).error;
+    assert.ok(error.includes(rel), `${rel}: the refusal names the path: ${error}`);
+  };
+  const dataGitFile = join(tmp, 'data-git-refuse-file');
+  mkdirSync(join(dataGitFile, 'notes'), { recursive: true });
+  writeFileSync(join(dataGitFile, 'notes', 'git~1'), 'ordinary posix content\n');
+  await refuseGitAlias(dataGitFile, 'notes/git~1');
+  const dataGitDot = join(tmp, 'data-git-refuse-dir');
+  mkdirSync(join(dataGitDot, 'notes', '.git.'), { recursive: true });
+  writeFileSync(join(dataGitDot, 'notes', '.git.', 'config.md'), 'alias dir content\n');
+  await refuseGitAlias(dataGitDot, 'notes/.git.');
+  const dataGitCase = join(tmp, 'data-git-refuse-case');
+  mkdirSync(join(dataGitCase, 'notes', '.GIT'), { recursive: true });
+  writeFileSync(join(dataGitCase, 'notes', '.GIT', 'config'), 'case variant content\n');
+  await refuseGitAlias(dataGitCase, 'notes/.GIT');
+
+  // The acceptance's named case: a file at notes/git~1.md is not a segment alias
+  // (isGitSegment needs the bare git~1 tail), so the import stores it — the file never
+  // drops without a message, and an over-broad refusal would fail here.
+  const dataGitMd = join(tmp, 'data-git-tilde-md');
+  mkdirSync(join(dataGitMd, 'notes'), { recursive: true });
+  writeFileSync(join(dataGitMd, 'notes', 'git~1.md'), 'ordinary posix content\n');
+  r = await postImport(JSON.stringify({ source: dataGitMd, kind: 'path' }));
+  assert.equal(r.status, 200, 'a notes/git~1.md file is ordinary content the import stores');
+  const mdStored = (await (await get('/api/files')).json()).files.map(f => f.path);
+  assert.ok(mdStored.includes('notes/git~1.md'), `a notes/git~1.md file stores: ${JSON.stringify(mdStored)}`);
 
   // The alias rule itself, unit-level (ALAT-398): the multi-dot and multi-digit edge
   // forms (NTFS strips every trailing dot and space, and the 8.3 tail is GIT~<digits>),
