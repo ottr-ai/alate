@@ -431,6 +431,7 @@ const NOTE_SLOT = { create: 'bundles', 'turn-on': 'bundles', assign: 'projects',
 async function runBundleAction(body, btn, status) {
   if (status) { status.className = 'status'; status.textContent = 'Committing and pushing…'; }
   if (btn) btn.disabled = true;
+  busy = true;
   try {
     const res = await apiBundle(body);
     await afterWrite(res);
@@ -453,6 +454,8 @@ async function runBundleAction(body, btn, status) {
   } catch (e) {
     if (status) { status.className = 'status error'; status.textContent = e.message; }
     if (btn) btn.disabled = false;
+  } finally {
+    busy = false;
   }
 }
 
@@ -1335,7 +1338,22 @@ $('files-toggle').addEventListener('click', () => {
   $('files-toggle').setAttribute('aria-expanded', String(open));
 });
 
-// Poll so server-side imports and update checks show up. Never repaint a view with input in it.
+// True when a poll repaint would destroy unfinished work in the galley: a picker the
+// visitor moved off its fresh-render state (the "Add bundle…" placeholder, or a shelf
+// picker moved past its first option) loses the choice, an open confirm closes, and
+// focus falls to <body>. Only the DOM rebuild defers; the tick's state refresh still
+// runs. Exported for the server.test.mjs DOM shim.
+export function galleyInUse() {
+  const galley = $('galley');
+  return [...galley.querySelectorAll('select')].some((sel) => sel.selectedIndex > 0)
+    || !!galley.querySelector('.confirm:not([hidden])')
+    || galley.contains(document.activeElement);
+}
+
+// Poll so server-side imports and update checks show up. Never repaint a view with input
+// in it: the index's inline name field skips the whole tick (.tree-new), and a galley
+// holding unfinished work — a picker choice, an open confirm, or keyboard focus — keeps
+// its DOM and only misses that repaint; the state refresh above still runs.
 setInterval(async () => {
   if (busy || document.hidden || !state || !state.source || $('tree').querySelector('.tree-new')) return;
   try {
@@ -1343,7 +1361,7 @@ setInterval(async () => {
     renderShell();
     renderTree();
     const v = parseRoute().view;
-    if (v === 'overview' || v === 'updates') render();
+    if ((v === 'overview' || v === 'updates') && !galleyInUse()) render();
   } catch { /* the next tick retries; load() shows hard failures */ }
 }, 60000);
 

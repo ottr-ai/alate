@@ -10693,6 +10693,262 @@ exit 0
     }
   }
 
+  // 82. The poll guard (ALAT-370): the 60 s poll must not repaint a galley that holds
+  // unfinished input, and a bundle action must hold busy for its whole commit window
+  // (saveFile and deleteFile do that through setBusy; runBundleAction never did), so a
+  // tick during a commit cannot replace the section status with a detached element.
+  // Same listener-recording boot as section 81, with three stub differences: setInterval
+  // captures the poll callback so the test fires ticks directly, querySelector matches
+  // the two selectors the tick's guard reads ('.tree-new' for the index and
+  // '.confirm:not([hidden])' for the turn-on step) while everything else gets the fresh
+  // element answer that renderShell expects, and contains() walks the subtree so the
+  // focus check runs against real rendered elements.
+  {
+    const ids182 = new Map();
+    const globals182 = ['document', 'window', 'Node', 'navigator', 'matchMedia', 'localStorage', 'location', 'setInterval', 'fetch'];
+    const saved182 = Object.fromEntries(globals182.map((g) => [g, Object.getOwnPropertyDescriptor(globalThis, g)]));
+    class StubNode182 {}
+    class StubText182 extends StubNode182 {
+      constructor(text) { super(); this.text = text; }
+      get textContent() { return this.text; }
+    }
+    class StubEl182 extends StubNode182 {
+      constructor(tag) {
+        super();
+        this.tag = tag;
+        this.children = [];
+        this.attrs = {};
+        this.dataset = {};
+        this.style = { setProperty() {} };
+        this.hidden = false;
+        this.scrollTop = 0;
+        this._text = null;
+        this.listeners = {};
+      }
+      get textContent() { return this._text != null ? this._text : this.children.map((c) => c.textContent).join(''); }
+      set textContent(v) { this._text = String(v); this.children.length = 0; }
+      get className() { return this.attrs.class || ''; }
+      set className(v) { this.attrs.class = v; }
+      get classList() { return { toggle() {}, remove() {}, add() {}, contains: () => false }; }
+      get disabled() { return this._disabled182; }
+      set disabled(v) { this._disabled182 = v === true; }
+      get value() { return this.attrs.value || ''; }
+      set value(v) { this.attrs.value = String(v); }
+      get firstChild() { return this.children[0]; }
+      get title() { return this.attrs.title || ''; }
+      set title(v) { this.attrs.title = v; }
+      setAttribute(k, v) { this.attrs[k] = v; }
+      removeAttribute(k) { delete this.attrs[k]; }
+      append(...kids) { for (const k of kids) if (k != null && k !== false) this.children.push(k); }
+      addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+      fire(type, ev) { for (const fn of this.listeners[type] || []) fn(ev || { preventDefault() {} }); }
+      focus() {}
+      subtree() { const out = []; const walk = (el) => { out.push(el); for (const c of el.children || []) walk(c); }; walk(this); return out; }
+      contains(node) { return node != null && this.subtree().includes(node); }
+      querySelector(sel) {
+        if (sel === '.confirm:not([hidden])') return this.subtree().find((el) => el.attrs && el.attrs.class === 'confirm' && !el.hidden) ?? null;
+        if (sel === '.tree-new') return this.subtree().find((el) => el.attrs && el.attrs.class === 'tree-new') ?? null;
+        return new StubEl182('div'); // renderShell's [data-view="updates"] probe and friends
+      }
+      querySelectorAll() { return []; }
+    }
+    const document182 = {
+      documentElement: new StubEl182('html'),
+      body: new StubEl182('body'),
+      hidden: false,
+      activeElement: null,
+      createElement: (tag) => new StubEl182(tag),
+      createTextNode: (t) => new StubText182(String(t)),
+      getElementById: (id) => {
+        if (!ids182.has(id)) ids182.set(id, new StubEl182('div'));
+        return ids182.get(id);
+      },
+    };
+    const now182 = new Date().toISOString();
+    const state182 = {
+      source: { kind: 'repo', name: 'demo/data', ref: 'main', importedSha: 'c'.repeat(64), importedAt: now182 },
+      updates: { updates: [], checkedAt: now182 },
+      inventory: {
+        rules: [], warnings: [],
+        user: {
+          configFiles: [], others: [], extensions: [],
+          skills: [
+            { path: 'user/omp/agent/skills/shared/SKILL.md', name: 'shared', description: 'Installs everywhere.', origin: 'https://github.com/demo/shared', bundles: ['core'], shelf: false },
+            { path: 'user/omp/agent/skills/mshelf/SKILL.md', name: 'mshelf', description: 'Waiting on the shelf.', origin: 'https://github.com/demo/mshelf', bundles: [], shelf: true },
+          ],
+          plugins: [],
+        },
+        bundles: [
+          { name: 'core', files: ['skills.txt'], skills: ['shared'], plugins: [], items: { apt: [], tools: [], env: [], requirements: [] } },
+        ],
+        projects: {
+          contextFiles: [],
+          named: [
+            { name: 'alpha', extras: 0, files: 0, live: 'off', bundles: [], entries: [], effective: { skills: [{ item: 'shared', source: 'core' }], plugins: [], apt: [], env: [], requirements: [], tools: [] } },
+          ],
+        },
+      },
+    };
+    const files182 = [{ path: 'apt.txt', bytes: 40 }, { path: 'bundles/core/skills.txt', bytes: 24 }];
+    // The plain boot's state: the same repo with no bundles and no shelf flag, so the
+    // Bundles part renders the turn-on step and its confirm instead of the board.
+    const plainState182 = {
+      source: state182.source,
+      updates: state182.updates,
+      inventory: {
+        rules: [], warnings: [],
+        user: {
+          configFiles: [], others: [], extensions: [],
+          skills: state182.inventory.user.skills.map((s) => ({ path: s.path, name: s.name, description: s.description, origin: s.origin })),
+          plugins: [],
+        },
+        bundles: [],
+        projects: { contextFiles: [], named: [{ name: 'alpha', extras: 0, files: 0, live: 'off', bundles: [], entries: [] }] },
+      },
+    };
+    const posts182 = [];
+    const gets182 = [];
+    let plain182 = false;      // per-boot /api/state answer: plainState182 when true
+    let hold182 = false;       // the next POST /api/bundle stays pending until released
+    let release182 = null;
+    let refuse182 = false;     // the next POST /api/bundle answers the 400 shape
+    const fetch182 = async (url, opts = {}) => {
+      const u = String(url);
+      const method = String(opts.method || 'GET').toUpperCase();
+      if (method === 'POST' && u.includes('/api/bundle')) {
+        posts182.push(JSON.parse(opts.body));
+        if (hold182) return new Promise((res) => { release182 = res; });
+        if (refuse182) return { ok: false, status: 400, json: async () => ({ error: 'bundles/core: unknown skill "ghost"' }) };
+        return { ok: true, status: 200, json: async () => ({ ok: true, commit: 'f'.repeat(64), pushed: true, state: state182 }) };
+      }
+      if (method === 'GET') gets182.push({ url: u });
+      const st = plain182 ? plainState182 : state182;
+      const out = u.includes('/api/state') ? st : u.includes('/api/files') ? { files: files182 } : u.includes('/api/settings') ? {} : null;
+      return { ok: true, status: 200, json: async () => out };
+    };
+    let tick182 = null;
+    try {
+      Object.assign(globalThis, {
+        document: document182,
+        window: { addEventListener() {} },
+        Node: StubNode182,
+        navigator: {},
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+        localStorage: { getItem: () => null, setItem() {} },
+        location: { hash: '#/' },
+        setInterval: (fn) => { tick182 = fn; return 0; },
+      });
+      globalThis.fetch = fetch182;
+      const app182 = await import('./web/app.js?alat370guard');
+      const galley182 = document182.getElementById('galley');
+      const settle182 = async (cond) => {
+        for (let i = 0; i < 500 && !cond(); i++) await new Promise((r) => setTimeout(r, 10));
+        return cond();
+      };
+      assert.ok(await settle182(() => galley182.children.length > 0), 'the stubbed dashboard rendered the bundles overview');
+      const flat182 = (el, out = []) => { out.push(el); for (const c of el.children || []) flat182(c, out); return out; };
+
+      // a. A fresh board holds nothing: no picker moved off its first option, no confirm
+      // open, no focus inside the galley.
+      assert.equal(app182.galleyInUse(), false, 'a fresh overview is not in use');
+
+      // b. The picker branch: a select moved past its first option (the "Add bundle…"
+      // placeholder, or a shelf picker moved off its first bundle) holds the galley; a
+      // select at its fresh-render state does not. The stub board carries no real
+      // selectedIndex, so the branch runs against injected selects.
+      const realQSA182 = galley182.querySelectorAll;
+      galley182.querySelectorAll = () => [{ selectedIndex: 2 }];
+      assert.equal(app182.galleyInUse(), true, 'a picker moved off its first option holds the galley');
+      galley182.querySelectorAll = () => [{ selectedIndex: 0 }, { selectedIndex: 0 }];
+      assert.equal(app182.galleyInUse(), false, 'pickers at their fresh-render state do not hold the galley');
+      galley182.querySelectorAll = realQSA182;
+
+      // c. The focus branch, against real rendered elements: a shelf Add button holds
+      // the galley, focus outside it does not.
+      const shelfBtn182 = flat182(galley182.children[0]).find((e) => e.tag === 'button' && e.textContent === 'Add to bundle');
+      assert.ok(shelfBtn182, 'the shelf Add button rendered');
+      document182.activeElement = shelfBtn182;
+      assert.equal(app182.galleyInUse(), true, 'focus inside the galley holds it');
+      document182.activeElement = document182.body;
+      assert.equal(app182.galleyInUse(), false, 'focus outside the galley does not hold it');
+      document182.activeElement = null;
+
+      // d. A bundle action holds busy for its whole commit window: a tick that lands
+      // while the POST pends skips even the state refresh, and the tick works again once
+      // finally cleared busy (after a success and after a refusal).
+      const stateGets182 = () => gets182.filter((g) => g.url.includes('/api/state')).length;
+      const sheetBefore182 = galley182.children[0];
+      const shelfPart182 = flat182(sheetBefore182).find((e) => e.attrs && e.attrs['aria-label'] === 'Not in any bundle');
+      const shelfRow182 = flat182(shelfPart182).find((e) => e.tag === 'li' && e.children[0].textContent === 'mshelf');
+      const addBtn182 = shelfRow182.children.find((c) => c.tag === 'button' && c.textContent === 'Add to bundle');
+      shelfRow182.children.find((c) => c.tag === 'select').value = 'core';
+      hold182 = true;
+      addBtn182.fire('click');
+      assert.ok(await settle182(() => posts182.length === 1), 'the action POSTed /api/bundle');
+      const gHeld182 = stateGets182();
+      await tick182();
+      assert.equal(stateGets182(), gHeld182, 'a tick during the pending commit skips the state refresh');
+      hold182 = false;
+      release182({ ok: true, status: 200, json: async () => ({ ok: true, commit: 'f'.repeat(64), pushed: true, state: state182 }) });
+      assert.ok(await settle182(() => galley182.children[0] !== sheetBefore182), 'the success answer re-rendered the overview');
+      const gAfter182 = stateGets182();
+      await tick182();
+      assert.ok(stateGets182() > gAfter182, 'the tick refreshes state again once busy cleared');
+      refuse182 = true;
+      const addBtn182b = flat182(flat182(galley182.children[0]).find((e) => e.attrs && e.attrs['aria-label'] === 'Not in any bundle'))
+        .find((e) => e.tag === 'button' && e.textContent === 'Add to bundle');
+      addBtn182b.fire('click');
+      assert.ok(await settle182(() => posts182.length === 2), 'the refused action still POSTed');
+      assert.ok(await settle182(() => {
+        const s = flat182(galley182.children[0]).find((e) => e.attrs && e.attrs.class === 'status error' && e.attrs.role === 'alert');
+        return s && s.textContent === 'bundles/core: unknown skill "ghost"';
+      }), 'the refusal lands in the section status');
+      const gRef182 = stateGets182();
+      await tick182();
+      assert.ok(stateGets182() > gRef182, 'the tick works again after the refusal cleared busy');
+      refuse182 = false;
+
+      // e. An open confirm and focus on its button survive a tick: the state refresh
+      // runs, but the sheet keeps its identity. Closing the confirm and moving focus
+      // away frees the next tick to repaint.
+      plain182 = true;
+      const beforePlain182 = galley182.children[0];
+      await import('./web/app.js?alat370plain');
+      assert.ok(await settle182(() => {
+        const s = galley182.children[0];
+        return s && s !== beforePlain182 && flat182(s).some((el) => el.attrs && el.attrs.id === 'turn-on-bundles');
+      }), 'the plain overview with the turn-on section rendered');
+      const turnOn182 = flat182(galley182.children[0]).find((e) => e.tag === 'button' && e.attrs && e.attrs.id === 'turn-on-bundles');
+      turnOn182.fire('click');
+      const confirm182 = () => flat182(galley182.children[0]).find((e) => e.attrs && e.attrs.class === 'confirm');
+      assert.ok(confirm182() && !confirm182().hidden, 'the press reveals the confirm');
+      const yes182 = flat182(confirm182()).find((e) => e.tag === 'button' && e.textContent === 'Turn on bundles');
+      document182.activeElement = yes182; // the reveal handler focuses it
+      const sheetWithConfirm182 = galley182.children[0];
+      const gConfirm182 = stateGets182();
+      await tick182();
+      assert.ok(stateGets182() > gConfirm182, 'the tick still refreshes state while the confirm is open');
+      assert.equal(galley182.children[0], sheetWithConfirm182, 'the tick does not repaint the sheet while the confirm is open and focused');
+      document182.activeElement = null;
+      await tick182();
+      assert.equal(galley182.children[0], sheetWithConfirm182, 'an open confirm alone holds the sheet');
+      const cancel182 = flat182(confirm182()).find((e) => e.tag === 'button' && e.textContent === 'Cancel');
+      cancel182.fire('click');
+      assert.ok(confirm182().hidden, 'Cancel hides the confirm');
+      document182.activeElement = cancel182;
+      await tick182();
+      assert.equal(galley182.children[0], sheetWithConfirm182, 'focus inside the galley alone holds the sheet');
+      document182.activeElement = null;
+      await tick182();
+      assert.ok(galley182.children[0] !== sheetWithConfirm182, 'the tick repaints once the confirm is closed and focus left the galley');
+    } finally {
+      for (const [g, d] of Object.entries(saved182)) {
+        if (d) Object.defineProperty(globalThis, g, d);
+        else delete globalThis[g];
+      }
+    }
+  }
+
   // Dashboard check: a checklist tick repaints the commit bar (web/app.js) ====
   // A clean bundle list file starts with Commit and push and Discard changes disabled.
   // The Checklist tab builds one checkbox per snapshot item; a tick edits the same draft
