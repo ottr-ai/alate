@@ -68,7 +68,7 @@ async function api(method, url, body) {
 let state = null;        // GET /api/state
 let files = [];          // GET /api/files -> [{ path, bytes }]
 let settings = null;     // GET /api/settings
-let busy = false;        // a write or import is running
+let busy = 0;            // writes and imports running; tickBlocked holds while it is above zero
 const drafts = new Map(); // path -> { base, original, text, binary, bytes, isNew }
 const openFolders = new Set();
 const closedGroups = new Set();
@@ -211,6 +211,7 @@ function treeList(node, depth, keyPrefix, current) {
 // extra() may add one control (the bundle picker of a new skill) before the status line.
 function newEntryButton(det, { what, extra = null, submit }) {
   const btn = h('button', { type: 'button', class: 'tree-add', 'aria-label': 'New ' + what, title: 'New ' + what, text: '+' });
+  gateControl(btn);
   btn.addEventListener('click', () => {
     det.open = true;
     const open = det.querySelector('.tree-new input');
@@ -448,7 +449,7 @@ function focusNote(line) {
 async function runBundleAction(body, btn, status) {
   if (status) { status.className = 'status'; status.textContent = 'Committing and pushing…'; }
   if (btn) btn.disabled = true;
-  busy = true;
+  setBusy(true);
   note = null; // a press supersedes the previous note
   try {
     const res = await apiBundle(body);
@@ -508,7 +509,8 @@ async function runBundleAction(body, btn, status) {
   } finally {
     // The success render can remount a file view (a bundle create from the index +)
     // while busy still holds, and that mount paints the commit buttons disabled.
-    // setBusy repaints them; a bare flag clear would leave them stuck.
+    // setBusy drops the count by one and repaints; a second write that still runs
+    // keeps everything locked, and a bare flag clear would leave the mount stuck.
     setBusy(false);
   }
 }
@@ -670,10 +672,12 @@ function overviewView() {
       // The label wraps its select (implicit association) and shows its name in text,
       // like the effective lists' kind labels (rule 8: a visible label per control).
       const pickField = h('label', { class: 'pick' }, h('span', { text: 'Bundle' }), pick);
-      const assignBtn = h('button', { type: 'button', class: 'btn quiet', text: 'Add', disabled: true,
+      const assignBtn = h('button', { type: 'button', class: 'btn quiet', text: 'Add',
         'aria-label': 'Add the chosen bundle to ' + project,
         onclick: () => runBundleAction({ action: 'assign', project, bundle: pick.value }, assignBtn, projectsStatus) });
-      pick.addEventListener('change', () => { assignBtn.disabled = !pick.value; });
+      pick.addEventListener('change', () => { assignBtn.disabled = busy > 0 || !pick.value; });
+      gateControl(pick);
+      gateControl(assignBtn, () => !pick.value);
       // core applies to every project, so its chip has no remove control; a carried "core"
       // entry in projects.json is redundant and shows only as that one chip.
       extras.push(h('ul', { class: 'chips', 'aria-label': 'Bundles of ' + project },
@@ -682,6 +686,7 @@ function overviewView() {
           const label = `Remove ${bn} from ${project}`;
           const btn = h('button', { type: 'button', class: 'chip-x', text: '×', 'aria-label': label, title: label,
             onclick: () => runBundleAction({ action: 'unassign', project, bundle: bn }, btn, projectsStatus) });
+          gateControl(btn);
           return h('li', { class: 'chip' }, h('span', { text: bn }), btn);
         }),
         h('li', { class: 'chip-add' }, pickField, assignBtn)));
@@ -735,6 +740,8 @@ function overviewView() {
         const pickField = h('label', { class: 'pick' }, h('span', { text: 'Bundle' }), pick);
         const addBtn = h('button', { type: 'button', class: 'btn quiet', text: 'Add to bundle',
           onclick: () => runBundleAction({ action: 'add', bundle: pick.value, kind: it.kind, name: it.name }, addBtn, shelfStatus) });
+        gateControl(pick);
+        gateControl(addBtn);
         return h('li', null, h('span', { class: 'item', text: it.name }), h('span', { class: 'aside', text: it.kind }), pickField, addBtn);
       }))
       : h('p', { class: 'note', text: 'Every skill and plugin is in a bundle.' }),
@@ -747,6 +754,7 @@ function overviewView() {
     const turnStatus = h('p', { class: 'status', role: 'alert' });
     const turnBtn = h('button', { type: 'button', class: 'btn', id: 'turn-on-bundles', 'aria-controls': 'turn-on-confirm', text: 'Turn on bundles' });
     const turnYes = h('button', { type: 'button', class: 'btn', text: 'Turn on bundles' });
+    gateControl(turnYes);
     const turnCancel = h('button', { type: 'button', class: 'btn quiet', text: 'Cancel' });
     const turnConfirm = h('div', { class: 'confirm', id: 'turn-on-confirm' },
       h('p', { text: 'This makes one commit, "alate: turn on bundles with core", that creates bundles/core/ holding every skill and plugin that installs today.' }),
@@ -897,14 +905,14 @@ const postImport = (source, kind) => api('POST', '/api/import',
   { source, kind });
 
 async function doImport(source, kind) {
-  busy = true;
+  setBusy(true);
   try {
     const res = await postImport(source, kind);
     state = { ...res.state, updates: state && state.updates };
     await refresh();
     if (location.hash !== '#/') location.hash = '#/'; else render();
   } finally {
-    busy = false;
+    setBusy(false);
   }
 }
 
@@ -1230,8 +1238,8 @@ function paint() {
     }
   }
   const dirty = isDirty(d);
-  commit.disabled = !dirty || busy;
-  discard.disabled = !dirty || busy;
+  commit.disabled = !dirty || busy > 0;
+  discard.disabled = !dirty || busy > 0;
   updateDirtyMarker(editor.path, dirty);
 }
 
@@ -1243,11 +1251,37 @@ function updateDirtyMarker(path, dirty) {
   if (dirty) a.append(h('span', { class: 'visually-hidden', text: ' (unsaved)' }));
 }
 
+// One write must not fire while another runs: busy counts the running writes and
+// imports, and every control that starts one (the chip ×, the Add pickers with their
+// buttons, the turn-on button, and the index + buttons) is disabled while the count is
+// above zero. Each control's idle rule rides along (the assign Add also needs a chosen
+// bundle), so unlocking restores exactly the idle state, and a render that happens
+// while a write runs mounts its fresh controls disabled too.
+const bundleGateRules = new WeakMap();
+function gateControl(el, idle) {
+  bundleGateRules.set(el, idle || null);
+  const want = busy > 0 || !!(idle && idle());
+  if (el.disabled !== want) el.disabled = want;
+}
+function paintBundleGates() {
+  const locked = busy > 0;
+  const visit = (el) => {
+    if (bundleGateRules.has(el)) {
+      const want = locked || !!bundleGateRules.get(el)?.();
+      if (el.disabled !== want) el.disabled = want;
+    }
+    for (const c of el.children || []) visit(c);
+  };
+  visit($('galley'));
+  visit($('tree'));
+}
+
 function setBusy(on) {
-  busy = on;
+  busy += on ? 1 : -1;
+  paintBundleGates();
   if (!editor) return;
-  editor.textarea.readOnly = on;
-  editor.commit.textContent = on ? 'Pushing…' : 'Commit and push';
+  editor.textarea.readOnly = busy > 0;
+  editor.commit.textContent = busy > 0 ? 'Pushing…' : 'Commit and push';
   paint();
 }
 
@@ -1526,7 +1560,7 @@ export function galleyInUse() {
 // name field. One call site per checkpoint means they cannot drift apart, and a new
 // guard added here covers both. Exported for the server.test.mjs DOM shim.
 export function tickBlocked() {
-  return busy || document.hidden || !state || !state.source || !!$('tree').querySelector('.tree-new');
+  return busy > 0 || document.hidden || !state || !state.source || !!$('tree').querySelector('.tree-new');
 }
 
 // The note the last write parked, or null once a view consumed it: the binary and

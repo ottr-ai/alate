@@ -11757,13 +11757,14 @@ exec /usr/bin/git "\$@"
     let failAt180 = null;
     let pushFails180 = null;
     let holdPost180 = null;
+    let holdPostAt180 = null; // with holdPost180, parks that 1-based POST ordinal instead of the next one
     let fileGet180 = null;
     const fetch180 = async (url, opts = {}) => {
       const u = String(url);
       const method = String(opts.method || 'GET').toUpperCase();
       if (method === 'POST' && u.includes('/api/bundle')) {
         posts180.push({ url: u, body: JSON.parse(opts.body) });
-        if (holdPost180) { const wait = holdPost180; holdPost180 = null; await wait; }
+        if (holdPost180 && (holdPostAt180 === null || posts180.length === holdPostAt180)) { const wait = holdPost180; holdPost180 = null; holdPostAt180 = null; await wait; }
         if (failAt180 !== null && posts180.length >= failAt180) {
           failAt180 = null;
           return { ok: false, status: 400, json: async () => ({ error: 'bundles/web: unknown skill "ghost"' }) };
@@ -12212,6 +12213,74 @@ exec /usr/bin/git "\$@"
       const note10 = head10 && flat180(head10).find((e) => e.attrs && e.attrs.role === 'status');
       assert.ok(note10 && note10.attrs.class === 'lede', 'the failed view carries the note as its status');
       assert.equal(app10.flashPending(), null, 'the failed view spent the note; flash holds nothing for a later view');
+
+      // 11. Two overlapping writes (ALAT-391): busy counts the running writes, so the
+      // first action's settle must not drop tickBlocked or unlock anything while the
+      // second still runs, and every bundle control — not only the pressed button —
+      // stays disabled until the last write settles. holdPostAt180 parks each POST, so
+      // both actions are in flight at once and the first resolves first. The second
+      // action submits the already-open index name field, the path a real visitor can
+      // still take while the buttons are locked.
+      location.hash = '#/';
+      const appOverlap = await import('./web/app.js?alat391overlap');
+      assert.ok(await settle180(() => {
+        const s = galley180.children[0];
+        return s && flat180(s).some((e) => e.attrs && e.attrs['aria-label'] === 'Projects')
+          && flat180(s).some((e) => e.tag === 'button' && e.attrs['aria-label'] === 'Remove gamedev-2d from alpha');
+      }), 'the bundles overview rendered for the overlap test');
+      assert.equal(appOverlap.tickBlocked(), false, 'no write runs when the overlap test starts');
+      const overlapControls180 = () => {
+        const nodes = flat180(galley180.children[0]).concat(flat180(document180.getElementById('tree')));
+        return {
+          chip: nodes.find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'Remove gamedev-2d from alpha'),
+          pick: nodes.find((e) => e.tag === 'select' && e.attrs['aria-label'] === 'Add a bundle to beta'),
+          add: nodes.find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'Add the chosen bundle to beta'),
+          shelfPicks: nodes.filter((e) => e.tag === 'select' && String(e.attrs['aria-label'] || '').startsWith('Choose a bundle for ')),
+          shelfAdds: nodes.filter((e) => e.tag === 'button' && e.textContent === 'Add to bundle'),
+          treeAdds: nodes.filter((e) => e.tag === 'button' && e.attrs['aria-label'] === 'New bundle'),
+        };
+      };
+      const assertLocked180 = (locked, msg) => {
+        const c = overlapControls180();
+        // The assign Add also needs a chosen bundle when idle, so its unlocked state
+        // follows the picker, not the blanket unlock.
+        for (const [name, el] of Object.entries({ chip: c.chip, pick: c.pick, add: c.add })) {
+          assert.ok(el, msg + ': ' + name + ' rendered');
+          assert.equal(el.disabled, name === 'add' ? (locked || !c.pick.value) : locked, msg + ': ' + name);
+        }
+        assert.ok(c.shelfPicks.length >= 2 && c.shelfAdds.length >= 2 && c.treeAdds.length >= 1,
+          msg + ': the shelf and index controls rendered');
+        for (const el of [...c.shelfPicks, ...c.shelfAdds, ...c.treeAdds]) assert.equal(el.disabled, locked, msg);
+      };
+      const n9 = posts180.length;
+      overlapControls180().treeAdds[0].fire('click'); // opens the name field while no write runs
+      const form9 = spawned180.filter((e) => e.tag === 'form' && e.attrs.class === 'tree-new').pop();
+      assert.ok(form9, 'the second action opens the inline name field');
+      const name9 = form9.children.find((c) => c.tag === 'input' && c.attrs['aria-label'] === 'New bundle name');
+      assert.ok(name9, 'the form carries the bundle name field');
+      name9.value = 'overlapkit';
+      holdPostAt180 = n9 + 1;
+      let releaseA180 = null;
+      holdPost180 = new Promise((r) => { releaseA180 = r; });
+      overlapControls180().chip.fire('click');
+      assert.ok(await settle180(() => posts180.length === n9 + 1), 'the first action POSTed and parks');
+      assert.equal(appOverlap.tickBlocked(), true, 'the running write holds tickBlocked');
+      assertLocked180(true, 'every bundle control locks while the write runs');
+      holdPostAt180 = n9 + 2;
+      let releaseB180 = null;
+      holdPost180 = new Promise((r) => { releaseB180 = r; });
+      form9.fire('submit', { preventDefault() {} });
+      assert.ok(await settle180(() => posts180.length === n9 + 2), 'the second action POSTed and parks');
+      assert.equal(appOverlap.tickBlocked(), true, 'two running writes hold tickBlocked');
+      assertLocked180(true, 'every bundle control stays locked for the second write');
+      const galleyBeforeA9 = galley180.children[0];
+      releaseA180();
+      assert.ok(await settle180(() => galley180.children[0] !== galleyBeforeA9), 'the first answer re-rendered while the second write still runs');
+      assert.equal(appOverlap.tickBlocked(), true, 'the first settle must not drop tickBlocked while the second write runs');
+      assertLocked180(true, 'the controls stay disabled until the second write settles');
+      releaseB180();
+      assert.ok(await settle180(() => appOverlap.tickBlocked() === false), 'the second write settles and busy clears');
+      assertLocked180(false, 'the controls unlock when the last write settles');
     } finally {
       for (const [g, d] of Object.entries(saved180)) {
         if (d) Object.defineProperty(globalThis, g, d);
