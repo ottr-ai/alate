@@ -726,7 +726,7 @@ function cloneRepo(spec, parsed, token) {
   const url = remoteUrl(parsed.name, host);
   const active = token ?? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN;
   const dir = mkdtempSync(join(tmpdir(), 'alate-dashboard-'));
-  const { args: gitArgs, env } = cloneCommand(url, parsed.ref, gitTokenFor(active, url), dir, repoGitBase());
+  const { args: gitArgs, env } = cloneCommand(url, parsed.ref, gitTokenFor(active, url, undefined, parsed.name), dir, repoGitBase());
   const git = spawnSync('git', gitArgs, { env, stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8', ...gitSpawnDeadline(gitArgs) });
   if (git.status !== 0) {
     rmSync(dir, { recursive: true, force: true }); // our own fresh temp dir only
@@ -784,8 +784,30 @@ function setCountTokenHost(host) {
   refuseUndefinedGuard('setCountTokenHost', host);
   countTokenHost = typeof host === 'string' && host !== '' ? host : null;
 }
-/** @param {string | undefined} token @param {string} host @param {string | null} [recorded=null] @returns {string | undefined} */
-function countTokenFor(token, host, recorded = null) {
+
+// The repo the stored token serves: the state's repo-source name, null for a path
+// source or no source. setTokenBinding rides every worker op (lib/server-worker.mjs)
+// and the boot, so the gate below compares each clone, count, ls-remote and push
+// target with the configured repo — the source config.repo holds in server.ts. Like
+// countTokenHost, an unset binding restricts nothing: the server sets it on every op,
+// and a direct importSource caller (the unit checks) keeps the old ride-by-default.
+/** @type {string | null} */
+let tokenRepo = null;
+/** @type {boolean} */
+let tokenRepoSet = false;
+// True when the op rode the operator's key, a login session, or the boot import: the
+// operator may retarget the configured repo, and the clone then still needs the token
+// for the private repo it names. A key-free import keeps the token home.
+/** @type {boolean} */
+let tokenAuthed = false;
+/** @param {{ source?: { kind?: string, name?: string } | null } | null | undefined} state @param {boolean} [authed=false] @returns {void} */
+function setTokenBinding(state, authed = false) {
+  tokenRepo = state?.source?.kind === 'repo' ? (state.source?.name ?? null) : null;
+  tokenRepoSet = true;
+  tokenAuthed = !!authed;
+}
+/** @param {string | undefined} token @param {string} host @param {string | null} [recorded=null] @param {string | null} [repo=null] @returns {string | undefined} */
+function countTokenFor(token, host, recorded = null, repo = null) {
   if (!token) return undefined;
   let ambient;
   try {
@@ -795,16 +817,23 @@ function countTokenFor(token, host, recorded = null) {
   }
   if (host !== ambient) return undefined;
   if (recorded !== null && recorded !== ambient) return undefined;
+  // The stored token serves only the configured repo (ALAT-331): a key-free import of
+  // another repo on the same host must not reach it with the operator's token — the
+  // clone would otherwise read private repos the token can access. An authenticated
+  // import (setTokenBinding) may retarget, so its clone and count keep the token. An
+  // unset binding restricts nothing, like the unset recorded host above.
+  if (!tokenAuthed && tokenRepoSet && repo !== tokenRepo) return undefined;
   return token;
 }
-/** @param {string | undefined} token @param {string} host @returns {string | undefined} */
-const countToken = (token, host) => countTokenFor(token, host, countTokenHost);
+/** @param {string | undefined} token @param {string} host @param {string | null} [repo=null] @returns {string | undefined} */
+const countToken = (token, host, repo = null) => countTokenFor(token, host, countTokenHost, repo);
 
 // The token a git child may carry, after the same rule the REST calls apply: the key
-// rides only to the ambient host, and a tokenHost recorded for another host withholds
-// it everywhere — the import clone, the tick's ls-remote and the editor push included.
-/** @param {string | undefined} token @param {string} url @param {string | null} [recorded] @returns {string | undefined} */
-const gitTokenFor = (token, url, recorded) => countTokenFor(token, urlHost(url), recorded ?? countTokenHost);
+// rides only to the ambient host and to the configured repo (repo is the child's target
+// name), and a tokenHost recorded for another host withholds it everywhere — the import
+// clone, the tick's ls-remote and the editor push included.
+/** @param {string | undefined} token @param {string} url @param {string | null} [recorded] @param {string | null} [repo=null] @returns {string | undefined} */
+const gitTokenFor = (token, url, recorded, repo = null) => countTokenFor(token, urlHost(url), recorded ?? countTokenHost, repo);
 
 // Every upstream GET carries an AbortSignal.timeout cap, mirroring lib/updates.mjs: the
 // default 15 s keeps a stalled API from holding the import op for minutes, and tests
@@ -840,7 +869,7 @@ async function repoCommitLabel(src, token) {
   const base = countApiBase(src.host);
   if (!base) return short;
   try {
-    const { body, link } = await countJson(`${base}/repos/${src.name}/commits?sha=${src.importedSha}&per_page=1`, countToken(token, src.host));
+    const { body, link } = await countJson(`${base}/repos/${src.name}/commits?sha=${src.importedSha}&per_page=1`, countToken(token, src.host, src.name));
     const last = link.split(',').find(p => /rel="last"/.test(p));
     const m = last ? /[?&]page=(\d+)/.exec(last) : null;
     if (m) return `${Number(m[1])}-${short}`;
@@ -875,7 +904,7 @@ function pathCommitLabel(dir) {
  * @returns {Promise<number | null>}
  */
 export async function remoteAhead(name, base, head, token, host, tokenHost = null) {
-  const tok = countTokenFor(token, host, tokenHost);
+  const tok = countTokenFor(token, host, tokenHost, name);
   const api = countApiBase(host);
   if (!shortSha(base) || !shortSha(head) || base === head || !api) return null;
   try {
@@ -1312,7 +1341,7 @@ async function editRepoSource(state, db, src, ops, token, keyed) {
   try {
     for (const op of ops) applyToTree(resolved.dir, op.rel, op.base, op.bytes);
     const url = remoteUrl(src.name, src.host);
-    const env = gitAuthEnv(url, gitTokenFor(token, url), repoGitBase());
+    const env = gitAuthEnv(url, gitTokenFor(token, url, undefined, src.name), repoGitBase());
     const commit = commitEdit(resolved.dir, ops.map(op => op.rel), ops[0].message, env, token);
     const branch = src.ref || runGit(resolved.dir, ['rev-parse', '--abbrev-ref', 'HEAD'], env).stdout.trim();
     const push = runGit(resolved.dir, ['push', 'origin', `HEAD:${branch}`], env);
@@ -1979,7 +2008,7 @@ async function remoteHead(name, ref, token, host = '', recorded = null) {
   const url = remoteUrl(name, host);
   return await new Promise(resolve => {
     const git = spawn('git', ['ls-remote', url, ref || 'HEAD'], {
-      env: gitAuthEnv(url, gitTokenFor(token ?? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN, url, recorded), repoGitBase()),
+      env: gitAuthEnv(url, gitTokenFor(token ?? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN, url, recorded, name), repoGitBase()),
       stdio: ['ignore', 'pipe', 'ignore'],
       ...gitSpawnDeadline(['ls-remote']),
     });
@@ -1991,4 +2020,4 @@ async function remoteHead(name, ref, token, host = '', recorded = null) {
   });
 }
 
-export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, refuseProtectedSecret, setCountTokenHost, setProtectedImportDirs, setProtectedImportFiles, setProtectedImportSecret, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };
+export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, refuseProtectedSecret, setCountTokenHost, setTokenBinding, setProtectedImportDirs, setProtectedImportFiles, setProtectedImportSecret, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };

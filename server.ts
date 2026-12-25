@@ -13,7 +13,7 @@ import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify'
 import fastify from 'fastify'
 import { childEnv, DEFAULT_GITHUB_HOST, EXEC_PATHS_ENV, keepTemp, parseDataSpec, PROVISION_ENV, redactSecrets, repoSpecKind } from './lib/data.mjs'
 import { runBundleAction, runCleanup, runEdit, runEntryAction, runImport, runSnapshot } from './lib/server-worker.mjs'
-import { getTrustedPathSource, isGitWorkTree, isWritableDir, listStoredFiles, loadState, readStoredFile, refuseProtectedSecret, remoteAhead, remoteHead, setProtectedImportSecret, setTrustedPathSource } from './web/dashboard.mjs'
+import { getTrustedPathSource, isGitWorkTree, isWritableDir, listStoredFiles, loadState, readStoredFile, refuseProtectedSecret, remoteAhead, remoteHead, setProtectedImportSecret, setTokenBinding, setTrustedPathSource } from './web/dashboard.mjs'
 import type { StateDef } from './web/dashboard.mjs'
 import { checkUpdates, initUpdates, isValidUpdateRecord, loadUpdates } from './lib/updates.mjs'
 import { ensureEnvProxy } from './lib/env-proxy.mjs'
@@ -620,7 +620,9 @@ app.post<{ Body: ConfigBody | undefined }>('/config', {
   let queuedCheck = false
   try {
     if (repo != null || path != null) {
-      // keyGuard always authorized this request: its import may resolve a local spec.
+      // keyGuard always authorized this request: its import may resolve a local spec,
+      // and the stored token may ride to the repo it names even when it retargets
+      // (ALAT-331).
       queuedCheck = await selectSource((repo ?? path) as string, repo != null ? 'repo' : 'path', nextToken ?? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN, true, true)
     } else {
       saveConfig(config)
@@ -816,6 +818,9 @@ async function selectSource(spec: string, kind?: string, token = dashToken(), fr
       const newCommit = next.source.kind === 'repo' && !!next.source.importedSha && next.source.importedSha !== dashState.source?.importedSha
       dashState = next
       const isRepo = next.source.kind === 'repo'
+      // The main thread's token gate follows the configured repo: the tick's ls-remote
+      // and compare calls target the stored source, so the binding must track it.
+      setTokenBinding(next)
       config.repo = isRepo ? next.source.spec : null
       config.path = isRepo ? null : next.source.name
       if (fromRequest) config.requestPath = isRepo ? null : next.source.name
@@ -1320,10 +1325,13 @@ if (dashState.source) {
     // beside the data folder, --data one level up) hits the worker's containment
     // refusal: an uncaught top-level await prints a worker stack trace and, under
     // compose, restart-loops it. One stderr line names the protected directory and the
-    // fix; every other boot import failure keeps its crash.
+    // fix; every other boot import failure keeps its crash. The boot import is the
+    // server's own action on the operator-configured source, so it counts as
+    // authenticated: the stored token may ride to it (ALAT-331).
     try {
       // The boot import re-resolves the operator's stored config, not a request: it
-      // counts as keyed (ALAT-408), like the keyGuarded /config import that stored it.
+      // counts as keyed (ALAT-408), like the keyGuarded /config import that stored it,
+      // so the stored token may ride to the repo it names (ALAT-331).
       await selectSource(source, repoBoot ? 'repo' : undefined, dashToken(), false, true)
     } catch (err) {
       if (!(err && typeof err === 'object' && 'status' in err && err.status === 403)) throw err
@@ -1344,6 +1352,11 @@ if (dashState.source) {
     }
   }
 }
+// The main thread's token binding follows the stored source: the tick's remoteHead and
+// remoteAhead target it, and a boot that starts with a stored source (or just imported
+// it) must let the token ride there. A path source binds to null, so an unkeyed import
+// after it gets no token (ALAT-331).
+setTokenBinding(dashState, true)
 dashCheck().catch(err => console.error(`dashboard check failed: ${redactSecrets((err as Error).message, dashToken())}`))
 void updateCheck()
 

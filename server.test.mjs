@@ -5043,6 +5043,123 @@ exit 0
     await new Promise(resolve => fakeUp.close(resolve));
   }
 
+  // 7c. The stored token rides only to the configured repo (ALAT-331): a key-free
+  // import of another repo on the same host clones and counts without the operator's
+  // token — the clone would otherwise read private repos the token can access — while
+  // the authenticated import that retargets keeps it. Two channels prove it: the git
+  // children of the import go through a PATH shim that logs the auth config env the
+  // server built for each spawn, and the commit-count lookup lands on a local capture
+  // server. The git-config seam maps the fake github.com URLs onto local fixture repos,
+  // so no real network is touched. Windows has no sh to run the shim and skips the case.
+  if (process.platform !== 'win32') {
+    const bindToken = 'alat331-stored-token-7c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f';
+    assert.ok(bindToken.length >= 20, 'precondition: the stored token passes the credential length floor');
+    const bindGh = join(tmp, 'token-gh');
+    for (const [repo, marker] of [[join(bindGh, 'demo', 'data'), 'BIND-DATA-MARK'], [join(bindGh, 'demo', 'other'), 'BIND-OTHER-MARK']]) {
+      mkdirSync(repo, { recursive: true });
+      writeFileSync(join(repo, 'notes.md'), `${marker}\n`);
+      assert.equal(git(['init', repo]).status, 0);
+      assert.equal(git(['-C', repo, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', repo, '-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-m', 'fixture']).status, 0);
+    }
+    // The capture server: every request records its path and Authorization header; the
+    // 404 answer keeps the count lookup and the update checker on their failure paths.
+    const bindSeen = [];
+    const bindFake = createServer((req, res) => {
+      bindSeen.push({ path: req.url ?? '', authorization: req.headers.authorization ?? '' });
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ message: 'Not Found' }));
+    });
+    await new Promise(resolve => bindFake.listen(0, '127.0.0.1', resolve));
+    const bindApiBase = `http://127.0.0.1:${bindFake.address().port}`;
+    // The git shim: every server git child appends its auth env and argv, then runs the
+    // real git unchanged, so the insteadOf rewrite below serves the fixtures offline.
+    assert.equal(spawnSync('/usr/bin/git', ['--version'], { encoding: 'utf8' }).status, 0, 'precondition: the real git sits at /usr/bin/git');
+    const bindShimDir = join(tmp, 'token-git-shim');
+    mkdirSync(bindShimDir, { recursive: true });
+    const bindGitLog = join(tmp, 'token-git-spawns.log');
+    writeFileSync(join(bindShimDir, 'git'), `#!/bin/sh
+# Test shim for the token-binding proof (ALAT-331): the server's git children log their
+# argv and the auth config env the server built, then the real git runs unchanged and
+# the git-config seam maps the fake github.com URLs onto the local fixture repos.
+printf '\n===GIT=%s\\n' "\$GIT_CONFIG_VALUE_0" >> "\$ALATE_TEST_GIT_SPAWN_LOG"
+for a in "\$@"; do printf 'ARG=%s\\n' "\$a" >> "\$ALATE_TEST_GIT_SPAWN_LOG"; done
+exec /usr/bin/git "\$@"
+`, { mode: 0o755 });
+    const bindGitCfg = join(tmp, 'token-gitconfig');
+    writeFileSync(bindGitCfg, `[url "${pathToFileURL(bindGh).href}/"]\n\tinsteadOf = https://github.com/\n`);
+    const bindKey = 'alat331-bind-key-4c0b9d7f5e3c1a8b9d3e1b8a5f6c0e2d';
+    const bindConf = join(tmp, 'token-bind-config.json');
+    writeFileSync(bindConf, JSON.stringify({ apiKey: bindKey }));
+    const bindEnv = { ...serverEnv, PATH: `${bindShimDir}${delimiter}${serverEnv.PATH ?? ''}`, ALATE_TEST_GIT_CONFIG_GLOBAL: bindGitCfg, ALATE_TEST_GITHUB_API_BASE: bindApiBase, ALATE_TEST_GIT_SPAWN_LOG: bindGitLog };
+    delete bindEnv.ALATE_TEST_GH_BASE;
+    const bindSrv = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', bindConf, '--db', join(tmp, 'token-bind-state.db'), '--interval', '100000'], bindEnv);
+    try {
+      const bindBase = await new Promise((resolve, reject) => {
+        let buf = '';
+        bindSrv.stdout.on('data', chunk => {
+          buf += chunk;
+          const l = /alate server on (http:\/\/\S+)\n/.exec(buf);
+          if (l) resolve(l[1]);
+        });
+        bindSrv.once('exit', code => reject(new Error(`token-binding server exited early (${code}): ${buf.slice(-300)}`)));
+        setTimeout(() => reject(new Error(`token-binding server did not start: ${buf.slice(-300)}`)), 10_000).unref();
+      });
+      const bindImport = (bodyObj, keyed) => fetch(new URL('/api/import',
+        bindBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: bindBase, ...(keyed ? { Authorization: `Bearer ${bindKey}` } : {}) }, body: JSON.stringify(bodyObj) });
+      const bindState = async () => JSON.parse(await (await fetch(new URL('/api/state', bindBase))).text()).source;
+      const readFile = async path => JSON.parse(await (await fetch(new URL(`/api/file?path=${encodeURIComponent(path)}`, bindBase))).text()).content;
+      const readSpawns = () => readFileSync(bindGitLog, 'utf8').split('\n===GIT=').slice(1).map(rec => {
+        const [auth, ...rest] = rec.split('\n');
+        return { auth, args: rest.filter(line => line.startsWith('ARG=')).map(line => line.slice(4)) };
+      });
+      const clonesTo = name => readSpawns().filter(s => s.args[0] === 'clone' && s.args.includes(`https://github.com/${name}`));
+      const countsTo = (from, name) => bindSeen.slice(from).filter(req => req.path.startsWith(`/repos/${name}/commits`));
+      const authB64 = Buffer.from(`x-access-token:${bindToken}`).toString('base64');
+
+      // The operator stores the token and configures the data repo through an
+      // authenticated import: the clone may carry the token to the repo it names.
+      assert.equal((await fetch(new URL('/api/settings', bindBase), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bindKey}` }, body: JSON.stringify({ token: bindToken }) })).status, 200);
+      const dataRes = await bindImport({ source: 'demo/data', kind: 'repo' }, true);
+      assert.equal(dataRes.status, 200, `the authenticated import that configures the repo succeeds: ${await dataRes.text()}`);
+      assert.equal((await bindState()).name, 'demo/data');
+      assert.equal(await readFile('notes.md'), 'BIND-DATA-MARK\n', 'the clone came from the local fixture');
+      const dataClones = clonesTo('demo/data');
+      assert.equal(dataClones.length, 1, 'the configured repo was cloned exactly once');
+      assert.equal(dataClones[0].auth, `AUTHORIZATION: basic ${authB64}`, 'the authenticated import clone carries the stored token');
+      const dataCounts = countsTo(0, 'demo/data');
+      assert.equal(dataCounts.length, 1, `the import counted the configured repo exactly once: ${JSON.stringify(bindSeen.map(req => req.path))}`);
+      assert.equal(dataCounts[0].authorization, `Bearer ${bindToken}`, 'the count lookup for the configured repo authenticates');
+
+      // The acceptance: a key-free import of another repo name on the same host. The
+      // import itself stays possible, but no token leaves the server for it — neither
+      // in the clone child's auth config env nor in the count lookup's Authorization.
+      const before = bindSeen.length;
+      const otherRes = await bindImport({ source: 'demo/other', kind: 'repo' }, false);
+      assert.equal(otherRes.status, 200, `the key-free import of another repo on the same host succeeds: ${await otherRes.text()}`);
+      assert.equal((await bindState()).name, 'demo/other', 'the import retargets the configured repo');
+      assert.equal(await readFile('notes.md'), 'BIND-OTHER-MARK\n', 'the clone came from the local fixture');
+      const otherClones = clonesTo('demo/other');
+      assert.equal(otherClones.length, 1, 'the other repo was cloned exactly once');
+      const otherCounts = countsTo(before, 'demo/other');
+      assert.equal(otherCounts.length, 1, `the import counted the other repo exactly once: ${JSON.stringify(bindSeen.slice(before).map(req => req.path))}`);
+      assert.deepEqual([otherClones[0].auth, otherCounts[0].authorization], ['', ''],
+        'the key-free import of another repo must leave no token on the clone or the count channel (ALAT-331)');
+
+      // The authenticated change stays possible with a binding in place: retargeting
+      // back to the operator's repo rides the token again.
+      const backRes = await bindImport({ source: 'demo/data', kind: 'repo' }, true);
+      assert.equal(backRes.status, 200, `the authenticated retarget succeeds: ${await backRes.text()}`);
+      assert.equal((await bindState()).name, 'demo/data');
+      const backClones = clonesTo('demo/data');
+      assert.equal(backClones.length, 2, 'the retarget cloned the configured repo a second time');
+      assert.equal(backClones[1].auth, `AUTHORIZATION: basic ${authB64}`, 'the authenticated retarget clone carries the stored token');
+    } finally {
+      await stopServer(bindSrv);
+      await new Promise(resolve => bindFake.close(resolve));
+    }
+  }
+
   // 7a. The stored securityFastPath setting must drive the server's own update checks.
   // The direct checker tests pass the switch as an option, so only a boot through
   // server-config.json proves the pass-through. One fixture item whose newest release
