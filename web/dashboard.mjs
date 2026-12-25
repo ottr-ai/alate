@@ -1017,8 +1017,8 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null, key
     // source's git-index exec list here (specs/canonical-form.md): the provision hands
     // the list to the scripts (ALATE_EXEC_PATHS). The read goes through runGit, so the
     // scoped safe.directory trust for the operator-configured source applies — a
-    // foreign-owned repo records its list, an untrusted or index-less one records
-    // nothing, and the provision then never changes an existing file's mode.
+    // foreign-owned repo records its list, an untrusted, untracked, or index-less one
+    // records nothing, and the provision then never changes an existing file's mode.
     // serverGitEnv applies, like every other git child of the server.
     const lsExec = runGit(resolved.dir, ['ls-files', '--stage', '-z']);
     const execPaths = lsExec.status === 0 ? parseIndexExec(lsExec.stdout) : null;

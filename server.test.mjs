@@ -9829,6 +9829,25 @@ exit 0
         dash.setTrustedPathSource(null);
       }
 
+      // -- A path source that sits untracked inside a parent git work tree lists nothing
+      // (`git ls-files` exits 0 with no output in it): that empty listing is no exec
+      // truth, so the import records none and the provision keeps modes. Red on the
+      // pre-fix parseIndexExec, which turned the empty listing into an empty Set and
+      // recorded '[]' — truth that demotes every installed hook and script.
+      const parentRepo10 = join(w10, 'untracked-parent10');
+      const untrackedData10 = join(parentRepo10, 'data-copy');
+      mkdirSync(untrackedData10, { recursive: true });
+      writeFileSync(join(untrackedData10, 'notes.md'), 'notes\n');
+      git10c(['init', '-q', 'untracked-parent10']);
+      writeFileSync(join(parentRepo10, 'anchor.txt'), 'anchor\n');
+      git10c(['-C', 'untracked-parent10', 'add', 'anchor.txt']);
+      git10c(['-C', 'untracked-parent10', '-c', 'user.email=t@x', '-c', 'user.name=t', 'commit', '-qm', 'anchor']);
+      assert.equal(git10c(['-C', 'untracked-parent10/data-copy', 'ls-files', '--stage']).stdout, '', 'the fixture source dir is untracked inside the parent work tree');
+      const dbUntracked10 = mkDb10('alat10-untracked.db');
+      await dash.importSource(dash.loadState(dbUntracked10), untrackedData10, 'path', null, dbUntracked10);
+      assert.equal(dbUntracked10.prepare('SELECT COUNT(*) AS n FROM exec_index').get().n, 0,
+        'an untracked path source inside a parent work tree records no exec list');
+
       // -- a stored state without a label keeps no field: the header falls back to the
       // short hash alone (the render fallback is `src.commitLabel || short` in app.js).
       const dbLegacy = mkDb10('alat10-legacy.db');

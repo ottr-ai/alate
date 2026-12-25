@@ -50,6 +50,11 @@ The repo (its git index) holds:
   import records the source index's `100755` list (the `exec_index` table) and the
   provision hands it to the scripts (`ALATE_EXEC_PATHS`, a mode-0600 JSON file beside
   the provision results). `resolveExecPaths` prefers the data dir's own git index.
+  A checkout answers only when `git ls-files` lists at least one tracked file under
+  the data dir: a dir that sits untracked inside a parent work tree (a `--data` copy
+  without `.git` under a dotfiles repo, a snapshot dir under a repo checkout) exits 0
+  with an empty listing, and that empty listing is no exec truth either — the import
+  records none and the provision falls through to the recorded list or keeps modes.
   Without either source a fresh file is created `0644` and an existing file keeps its
   mode: a provision whose source carried no modes never demotes an installed hook or
   script.
@@ -176,6 +181,12 @@ Each fails before the change:
    A non-suffix text file in the same checkout, committed with LF and rewritten to
    CRLF in the working tree, still refuses through the blob compare, named in the
    message while the `.cmd` stays unnamed.
+7. A data dir copied without `.git` under a git repo (untracked inside the parent
+   work tree) installs a script the recorded list (`ALATE_EXEC_PATHS`) names at
+   `0755`, fresh and over an existing `0755` copy, and without the recorded list it
+   never demotes an existing `0755` script: the empty `git ls-files` listing in it is
+   no exec truth. A dashboard import of such a source records no exec list. Fails
+   before the change.
 
 ## Alternatives considered
 

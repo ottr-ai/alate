@@ -1371,6 +1371,33 @@ try {
   assert.equal(modeOf(envHome, '.omp/agent/bin/tool.sh'), 0o755, 'the recorded list installs 0755 for a snapshot data dir');
   assert.equal(modeOf(envHome, '.omp/agent/bin/aux.sh'), 0o644, 'an unlisted file installs 0644');
 
+  // The same recorded-list install through a data dir that sits untracked inside a
+  // parent git work tree (a --data copy without .git under a dotfiles repo): git
+  // ls-files in it exits 0 with an empty listing, which is no exec truth. Red on the
+  // pre-fix code: the empty listing came back as an empty Set — exec "truth" that says
+  // no file is executable — so the recorded list was never read and the install
+  // demoted the script to 0644.
+  const parentRepo = join(tmp, 'exec-parent-repo');
+  const parentData = join(parentRepo, 'data-copy');
+  mkdirSync(join(parentData, 'user', 'omp', 'agent', 'bin'), { recursive: true });
+  writeFileSync(join(parentData, 'user', 'omp', 'agent', 'bin', 'tool.sh'), '#!/bin/sh\necho tool\n');
+  writeFileSync(join(parentData, 'user', 'omp', 'agent', 'bin', 'aux.sh'), '#!/bin/sh\necho aux\n');
+  writeFileSync(join(parentRepo, 'anchor.txt'), 'anchor\n');
+  const parentGit = (...a) => {
+    const g = spawnSync('git', ['-C', parentRepo, ...a], { encoding: 'utf8', env: sandbox() });
+    assert.equal(g.status, 0, `parent fixture git ${a.join(' ')} failed: ${g.stderr}`);
+  };
+  parentGit('init', '-q');
+  parentGit('add', 'anchor.txt');
+  parentGit('-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'anchor');
+  assert.equal(spawnSync('git', ['ls-files', '--stage'], { cwd: parentData, encoding: 'utf8', env: sandbox() }).stdout, '', 'the fixture data dir is untracked inside the parent work tree');
+  const parentHome = join(tmp, 'parent-mode-home');
+  r = run(['--data', parentData, '--skip-plugins'], parentHome,
+    { ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), ALATE_EXEC_PATHS: execList });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(modeOf(parentHome, '.omp/agent/bin/tool.sh'), 0o755, 'the recorded list decides under a parent repo, not the empty untracked listing');
+  assert.equal(modeOf(parentHome, '.omp/agent/bin/aux.sh'), 0o644, 'an unlisted file installs 0644 under a parent repo');
+
   // The verdict cache keys the rendered bytes (specs/canonical-form.md): the same logical
   // skill in a CRLF checkout and an LF checkout produces the same key, so the second install
   // rescans nothing and still installs LF.

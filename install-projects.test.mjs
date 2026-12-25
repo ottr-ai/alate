@@ -452,6 +452,47 @@ try {
       assert.match(rE.stdout, /1 updated/, `the recorded-list refresh runs: ${rE.stdout}`);
       assert.equal(modeOf(join(wsN, 'iota', 'run.sh')), 0o755, 'the recorded list installs 0755 for a snapshot data dir');
 
+      // The same recorded-list install through a data dir that sits untracked inside a
+      // parent git work tree (a --data copy without .git under a dotfiles repo, a
+      // snapshot dir under a repo checkout): git ls-files in it exits 0 with an empty
+      // listing, which is no exec truth. Red on the pre-fix code: the empty listing came
+      // back as an empty Set — exec "truth" that says no file is executable — so the
+      // recorded list was never read and the install demoted the existing 0755 script
+      // to 0644.
+      const parentRepo = join(tmp, 'exec-parent-repo');
+      const parentData = join(parentRepo, 'data-copy');
+      mkdirSync(join(parentData, 'projects'), { recursive: true });
+      mkdirSync(join(wsN, 'kappa'), { recursive: true });
+      mkdirSync(join(wsN, 'lambda'), { recursive: true });
+      put(parentData, 'projects/projects.json', JSON.stringify({ contextFiles: [], projects: { kappa: ['run.sh'], lambda: ['run.sh'] } }, null, 2) + '\n');
+      put(parentData, 'projects/kappa/run.sh', '#!/bin/sh\necho hi v6\n');
+      put(parentData, 'projects/lambda/run.sh', '#!/bin/sh\necho hi v6\n');
+      writeFileSync(join(parentRepo, 'anchor.txt'), 'anchor\n');
+      const anchorGit = (...a) => spawnSync('git', ['-C', parentRepo, ...a], { encoding: 'utf8' });
+      assert.equal(anchorGit('init', '-q').status, 0, 'git init is required for the untracked-data case');
+      assert.equal(anchorGit('add', 'anchor.txt').status, 0);
+      assert.equal(anchorGit('-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'anchor').status, 0, 'a real parent work tree is required for the untracked-data case');
+      assert.equal(spawnSync('git', ['ls-files', '--stage'], { cwd: parentData, encoding: 'utf8' }).stdout, '', 'the fixture data dir is untracked inside the parent work tree');
+      writeFileSync(join(wsN, 'kappa', 'run.sh'), '#!/bin/sh\necho old\n');
+      chmodSync(join(wsN, 'kappa', 'run.sh'), 0o755);
+      const parentList = join(tmp, 'parent-exec-list.json');
+      writeFileSync(parentList, JSON.stringify({ execPaths: ['projects/kappa/run.sh', 'projects/lambda/run.sh'] }));
+      const rP = run(['--data', parentData, '--root', wsN], { env: { ...process.env, ALATE_EXEC_PATHS: parentList } });
+      assert.equal(rP.status, 0, rP.stderr);
+      assert.equal(modeOf(join(wsN, 'kappa', 'run.sh')), 0o755, 'an existing 0755 dest keeps its exec bit through the recorded list under a parent repo');
+      assert.equal(modeOf(join(wsN, 'lambda', 'run.sh')), 0o755, 'a fresh file installs the recorded exec mode under a parent repo');
+      // Without the recorded list the same untracked dir is no truth at all: the
+      // existing 0755 dest keeps its mode (never demoted), a fresh file installs 0644.
+      put(parentData, 'projects/projects.json', JSON.stringify({ contextFiles: [], projects: { kappa: ['run.sh'], lambda: ['run.sh'], mu: ['run.sh'] } }, null, 2) + '\n');
+      mkdirSync(join(wsN, 'mu'), { recursive: true });
+      writeFileSync(join(parentData, 'projects', 'kappa', 'run.sh'), '#!/bin/sh\necho hi v7\n');
+      writeFileSync(join(parentData, 'projects', 'lambda', 'run.sh'), '#!/bin/sh\necho hi v7\n');
+      put(parentData, 'projects/mu/run.sh', '#!/bin/sh\necho mu\n');
+      const rP2 = runIn(parentData, wsN);
+      assert.equal(rP2.status, 0, rP2.stderr);
+      assert.equal(modeOf(join(wsN, 'kappa', 'run.sh')), 0o755, 'an existing 0755 dest keeps its mode when the untracked dir carries no exec truth');
+      assert.equal(modeOf(join(wsN, 'mu', 'run.sh')), 0o644, 'a fresh file installs 0644 when the untracked dir carries no exec truth');
+
       // A restrictive umask never leaks into a fresh file's mode: without exec truth the
       // create still enforces the documented 0644 (writeFileSync's mode argument is
       // umask-filtered, so the fresh create enforces it with a chmod).
