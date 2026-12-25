@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { AddressInfo } from 'node:net'
 import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify'
 import fastify from 'fastify'
-import { childEnv, DEFAULT_GITHUB_HOST, EXEC_PATHS_ENV, keepTemp, parseDataSpec, PROVISION_ENV, redactSecrets } from './lib/data.mjs'
+import { childEnv, DEFAULT_GITHUB_HOST, EXEC_PATHS_ENV, keepTemp, parseDataSpec, PROVISION_ENV, redactSecrets, repoSpecKind } from './lib/data.mjs'
 import { runBundleAction, runCleanup, runEdit, runEntryAction, runImport, runSnapshot } from './lib/server-worker.mjs'
 import { getTrustedPathSource, isGitWorkTree, isWritableDir, listStoredFiles, loadState, readStoredFile, refuseProtectedSecret, remoteAhead, remoteHead, setProtectedImportSecret, setTrustedPathSource } from './web/dashboard.mjs'
 import type { StateDef } from './web/dashboard.mjs'
@@ -967,11 +967,17 @@ app.post<{ Body: ImportBody | undefined }>('/api/import', { bodyLimit: 64 * 1024
   // on paths cannot be race-free: a file can be swapped between the check and the read,
   // and a hard link to the config file needs no read permission to plant. So the key-free
   // loopback shortcut must not reach a path import at all: it needs the key or a login
-  // session on every bind. A repo import clones a git source (its walk reads only the
-  // clone, and a clone cannot carry bytes the cloner cannot read) and stays on the
-  // dashGuard rules. The worker containment below still refuses a keyed import over the
-  // server's own directories (ALAT-319 review).
-  if (body.kind !== 'repo' && !authorized(req) && !cookieAuthed(req)) {
+  // session on every bind. A repo import resolves through repoSpecKind, the verdict
+  // resolveSource applies (the import, the dashboard writes' re-import and the boot all
+  // resolve through it). A spec git resolves on this machine — an existing path, a file:
+  // URL, or a parsed name that matches a local dir — clones committed bytes the server
+  // user can read; the requester may read none of them (ALAT-387 validation), so it
+  // needs the key or a session like a path import. Only a spec the verdict proves remote
+  // clones without the key, and a form the verdict cannot classify refuses. The worker
+  // containment below still refuses a keyed import over the server's own directories
+  // (ALAT-319 review).
+  if (!authorized(req) && !cookieAuthed(req)
+      && (body.kind !== 'repo' || repoSpecKind(body.source as string) !== 'remote')) {
     return reply.code(401).send({ error: 'unauthorized' })
   }
   // Containment for path imports runs in the import worker on the resolved dir

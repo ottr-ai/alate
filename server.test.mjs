@@ -1374,6 +1374,46 @@ try {
         assert.equal(JSON.parse(text).error, 'unauthorized', 'the kind-less gate row answers unauthorized');
         await assertCleanSnapshot(kfGet, `after the key-free kind-less import of ${label(source)}`);
       }
+      // Gate rows, kind repo (ALAT-387): a repo-kind spec git resolves on this machine —
+      // an existing path, a file: URL, or a form the resolver cannot classify — needs the
+      // key like a path import, because the clone holds committed bytes the server user
+      // can read and the requester may read none of them. The private repo is a git repo
+      // the server user can read: before the gate, the key-free import cloned it and the
+      // file editor served its committed file.
+      const privateRepo = join(leakParent, 'private-repo');
+      mkdirSync(privateRepo, { recursive: true });
+      writeFileSync(join(privateRepo, 'notes.md'), 'PRIVATE-MARKER-387\n');
+      assert.equal(git(['init', privateRepo]).status, 0);
+      assert.equal(git(['-C', privateRepo, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', privateRepo, '-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-m', 'private']).status, 0);
+      const repoImport = source => ({ source, kind: 'repo' });
+      for (const [source, rowLabel] of [
+        [privateRepo, 'the local path'],
+        [pathToFileURL(privateRepo).href, 'the file: URL'],
+        ['~/private', 'a form the resolver cannot classify'],
+      ]) {
+        const res = await post('/api/import', repoImport(source), false);
+        const text = await res.text();
+        assert.equal(res.status, 401, `a key-free repo import over ${rowLabel} is refused by the auth gate: ${res.status} ${text.slice(0, 200)}`);
+        assert.equal(JSON.parse(text).error, 'unauthorized', `the ${rowLabel} repo gate row answers unauthorized`);
+        await assertCleanSnapshot(kfGet, `after the key-free ${rowLabel} repo import`);
+      }
+      {
+        const res = await kfGet('/api/file?path=notes.md');
+        const text = await res.text();
+        assert.ok(res.status >= 400, `GET /api/file does not serve the private repo file after the refused repo imports: ${res.status}`);
+        assert.ok(!text.includes('PRIVATE-MARKER-387'), 'GET /api/file never serves the private repo bytes');
+      }
+      // ssh:// stays on the resolver refusal as before: the gate passes it as remote and
+      // parseDataSpec holds no ssh form, so the answer keeps its 400 no-data-repo error.
+      {
+        const res = await post('/api/import',
+          repoImport('ssh://github.com/demo/missing'), false);
+        const text = await res.text();
+        assert.equal(res.status, 400, `a key-free ssh:// repo import stays refused by the resolver: ${res.status} ${text.slice(0, 200)}`);
+        assert.match(JSON.parse(text).error, /no data repo at/, 'the ssh refusal names the resolver error');
+        await assertCleanSnapshot(kfGet, 'after the key-free ssh:// repo import');
+      }
       // A keyed import reaches the worker containment: the config directory and a parent
       // of it refuse with 403 before anything is stored.
       for (const source of [leakDir, leakParent]) {
@@ -1749,6 +1789,45 @@ try {
         assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin'], `the rotation walk stored nothing: ${filesBody.slice(0, 200)}`);
         assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the rotation walk');
         unlinkSync(join(staleSrc, 'cfg-pre-rotation.json'));
+      }
+      // Success rows, kind repo (ALAT-387): a remote https spec stays key-free, and with
+      // the key a repo import over a local git repo and over a file: URL works. A fresh
+      // server keeps these rows off the snapshot state the refusal rows above pin.
+      {
+        const okConf = join(leakParent, 'ok-conf');
+        mkdirSync(okConf, { recursive: true });
+        writeFileSync(join(okConf, 'server-config.json'), JSON.stringify({ apiKey: leakKey, token: leakToken }));
+        const pOk = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(okConf, 'server-config.json'), '--db', join(leakParent, 'state-repo-ok.db'), '--interval', '100000']);
+        try {
+          const okBase = await waitListen(pOk, 'repo-success server');
+          const okPost = (bodyObj, keyed) => fetch(new URL('/api/import', okBase), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', origin: okBase, ...(keyed ? { Authorization: `Bearer ${leakKey}` } : {}) },
+            body: JSON.stringify(bodyObj),
+          });
+          const res = await okPost(repoImport('https://github.com/demo/data'), false);
+          const text = await res.text();
+          assert.equal(res.status, 200, `a key-free remote repo import works: ${res.status} ${text.slice(0, 200)}`);
+          const remoteState = JSON.parse(text).state;
+          assert.equal(remoteState.source.kind, 'repo');
+          assert.equal(remoteState.source.spec, 'https://github.com/demo/data');
+          assert.ok(remoteState.inventory.rules.some(rule => rule.name === 'demo-rule.md'), 'the remote import stored the fixture rules');
+          assert.ok(!text.includes(leakKey), 'the remote import response never carries a secret');
+          const localRes = await okPost(repoImport(ghData), true);
+          const localText = await localRes.text();
+          assert.equal(localRes.status, 200, `a keyed repo import over a local git repo works: ${localRes.status} ${localText.slice(0, 200)}`);
+          assert.equal(JSON.parse(localText).state.source.kind, 'repo');
+          const fileUrl = pathToFileURL(ghData).href;
+          const fileRes = await okPost(repoImport(fileUrl), true);
+          const fileText = await fileRes.text();
+          assert.equal(fileRes.status, 200, `a keyed repo import over a file: URL works: ${fileRes.status} ${fileText.slice(0, 200)}`);
+          const fileState = JSON.parse(fileText).state;
+          assert.equal(fileState.source.kind, 'repo');
+          assert.equal(fileState.source.spec, fileUrl);
+          assert.ok(fileState.inventory.rules.some(rule => rule.name === 'demo-rule.md'), 'the file: import stored the fixture rules');
+        } finally {
+          await stopServer(pOk);
+        }
       }
     } finally {
       await stopServer(pLeak);

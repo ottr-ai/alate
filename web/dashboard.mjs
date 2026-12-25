@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
-import { assertSourceInside, checkDestination, cloneCommand, collectSkillDirs, dataHost, descriptionText, gitAuthEnv, githubHost, originGlob, parseDataSpec, parseGithubHost, parseIndexExec, redactSecrets, serverGitEnv, skillRootAlias, SNAP_AGENTS_DIR } from '../lib/data.mjs';
+import { assertSourceInside, checkDestination, cloneCommand, collectSkillDirs, dataHost, descriptionText, gitAuthEnv, githubHost, isFileSpec, originGlob, parseDataSpec, parseGithubHost, parseIndexExec, redactSecrets, repoSpecKind, serverGitEnv, skillRootAlias, SNAP_AGENTS_DIR } from '../lib/data.mjs';
 import { isBundlesMode, mergeLineSources, mergeNamedSources, mergeToolsSources, nameListProblems, parseNameList, readBundleFolder, SKILL_NAME, PLUGIN_NAME } from '../lib/bundles.mjs';
 import { composeWorkerAdd, parseWorkerItems, validateWorkerBytes, workerItemKey } from '../lib/worker-lists.mjs';
 
@@ -613,16 +613,37 @@ function resolveSource(spec, kind, token) {
   if (kind === 'path') {
     throw Object.assign(new Error(`no local data repo at ${spec}`), { status: 400 });
   }
-  const parsed = parseDataSpec(spec);
-  if (!parsed || (!asGiven && (/^([A-Za-z]:[\\/]|\\\\)/.test(spec) || parsed.name.startsWith('.')))) {
-    throw Object.assign(new Error(`no data repo at ${spec}; pass a local path or owner/name[@ref]`), { status: 400 });
+  // One classification shared with the /api/import key gate (repoSpecKind): 'local'
+  // clones this machine's filesystem, 'remote' fetches over https or ssh, null refuses
+  // the form. The import, the dashboard writes' re-import and the boot import all
+  // resolve here, so every repo-kind source passes the same verdict the gate applied.
+  const verdict = repoSpecKind(spec);
+  if (verdict === 'local') {
+    if (isFileSpec(spec)) {
+      // A file: URL clone has no owner/name form and no ref form: the URL is the target.
+      return cloneRepo(spec, { name: spec, ref: '', host: '' }, token);
+    }
+    const parsed = parseDataSpec(spec);
+    // The 'local' verdict proves existsSync(spec) or existsSync(parsed.name), so parsed
+    // cannot be null; keep the refusal for drift between the two reads.
+    if (!parsed) throw Object.assign(new Error(`no data repo at ${spec}; pass a local path or owner/name[@ref]`), { status: 400 });
+    return cloneRepo(spec, parsed, token);
   }
-  return cloneRepo(spec, parsed, token);
+  if (verdict === 'remote') {
+    const parsed = parseDataSpec(spec);
+    if (!parsed) throw Object.assign(new Error(`no data repo at ${spec}; pass a local path or owner/name[@ref]`), { status: 400 });
+    return cloneRepo(spec, parsed, token);
+  }
+  throw Object.assign(new Error(`no data repo at ${spec}; pass a local path or owner/name[@ref]`), { status: 400 });
 }
 
-// A local dir of that name wins over the GitHub URL (cloneRepo, remoteHead and pushes agree).
+// A local dir of that name wins over the GitHub URL (cloneRepo, remoteHead and pushes
+// agree); a file: URL is itself, because git resolves it on this machine.
 /** @param {string} name @param {string} [host] @returns {string} */
-const remoteUrl = (name, host = '') => (existsSync(name) ? name : `${GH_BASE ?? `https://${host || githubHost().host}`}/${name}`);
+const remoteUrl = (name, host = '') => {
+  if (existsSync(name) || isFileSpec(name)) return name;
+  return `${GH_BASE ?? `https://${host || githubHost().host}`}/${name}`;
+};
 
 // Hard deadline for every server git spawn (server-git-network-children-no-deadline): a
 // stalled remote, proxy or transfer must not freeze the event loop, a route or the boot.
@@ -670,11 +691,15 @@ const urlHost = url => { try { return new URL(url).host; } catch { return ''; } 
  * @returns {ResolvedSource}
  */
 function cloneRepo(spec, parsed, token) {
-  let host;
-  try {
-    host = dataHost(parsed, process.env);
-  } catch (err) {
-    throw Object.assign(new Error(/** @type {Error} */ (err).message), { status: 400 });
+  // A file: URL spec carries no host: the URL is the clone target, and an invalid
+  // ambient ALATE_GITHUB_HOST must not refuse it.
+  let host = '';
+  if (!isFileSpec(spec)) {
+    try {
+      host = dataHost(parsed, process.env);
+    } catch (err) {
+      throw Object.assign(new Error(/** @type {Error} */ (err).message), { status: 400 });
+    }
   }
   const url = remoteUrl(parsed.name, host);
   const active = token ?? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN;
