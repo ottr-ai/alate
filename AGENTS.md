@@ -178,6 +178,7 @@ Integration keeps linear history; never a merge commit.
 
 1. In the card worktree, run `git fetch origin`, then rebase the branch onto
    `origin/main`.
+   A worktree rebase over the shared main `.git` can print `packed-refs.lock` Permission denied lines and still succeed: judge the rebase by the resulting branch ref and the ahead/behind counts, and leave the main checkout untouched.
 2. Resolve conflicts keeping both intents. If the two intents genuinely cannot
    coexist, stop and ask which wins.
 3. Re-run the full verified chain from Commands on the rebased branch; it must pass.
