@@ -14164,6 +14164,82 @@ exec /usr/bin/git "\$@"
   }
 
   {
+    // The group-exit wait is load-bearing (ALAT-346 send-back): a deadline kill must not
+    // answer while a group member still lives. The hook detaches itself from git's pipes
+    // (exec redirect) and ignores SIGTERM (trap '', which its children inherit), so
+    // 'close' fires right after git dies while the hook's children still run in the
+    // group; the redirected child touches a marker file ~1 s in as its last act. The
+    // answer must come after that marker: with the group wait deleted, the response
+    // arrives at the kill and the marker is still absent. POSIX-only: sh and trap.
+    if (process.platform !== 'win32') {
+      const waitSrc = join(tmp, 'wait-cap-source');
+      assert.equal(git(['init', '-q', '-b', 'main', waitSrc]).status, 0);
+      writeFileSync(join(waitSrc, 'notes.md'), 'seed notes\n');
+      git(['-C', waitSrc, 'config', 'user.name', 't']);
+      git(['-C', waitSrc, 'config', 'user.email', 't@t']);
+      assert.equal(git(['-C', waitSrc, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', waitSrc, 'commit', '-qm', 'seed']).status, 0);
+      const waitMarker = join(tmp, 'wait-cap-marker');
+      writeFileSync(join(waitSrc, '.git', 'hooks', 'pre-commit'), `#!/bin/sh\ntrap '' TERM\nexec > /dev/null 2>&1\n( sleep 0.9; echo done > '${waitMarker}' ) &\nsleep 2\n`, { mode: 0o755 });
+      const waitCfg = join(tmp, 'server-config-wait-cap.json');
+      writeFileSync(waitCfg, JSON.stringify({ apiKey: null }));
+      const waitSrv = spawnServer(['--port', '0', '--config', waitCfg, '--db', join(tmp, 'state-wait-cap.db')], { ...testServerEnv, ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: '400' });
+      try {
+        const { apiKey: waitKey, base: waitBase } = await awaitStartup(waitSrv);
+        const waitAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${waitKey}` };
+        const ir = await fetch(new URL(`${waitBase}/api/import`), { method: 'POST', headers: waitAuth, body: JSON.stringify({ source: waitSrc }) });
+        assert.equal(ir.status, 200, JSON.stringify(await ir.json()));
+        const before = await (await fetch(new URL('/api/file?path=notes.md', waitBase), { headers: waitAuth })).json();
+        const waitStart = Date.now();
+        const er = await fetch(new URL('/api/file', waitBase), { method: 'PUT', headers: waitAuth, body: JSON.stringify({ path: 'notes.md', content: 'seed notes\nwait beyond the cap\n', base: before.hash, message: 'test: lingering group member' }) });
+        const waitTook = Date.now() - waitStart;
+        const waitBody = await er.json();
+        assert.equal(er.status, 400, JSON.stringify(waitBody));
+        assert.match(String(waitBody.error ?? ''), /^git commit failed/);
+        assert.equal(existsSync(waitMarker), true, `the answer waited for the group to exit (marker at ~1 s, response at ${waitTook} ms)`);
+        assert.ok(waitTook < 4000, `the deadline still bounds the call (${waitTook} ms)`);
+      } finally { await stopServer(waitSrv); }
+    }
+  }
+
+  {
+    // The SIGKILL escalation is armed at spawn, not sequenced behind 'close' (ALAT-346
+    // send-back): a hook that traps SIGTERM (its children inherit the ignore) and holds
+    // git's stderr starves 'close' for as long as it lives, so a post-close escalation
+    // never fires and the call outlives the deadline by the hook's whole sleep. The
+    // armed kill bounds it to the deadline plus the two graces. POSIX-only: sh and trap.
+    if (process.platform !== 'win32') {
+      const escSrc = join(tmp, 'esc-cap-source');
+      assert.equal(git(['init', '-q', '-b', 'main', escSrc]).status, 0);
+      writeFileSync(join(escSrc, 'notes.md'), 'seed notes\n');
+      git(['-C', escSrc, 'config', 'user.name', 't']);
+      git(['-C', escSrc, 'config', 'user.email', 't@t']);
+      assert.equal(git(['-C', escSrc, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', escSrc, 'commit', '-qm', 'seed']).status, 0);
+      writeFileSync(join(escSrc, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\ntrap \'\' TERM\nsleep 4\n', { mode: 0o755 });
+      const escLock = join(escSrc, '.git', 'index.lock');
+      const escCfg = join(tmp, 'server-config-esc-cap.json');
+      writeFileSync(escCfg, JSON.stringify({ apiKey: null }));
+      const escSrv = spawnServer(['--port', '0', '--config', escCfg, '--db', join(tmp, 'state-esc-cap.db')], { ...testServerEnv, ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: '400' });
+      try {
+        const { apiKey: escKey, base: escBase } = await awaitStartup(escSrv);
+        const escAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${escKey}` };
+        const ir = await fetch(new URL(`${escBase}/api/import`), { method: 'POST', headers: escAuth, body: JSON.stringify({ source: escSrc }) });
+        assert.equal(ir.status, 200, JSON.stringify(await ir.json()));
+        const before = await (await fetch(new URL('/api/file?path=notes.md', escBase), { headers: escAuth })).json();
+        const escStart = Date.now();
+        const er = await fetch(new URL('/api/file', escBase), { method: 'PUT', headers: escAuth, body: JSON.stringify({ path: 'notes.md', content: 'seed notes\ntrapped hook beyond the cap\n', base: before.hash, message: 'test: trapped hook' }) });
+        const escTook = Date.now() - escStart;
+        const escBody = await er.json();
+        assert.equal(er.status, 400, JSON.stringify(escBody));
+        assert.match(String(escBody.error ?? ''), /^git commit failed/);
+        assert.ok(escTook < 3000, `the armed SIGKILL bounds the trapped-hook call (${escTook} ms; the hook sleeps 4 s)`);
+        assert.equal(existsSync(escLock), false, 'no .git/index.lock survives the trapped-hook kill');
+      } finally { await stopServer(escSrv); }
+    }
+  }
+
+  {
     // The group kill's platform split, pinned directly (ALAT-225 discipline: signal only
     // the processes the platform API proves, detach from the rest). POSIX reaches the
     // whole group through the negative pid — the detached spawn made the child its
@@ -14193,6 +14269,47 @@ exec /usr/bin/git "\$@"
       assert.equal(groupAlive(4194303), false, 'the Windows group wait is skipped');
     } finally {
       Object.defineProperty(process, 'platform', savedPlatform);
+    }
+  }
+
+  {
+    // The Windows child-only kill path stays bounded like spawnSync (ALAT-346 send-back):
+    // the child-only kill cannot reach a hook, and a hook that holds git's stderr starves
+    // 'close' — spawnSync closes its pipe ends at the kill, so the result must resolve at
+    // the last kill plus one reap grace after destroying the pipes. The platform stub
+    // runs the win32 branch on this POSIX runner; the stub is restored, and the orphaned
+    // hook exits on its own.
+    const dashWin = await import('./web/dashboard.mjs?alat346win32');
+    const w32src = join(tmp, 'w32-cap-source');
+    assert.equal(git(['init', '-q', '-b', 'main', w32src]).status, 0);
+    writeFileSync(join(w32src, 'notes.md'), 'seed notes\n');
+    git(['-C', w32src, 'config', 'user.name', 't']);
+    git(['-C', w32src, 'config', 'user.email', 't@t']);
+    assert.equal(git(['-C', w32src, 'add', '-A']).status, 0);
+    assert.equal(git(['-C', w32src, 'commit', '-qm', 'seed']).status, 0);
+    writeFileSync(join(w32src, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nsleep 4\n', { mode: 0o755 });
+    const dbW32 = new DatabaseSync(join(tmp, 'state-w32-cap.db'));
+    dbW32.exec('CREATE TABLE state (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL); CREATE TABLE files (path TEXT PRIMARY KEY, content BLOB NOT NULL); CREATE TABLE exec_index (id INTEGER PRIMARY KEY CHECK (id = 1), paths TEXT NOT NULL)');
+    const savedW32Timeout = process.env.ALATE_TEST_GIT_LOCAL_TIMEOUT_MS;
+    process.env.ALATE_TEST_GIT_LOCAL_TIMEOUT_MS = '400';
+    const savedW32Platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    try {
+      const stW32 = await dashWin.importSource(dashWin.loadState(dbW32), w32src, 'path', null, dbW32);
+      const baseW32 = dashWin.readStoredFile(dbW32, 'notes.md').hash;
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      const w32Start = Date.now();
+      let w32err = null;
+      try {
+        await dashWin.applyFileEdit(stW32, dbW32, { path: 'notes.md', content: 'seed notes\nw32 bound\n', base: baseW32, message: 'test: w32 bound' });
+      } catch (err) { w32err = err; }
+      const w32Took = Date.now() - w32Start;
+      assert.ok(w32err, 'the edit failed at the deadline');
+      assert.equal(w32err.status, 400, `client-safe failure: ${String(w32err)}`);
+      assert.match(String(w32err.message), /^git commit failed/);
+      assert.ok(w32Took < 3000, `the child-only kill path stays bounded like spawnSync (${w32Took} ms; the hook sleeps 4 s)`);
+    } finally {
+      Object.defineProperty(process, 'platform', savedW32Platform);
+      if (savedW32Timeout === undefined) delete process.env.ALATE_TEST_GIT_LOCAL_TIMEOUT_MS; else process.env.ALATE_TEST_GIT_LOCAL_TIMEOUT_MS = savedW32Timeout;
     }
   }
 
@@ -14308,6 +14425,46 @@ exec /usr/bin/git "\$@"
         assert.ok(String(pushBody.error ?? '').startsWith('git push failed'), `the stalled repo push reports its failure: ${pushBody.error}`);
         assert.ok(pushTook < 20000, `the stalled repo push gave up within the network cap (${pushTook}ms)`);
       } finally { await stopServer(rpushSrv); }
+    }
+  }
+
+  {
+    // The network cap bounds the whole push, not just the git child (ALAT-346 send-back):
+    // a pre-push hook that daemonizes out of the process group with setsid holds push's
+    // stderr past the kill, so resolving at 'close' would hang the call until the daemon
+    // exits. The result resolves at the last kill plus one reap grace after destroying
+    // the pipe ends, so the 15 s cap stays a cap. POSIX-only: setsid and sh.
+    if (process.platform !== 'win32') {
+      const pushSrc2 = join(tmp, 'push-daemon-source');
+      const pushBare2 = join(tmp, 'push-daemon-bare.git');
+      assert.equal(git(['init', '-q', '--bare', '-b', 'main', pushBare2]).status, 0);
+      assert.equal(git(['init', '-q', '-b', 'main', pushSrc2]).status, 0);
+      writeFileSync(join(pushSrc2, 'notes.md'), 'seed notes\n');
+      git(['-C', pushSrc2, 'config', 'user.name', 't']);
+      git(['-C', pushSrc2, 'config', 'user.email', 't@t']);
+      assert.equal(git(['-C', pushSrc2, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', pushSrc2, 'commit', '-qm', 'seed']).status, 0);
+      assert.equal(git(['-C', pushSrc2, 'remote', 'add', 'origin', pushBare2]).status, 0);
+      assert.equal(git(['-C', pushSrc2, 'push', '-q', '-u', 'origin', 'main']).status, 0);
+      writeFileSync(join(pushSrc2, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsetsid sleep 25 &\n', { mode: 0o755 });
+      const push2Cfg = join(tmp, 'server-config-push-daemon.json');
+      writeFileSync(push2Cfg, JSON.stringify({ apiKey: null }));
+      const push2Srv = spawnServer(['--port', '0', '--config', push2Cfg, '--db', join(tmp, 'state-push-daemon.db')], testServerEnv);
+      try {
+        const { apiKey: push2Key, base: push2Base } = await awaitStartup(push2Srv);
+        const push2Auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${push2Key}` };
+        const ir = await fetch(new URL(`${push2Base}/api/import`), { method: 'POST', headers: push2Auth, body: JSON.stringify({ source: pushSrc2 }) });
+        assert.equal(ir.status, 200, JSON.stringify(await ir.json()));
+        const before = await (await fetch(new URL('/api/file?path=notes.md', push2Base), { headers: push2Auth })).json();
+        const push2Start = Date.now();
+        const er = await fetch(new URL('/api/file', push2Base), { method: 'PUT', headers: push2Auth, body: JSON.stringify({ path: 'notes.md', content: 'seed notes\npush daemon\n', base: before.hash, message: 'test: pipe-holding push daemon' }) });
+        const push2Took = Date.now() - push2Start;
+        const push2Body = await er.json();
+        assert.equal(er.status, 200, JSON.stringify(push2Body));
+        assert.equal(push2Body.pushed, true, 'the push landed');
+        assert.ok(push2Took < 20000, `the 15 s cap still bounds a pipe-holding push (${push2Took} ms)`);
+        assert.equal(existsSync(join(pushSrc2, '.git', 'index.lock')), false, 'the bounded push left no .git/index.lock');
+      } finally { await stopServer(push2Srv); }
     }
   }
 

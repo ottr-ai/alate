@@ -1302,11 +1302,13 @@ const trustedPathDirFor = dir => {
 // kills an overflow (with the deadline's signal), so the exec-index read of a huge repo
 // keeps yielding no list instead of growing without bound.
 const GIT_MAX_BUFFER = 1024 * 1024;
-// Grace between the group SIGTERM and the SIGKILL escalation: git and its children run
-// their own lockfile cleanup on SIGTERM, so the grace only covers a hook that traps the
-// signal.
+// Grace between the deadline SIGTERM and the SIGKILL escalation armed beside it: git and
+// its children run their own lockfile cleanup on SIGTERM, and a hook that traps the
+// signal (its children inherit the ignore) dies at the escalation instead.
 const GROUP_TERM_GRACE_MS = 1000;
-// SIGKILL leaves no live process; the budget only covers the reap.
+// Reap grace after the last kill: the result resolves at last kill plus this grace even
+// when a survivor still holds the pipes, and the post-resolution group wait gets the
+// same budget.
 const GROUP_KILL_GRACE_MS = 1000;
 const GROUP_GONE_POLL_MS = 25;
 
@@ -1351,11 +1353,18 @@ function killGitGroup(child, sig) {
   }
 }
 
-// spawnSync-shaped git run whose child leads its own process group. The deadline and
-// the buffer cap both kill the whole group with the configured signal, and a killed run
-// waits for the group to exit (SIGTERM grace, then SIGKILL escalation) before its
-// result is returned, so no group member can recreate .git/index.lock after the call
-// answers (ALAT-346).
+// spawnSync-shaped git run whose child leads its own process group. Every kill the
+// deadline can demand is armed at spawn — the killSignal at the deadline and, for the
+// SIGTERM path, the SIGKILL escalation one grace later — never sequenced behind
+// 'close': a hook that traps SIGTERM (its children inherit the ignore) or daemonizes out
+// of the group holds git's stdio pipes and can starve 'close' past any deadline. The
+// result resolves at 'close' or at the last kill plus one reap grace, whichever first,
+// after destroying the pipe ends a survivor still holds (spawnSync closes its pipe ends
+// at the kill). A killed run then waits, bounded, for the group to exit, so no killable
+// group member can recreate .git/index.lock after the call answers (ALAT-346); a member
+// that outlives even the SIGKILL (only EPERM) degrades the guarantee instead of hanging
+// the call. Detached daemons left the group and are not signalled: only processes the
+// platform API proves (ALAT-225).
 /**
  * @param {string[]} args
  * @param {NodeJS.ProcessEnv} env
@@ -1363,38 +1372,62 @@ function killGitGroup(child, sig) {
  * @returns {Promise<{ status: number | null, signal: NodeJS.Signals | null, stdout: string, stderr: string }>}
  */
 async function spawnGitGroup(args, env, deadline) {
+  const startedAt = Date.now();
   const child = spawn('git', args, { env, detached: process.platform !== 'win32' });
   let stdout = '';
   let stderr = '';
   let capped = false;
+  let killed = false;
   const cap = () => {
     if (capped || stdout.length + stderr.length <= GIT_MAX_BUFFER) return;
     capped = true;
+    killed = true;
     killGitGroup(child, deadline.killSignal);
   };
   child.stdout?.setEncoding('utf8');
   child.stderr?.setEncoding('utf8');
   child.stdout?.on('data', chunk => { stdout += chunk; cap(); });
   child.stderr?.on('data', chunk => { stderr += chunk; cap(); });
-  const timer = deadline.timeout > 0 ? setTimeout(() => killGitGroup(child, deadline.killSignal), deadline.timeout) : undefined;
+  const sigterm = deadline.killSignal === 'SIGTERM';
+  const lastKill = deadline.timeout + (sigterm ? GROUP_TERM_GRACE_MS : 0);
+  /** @type {NodeJS.Timeout[]} */
+  const timers = [];
+  if (deadline.timeout > 0) {
+    timers.push(setTimeout(() => { killed = true; killGitGroup(child, deadline.killSignal); }, deadline.timeout));
+    if (sigterm) timers.push(setTimeout(() => { killed = true; killGitGroup(child, 'SIGKILL'); }, lastKill));
+  }
   const [code, signal] = await /** @type {Promise<[number | null, NodeJS.Signals | null]>} */ (new Promise(resolve => {
     let settled = false;
+    /** @type {number | null} */
+    let exitCode = null;
+    /** @type {NodeJS.Signals | null} */
+    let exitSignal = null;
     /** @param {number | null} c @param {NodeJS.Signals | null} s */
     const done = (c, s) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
       resolve([c, s]);
     };
+    child.once('exit', (c, s) => { exitCode = c; exitSignal = s; });
     child.once('close', done);
     child.once('error', () => done(null, null));
-  }));
-  if ((signal !== null || capped) && typeof child.pid === 'number' && groupAlive(child.pid)) {
-    if (deadline.killSignal === 'SIGTERM' && !(await waitGroupGone(child.pid, GROUP_TERM_GRACE_MS))) {
-      killGitGroup(child, 'SIGKILL');
+    if (deadline.timeout > 0) {
+      // The deadline bounds the call even when no kill can reach the last pipe holder (a
+      // SIGTERM-trapping hook under the child-only kill, a detached daemon): close the
+      // pipe ends spawnSync closes at its kill and resolve with the captured exit.
+      timers.push(setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        done(exitCode, exitSignal);
+      }, lastKill + GROUP_KILL_GRACE_MS));
     }
-    await waitGroupGone(child.pid, GROUP_KILL_GRACE_MS);
+  }));
+  // The armed SIGKILL stays live through this wait: the escalation timer is cleared only
+  // after the group has settled, so a member that ignored the SIGTERM dies here.
+  if ((killed || signal !== null) && typeof child.pid === 'number' && groupAlive(child.pid)) {
+    await waitGroupGone(child.pid, Math.max(0, lastKill + GROUP_KILL_GRACE_MS - (Date.now() - startedAt)));
   }
+  for (const t of timers) clearTimeout(t);
   return { status: code, signal, stdout, stderr };
 }
 
