@@ -10595,6 +10595,63 @@ exit 0
       assert.equal(statusRefused6.textContent, 'bundles: the data repo already holds bundles content');
       const plainBlocks6 = plain6.filter((e) => e.attrs && e.attrs.class === 'project');
       assert.equal(plainBlocks6.length, 2, 'the project blocks still render read-only');
+
+      // 7. A visitor who moves during the commit sees the note on the view that is current
+      // when it lands (the updates view here); it never lingers for a later, unrelated view.
+      // The POST parks on holdPost180 while the hash moves (ALAT-369 send-back).
+      globalThis.fetch = fetch180;
+      const beforeMove7 = galley180.children[0];
+      await import('./web/app.js?alat369move');
+      assert.ok(await settle180(() => galley180.children[0] !== beforeMove7
+        && part180('Projects', flat180(galley180.children[0]))), 'the bundles overview rendered again');
+      pushFails180 = 'the push failed: no upstream for main';
+      const posts7 = posts180.length;
+      let release7 = null;
+      holdPost180 = new Promise((r) => { release7 = r; });
+      const unassign7 = flat180(block180(flat180(galley180.children[0]), 'alpha')).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'Remove gamedev-2d from alpha');
+      unassign7.fire('click');
+      assert.ok(await settle180(() => posts180.length > posts7), 'the action POSTed and holds mid-commit');
+      location.hash = '#/updates'; // the move, while the commit runs
+      release7();
+      assert.ok(await settle180(() => {
+        const head = flat180(galley180.children[0]).find((e) => e.attrs && e.attrs.class === 'sheet-head');
+        return head && flat180(head).some((e) => e.attrs && e.attrs.role === 'status');
+      }), 'the answer rendered the updates view the visitor moved to');
+      const head7 = flat180(galley180.children[0]).find((e) => e.attrs && e.attrs.class === 'sheet-head');
+      const note7 = flat180(head7).find((e) => e.attrs && e.attrs.role === 'status');
+      assert.ok(note7 && note7.attrs.class === 'lede'
+        && note7.textContent === 'Committed ddddddd, but did not push: the push failed: no upstream for main',
+        'the failed-push note shows on the updates view, not on a later one');
+
+      // 8. A bundle created from the index + while a file view is open shows its note in
+      // the press bar: the tree form dies with the re-render and no section slot exists
+      // on the file view (ALAT-369 send-back).
+      location.hash = '#/file/bundles/gamedev-2d/skills.txt';
+      fileGet180 = { path: 'bundles/gamedev-2d/skills.txt', content: 'bundled\nshelfy\n', hash: 'f'.repeat(64), binary: false, bytes: 15 };
+      const beforeFile8 = galley180.children[0];
+      await import('./web/app.js?alat369file');
+      // The file view mounts several top-level galley children, so walk from the galley.
+      assert.ok(await settle180(() => {
+        const s = galley180.children[0];
+        return s && s !== beforeFile8 && flat180(galley180).some((e) => e.attrs && e.attrs.class === 'press');
+      }), 'the file view rendered with its editor');
+      const addBundle8 = flat180(tree180).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'New bundle');
+      assert.ok(addBundle8, 'the bundles folder carries the + create control on the file view');
+      addBundle8.fire('click');
+      const form8 = spawned180.filter((e) => e.tag === 'form' && e.attrs.class === 'tree-new').pop();
+      assert.ok(form8, 'the press opens the inline name field');
+      const input8 = form8.children.find((c) => c.tag === 'input' && c.attrs['aria-label'] === 'New bundle name');
+      assert.ok(input8, 'the form carries the bundle name field');
+      input8.value = 'viewkit';
+      assert.deepEqual(await doAction180(() => form8.fire('submit', { preventDefault() {} })), { action: 'create', name: 'viewkit' });
+      assert.ok(await settle180(() => {
+        const press = flat180(galley180).find((e) => e.attrs && e.attrs.class === 'press');
+        const st = press && flat180(press).find((e) => e.attrs && String(e.attrs.class || '').startsWith('status'));
+        return st && String(st.textContent).includes('Pushed');
+      }), 'the create note lands in the press bar of the file view');
+      const press8 = flat180(galley180).find((e) => e.attrs && e.attrs.class === 'press');
+      const status8 = flat180(press8).find((e) => e.attrs && String(e.attrs.class || '').startsWith('status'));
+      assert.equal(status8.textContent, 'Pushed ddddddd. agent-data has the change.');
     } finally {
       for (const [g, d] of Object.entries(saved180)) {
         if (d) Object.defineProperty(globalThis, g, d);
