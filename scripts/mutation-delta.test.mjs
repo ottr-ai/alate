@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { buildMutateSpecs, matchGlob, mergeRanges, parseUnifiedDiffZero, selectFiles, worktreeDiff } from './mutation-delta.mjs';
@@ -566,6 +566,22 @@ const args = process.argv.slice(2);
   // thresholds.break.
   const killed = mutants.filter(m => m.status === 'Killed').length;
   const score = 100 * killed / mutants.length;
+  // The real Stryker writes the run report to options.incrementalFile when incremental
+  // stays on (node_modules/@stryker-mutator/core/dist/src/reporters/
+  // mutation-test-report-helper.js lines 120-131), so the write lands on whatever path
+  // the gate points the option at. The fake bin writes the same shape it reads as a
+  // baseline, so a reused or shared path changes the cache it points at.
+  if (baselinePath !== undefined) {
+    const files = {};
+    for (const m of mutants) {
+      (files[m.file] ??= { mutants: [] }).mutants.push({
+        id: m.file + ':' + m.start,
+        status: m.status,
+        location: { start: { line: m.start, column: 1 }, end: { line: m.end, column: 2 } },
+      });
+    }
+    fs.writeFileSync(baselinePath, JSON.stringify({ files }, null, 2));
+  }
   process.exit(score < config.thresholds.break ? 1 : 0);
 })().catch(error => {
   console.error('fake stryker failed: ' + (error instanceof Error ? error.message : String(error)));
@@ -612,7 +628,10 @@ const mkDeltaRepo = () => {
 // the seed survivor never re-enters the result and the score stays the changed lines'
 // score. Before the fix, the gate passed no --incrementalFile, the fake bin fell back
 // to the config's shared cache, the differ emulation re-added the seed survivor, and
-// the score dropped below the config's break threshold, so the same run exited 1.
+// the score dropped below the config's break threshold, so the same run exited 1. The
+// fake bin also writes its report to the effective incremental file like the real
+// writeIncrementalReport, so the assertions below can fail when the gate points
+// Stryker at a shared or reused path.
 {
   const { repo, recordFile, runGate } = mkDeltaRepo();
   const seedServer = join(repo, 'stryker-incremental.json');
@@ -643,33 +662,53 @@ const mkDeltaRepo = () => {
       lines[1] = replacement;
       writeFileSync(file, lines.join('\n'));
     }
-    const run = runGate(['HEAD']);
-    assert.equal(run.status, 0, `delta run failed\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
-    assert.ok(run.stdout.includes('server config: exit 0'), run.stdout);
-    assert.ok(run.stdout.includes('cli config: exit 0'), run.stdout);
+    // Two runs pin freshness: a gate that reuses one fixed directory hands the second
+    // run the first run's written report as its baseline — the stale-cache bug this
+    // card fixes — while a fresh mkdtemp per invocation keeps the runs apart.
+    const runOne = runGate(['HEAD']);
+    assert.equal(runOne.status, 0, `first delta run failed\nstdout:\n${runOne.stdout}\nstderr:\n${runOne.stderr}`);
+    assert.ok(runOne.stdout.includes('server config: exit 0'), runOne.stdout);
+    assert.ok(runOne.stdout.includes('cli config: exit 0'), runOne.stdout);
+    const runTwo = runGate(['HEAD']);
+    assert.equal(runTwo.status, 0, `second delta run failed\nstdout:\n${runTwo.stdout}\nstderr:\n${runTwo.stderr}`);
 
     const record = readFileSync(recordFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    assert.equal(record.length, 2, `expected 2 recorded invocations, got ${record.length}: ${JSON.stringify(record)}`);
+    assert.equal(record.length, 4, `expected 4 recorded invocations, got ${record.length}: ${JSON.stringify(record)}`);
     const flagValue = (argv, flag) => {
       const at = argv.indexOf(flag);
       assert.notEqual(at, -1, `missing ${flag} in ${JSON.stringify(argv)}`);
       return argv[at + 1];
     };
     // Pin the computed ranges: the server config sees only server.ts line 2, the cli
-    // config only lib/extra.mjs line 2.
+    // config only lib/extra.mjs line 2, in both runs.
     assert.equal(flagValue(record[0], '--mutate'), 'server.ts:2-2', JSON.stringify(record[0]));
     assert.equal(flagValue(record[1], '--mutate'), 'lib/extra.mjs:2-2', JSON.stringify(record[1]));
-    const serverInc = flagValue(record[0], '--incrementalFile');
-    const cliInc = flagValue(record[1], '--incrementalFile');
-    assert.notEqual(serverInc, cliInc, 'both configs shared one incremental file');
-    for (const [label, inc] of [['server', serverInc], ['cli', cliInc]]) {
+    assert.equal(flagValue(record[2], '--mutate'), 'server.ts:2-2', JSON.stringify(record[2]));
+    assert.equal(flagValue(record[3], '--mutate'), 'lib/extra.mjs:2-2', JSON.stringify(record[3]));
+    const incPaths = [
+      ['server', flagValue(record[0], '--incrementalFile')],
+      ['cli', flagValue(record[1], '--incrementalFile')],
+      ['server', flagValue(record[2], '--incrementalFile')],
+      ['cli', flagValue(record[3], '--incrementalFile')],
+    ];
+    const [serverIncOne, cliIncOne, serverIncTwo, cliIncTwo] = incPaths.map(([, inc]) => inc);
+    assert.notEqual(serverIncOne, cliIncOne, 'both configs shared one incremental file');
+    // The second run must get new paths: equal paths would feed run two the run one
+    // report as its baseline.
+    assert.notEqual(serverIncTwo, serverIncOne, 'the second run reused the server incremental file of the first run');
+    assert.notEqual(cliIncTwo, cliIncOne, 'the second run reused the cli incremental file of the first run');
+    for (const [label, inc] of incPaths) {
       assert.ok(isAbsolute(inc), `${label} incremental file is not absolute: ${inc}`);
       assert.ok(inc.startsWith(tmpdir()), `${label} incremental file is not under the temp dir: ${inc}`);
       assert.ok(!inc.startsWith(repo), `${label} incremental file sits inside the repo: ${inc}`);
-      assert.equal(existsSync(inc), false, `${label} incremental file survived the run: ${inc}`);
     }
-    // The fresh incremental files carry the run reports, so the shared caches must be
-    // byte-identical before and after the run.
+    // The fake bin writes its report to the effective incremental file, so a surviving
+    // directory means the gate left state behind: the temp dir must be gone.
+    for (const [label, inc] of incPaths) {
+      assert.equal(existsSync(dirname(inc)), false, `${label} incremental temp dir survived the run: ${dirname(inc)}`);
+    }
+    // The fake bin writes to the effective path, so a gate that points Stryker at a
+    // shared cache changes that cache; the seeds must be byte-identical after both runs.
     assert.equal(readFileSync(seedServer, 'utf8'), seedServerBefore, 'the shared server incremental cache changed');
     assert.equal(readFileSync(seedCli, 'utf8'), seedCliBefore, 'the shared cli incremental cache changed');
   } finally {
@@ -690,7 +729,16 @@ const mkDeltaRepo = () => {
     assert.equal(run.status, 0, `delta run failed\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
     assert.ok(run.stdout.includes('server config: no changed lines in its mutate set since HEAD; skipped'), run.stdout);
     assert.ok(run.stdout.includes('cli config: no changed lines in its mutate set since HEAD; skipped'), run.stdout);
+    assert.ok(run.stdout.includes('total wall'), run.stdout);
     assert.equal(existsSync(recordFile), false, 'the fake Stryker bin ran although no mutate-set file changed');
+    // The accepted two-ref form runs the same selection when the head ref resolves to
+    // HEAD: both configs print their skip line and no Stryker spawn happens. A gate
+    // that refuses every head ref fails here.
+    const twoRef = runGate(['HEAD', 'HEAD']);
+    assert.equal(twoRef.status, 0, `two-ref delta run failed\nstdout:\n${twoRef.stdout}\nstderr:\n${twoRef.stderr}`);
+    assert.ok(twoRef.stdout.includes('server config: no changed lines in its mutate set since HEAD; skipped'), twoRef.stdout);
+    assert.ok(twoRef.stdout.includes('cli config: no changed lines in its mutate set since HEAD; skipped'), twoRef.stdout);
+    assert.equal(existsSync(recordFile), false, 'the fake Stryker bin ran on the two-ref skip path');
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
