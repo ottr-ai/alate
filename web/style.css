@@ -576,9 +576,10 @@ input[type="password"]::placeholder { color: var(--ink-2); opacity: 1; }
 .form-error { margin: 0; color: var(--red); }
 .form-status { margin: 0; color: var(--ink-2); min-height: 1.4em; }
 
-/* The turn-on confirm (specs/bundles.md "Turn on bundles"): a bordered box that
-   names the one commit the action makes, with its two buttons. */
-.sheet .confirm { border: 1px solid var(--ink); border-radius: 4px; padding: 0.8rem 1rem; margin: 0.6rem 0 0; max-width: 70ch; }
+/* The turn-on confirm (specs/bundles.md "Turn on bundles"): a square-bordered note
+   that names the one commit the action makes, with its two buttons (DESIGN.md Shapes:
+   border-radius 0 on every element). */
+.sheet .confirm { border: 1px solid var(--ink); padding: 0.8rem 1rem; margin: 0.6rem 0 0; max-width: 70ch; }
 .sheet .confirm p { margin: 0 0 0.5rem; font-size: 0.9375rem; }
 .sheet .confirm p:last-of-type { margin-bottom: 0.75rem; }
 .sheet .confirm .row { margin: 0; }
@@ -681,6 +682,10 @@ select option { background-color: var(--sheet); color: var(--ink); }
 .chip-add select { width: auto; padding: 0.25rem 0.1rem; }
 .chip-add select:focus-visible { padding-bottom: calc(0.25rem - 1px); }
 .chip-add .btn { padding: 0.3rem 0.75rem; font-size: 0.82rem; }
+/* The bundle pickers sit in a label that shows their name in text (rule 8: a visible
+   label per control), styled like the effective lists' kind labels. */
+.pick { display: inline-flex; align-items: center; gap: 0.4rem; }
+.pick > span { font: 600 0.82rem var(--serif); color: var(--ink-2); }
 .effective { margin-top: 0.6rem; }
 .effective > summary { cursor: pointer; color: var(--ink-2); font-size: 0.9rem; width: fit-content; }
 .effective > summary:hover { color: var(--ink); }
@@ -719,6 +724,12 @@ select:focus-visible { outline: none; border-bottom: 2px solid var(--blue); padd
   .entries > li .desc { grid-column: 1 / -1; grid-row: 2; }
   .kv { grid-template-columns: minmax(0, 1fr); }
   .kv dt { border-bottom: 0; padding-bottom: 0; }
+  /* Touch hit targets (rule 13): 44 px on touch layouts. The chip × and the text
+     buttons grow; the tree + keeps its glyph lined up with the group counts and
+     widens its hit area around itself instead. */
+  .chip-x { width: 44px; height: 44px; }
+  .tree-add::after { content: ''; position: absolute; inset: -10px; }
+  .kind-list .btn { min-height: 44px; }
 }
 
 @media (max-width: 520px) {

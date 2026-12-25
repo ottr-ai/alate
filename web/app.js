@@ -435,6 +435,16 @@ const apiBundle = (body) => api('POST', '/api/bundle', body);
 // the note rides the press bar or the sheet head (applyNote).
 const NOTE_SLOT = { create: 'bundles', 'turn-on': 'bundles', assign: 'projects', unassign: 'projects', add: 'shelf' };
 
+// The rebuild after a bundle action drops keyboard focus to <body> (rule 20: the
+// keyboard reaches each control). The answer's note line takes it back: it names the
+// result (role=alert), and focus inside the galley holds the sheet against the poll
+// repaint (galleyInUse), so the note survives until the visitor moves on.
+function focusNote(line) {
+  if (!line) return;
+  line.setAttribute('tabindex', '-1');
+  line.focus();
+}
+
 async function runBundleAction(body, btn, status) {
   if (status) { status.className = 'status'; status.textContent = 'Committing and pushing…'; }
   if (btn) btn.disabled = true;
@@ -450,6 +460,7 @@ async function runBundleAction(body, btn, status) {
     // it until the visitor acts.
     setNote(pushNote(res, actionNote(body)), !res.pushed, NOTE_SLOT[body.action]);
     render();
+    focusNote(noteSlots.get(NOTE_SLOT[body.action]));
   } catch (e) {
     if (status && status.isConnected) {
       status.className = 'status error';
@@ -490,7 +501,10 @@ async function runBundleAction(body, btn, status) {
         }
       }
     }
-    if (btn) btn.disabled = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.focus(); // disabling the pressed button dropped focus; hand it back
+    }
   } finally {
     // The success render can remount a file view (a bundle create from the index +)
     // while busy still holds, and that mount paints the commit buttons disabled.
@@ -653,6 +667,9 @@ function overviewView() {
       const pick = h('select', { 'aria-label': 'Add a bundle to ' + project },
         h('option', { value: '', text: 'Add bundle…' }),
         bundles.map((b) => (b && b.name ? String(b.name) : '')).filter((n) => n && n !== 'core' && !carried.includes(n)).map((n) => h('option', { value: n, text: n })));
+      // The label wraps its select (implicit association) and shows its name in text,
+      // like the effective lists' kind labels (rule 8: a visible label per control).
+      const pickField = h('label', { class: 'pick' }, h('span', { text: 'Bundle' }), pick);
       const assignBtn = h('button', { type: 'button', class: 'btn quiet', text: 'Add', disabled: true,
         'aria-label': 'Add the chosen bundle to ' + project,
         onclick: () => runBundleAction({ action: 'assign', project, bundle: pick.value }, assignBtn, projectsStatus) });
@@ -667,7 +684,7 @@ function overviewView() {
             onclick: () => runBundleAction({ action: 'unassign', project, bundle: bn }, btn, projectsStatus) });
           return h('li', { class: 'chip' }, h('span', { text: bn }), btn);
         }),
-        h('li', { class: 'chip-add' }, pick, assignBtn)));
+        h('li', { class: 'chip-add' }, pickField, assignBtn)));
       const eff = p.effective && typeof p.effective === 'object' ? p.effective : {};
       const blocks = KINDS.map(([kind, label]) => [label, arrayOf(eff[kind])]).filter(([, list]) => list.length);
       const total = blocks.reduce((n, [, list]) => n + list.length, 0);
@@ -714,9 +731,11 @@ function overviewView() {
       shelfItems.length ? h('ul', { class: 'kind-list' }, shelfItems.map((it) => {
         const pick = h('select', { 'aria-label': 'Choose a bundle for ' + it.name },
           names.map((n) => h('option', { value: n, text: n })));
+        // Same visible-label wrap as the project block's picker (rule 8).
+        const pickField = h('label', { class: 'pick' }, h('span', { text: 'Bundle' }), pick);
         const addBtn = h('button', { type: 'button', class: 'btn quiet', text: 'Add to bundle',
           onclick: () => runBundleAction({ action: 'add', bundle: pick.value, kind: it.kind, name: it.name }, addBtn, shelfStatus) });
-        return h('li', null, h('span', { class: 'item', text: it.name }), h('span', { class: 'aside', text: it.kind }), pick, addBtn);
+        return h('li', null, h('span', { class: 'item', text: it.name }), h('span', { class: 'aside', text: it.kind }), pickField, addBtn);
       }))
       : h('p', { class: 'note', text: 'Every skill and plugin is in a bundle.' }),
       shelfStatus));
@@ -735,12 +754,18 @@ function overviewView() {
       h('div', { class: 'row' }, turnYes, turnCancel));
     turnConfirm.hidden = true;
     turnBtn.addEventListener('click', () => { turnBtn.hidden = true; turnConfirm.hidden = false; turnYes.focus(); });
-    turnCancel.addEventListener('click', () => {
+    // Cancel and Escape both close the confirm and hand focus back to the turn-on
+    // button (rule 20: the keyboard reaches each control; Escape is the keyboard's
+    // cancel, as with the index name field).
+    const closeTurnConfirm = () => {
       turnConfirm.hidden = true;
       turnBtn.hidden = false;
       turnStatus.className = 'status';
       turnStatus.textContent = '';
-    });
+      turnBtn.focus();
+    };
+    turnCancel.addEventListener('click', closeTurnConfirm);
+    turnConfirm.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeTurnConfirm(); });
     turnYes.addEventListener('click', () => runBundleAction({ action: 'turn-on' }, turnYes, turnStatus));
     sheet.append(part('Bundles', String(bundles.length),
       h('p', { class: 'note', text: 'Bundles mode assigns skills, plugins, and worker lists per project. Without bundles, every item loads for every project.' }),

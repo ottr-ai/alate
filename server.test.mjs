@@ -11650,10 +11650,11 @@ exec /usr/bin/git "\$@"
         return new StubEl180('a');
       }
       querySelectorAll() { return []; }
-      focus() {}
+      focus() { document180.activeElement = this; }
       after(...kids) { for (const k of kids) if (k != null && k !== false) spawned180.push(k); }
     }
     const document180 = {
+      activeElement: null,
       documentElement: new StubEl180('html'),
       body: new StubEl180('body'),
       createElement: (tag) => new StubEl180(tag),
@@ -11867,8 +11868,16 @@ exec /usr/bin/git "\$@"
       assert.ok(shelfPart2, 'the Not in any bundle part renders');
       const shelfRows2 = shelfPart2.children.find((c) => c.tag === 'ul').children.filter((c) => c.tag === 'li');
       assert.deepEqual(shelfRows2.map((li) => li.children[0].textContent), ['mshelf', 'loneplug']);
-      assert.deepEqual(shelfRows2.map((li) => li.children.find((c) => c.tag === 'select').attrs['aria-label']),
+      const shelfPick2 = (li) => flat180(li).find((c) => c.tag === 'select');
+      assert.deepEqual(shelfRows2.map((li) => shelfPick2(li).attrs['aria-label']),
         ['Choose a bundle for mshelf', 'Choose a bundle for loneplug']);
+      // Each picker sits in a label whose text shows on the sheet (rule 8: a visible
+      // label per control, specs/bundles.md Accessibility).
+      assert.ok(shelfRows2.every((li) => {
+        const lab = li.children.find((c) => c.tag === 'label');
+        return lab && lab.children.some((c) => c.tag === 'span' && c.textContent === 'Bundle')
+          && lab.children.some((c) => c.tag === 'select');
+      }), 'each shelf picker sits in a label that shows the word Bundle');
       assert.ok(shelfRows2.every((li) => li.children.some((c) => c.tag === 'button' && c.textContent === 'Add to bundle')));
 
       // 3. The alpha block: core as a fixed chip, its own bundle as a removable chip, an
@@ -11886,6 +11895,10 @@ exec /usr/bin/git "\$@"
       assert.equal(opts3[0].textContent, 'Add bundle…');
       assert.deepEqual(opts3.map((o) => o.attrs.value), [''], 'neither core nor a carried bundle is offered');
       const eff3 = flat180(alpha3).find((e) => e.tag === 'details' && e.attrs.class === 'effective');
+      const pickLabel3 = flat180(alpha3).find((e) => e.tag === 'label'
+        && e.children.some((c) => c.tag === 'span' && c.textContent === 'Bundle')
+        && e.children.some((c) => c.tag === 'select' && c.attrs['aria-label'] === 'Add a bundle to alpha'));
+      assert.ok(pickLabel3, 'the assign picker sits in a label that shows the word Bundle');
       assert.ok(eff3 && !eff3.open && eff3.children[0].textContent === '9 items from these bundles', 'the effective list folds into a closed disclosure with its count');
       assert.equal(aside180(alpha3, 'Skills', 'shared'), 'from core');
       assert.equal(aside180(alpha3, 'Skills', 'workeronly'), 'from workers/alpha');
@@ -11901,10 +11914,11 @@ exec /usr/bin/git "\$@"
       const note4a = noteIn180('Projects', 'projects');
       assert.ok(note4a && note4a.attrs.class === 'status' && note4a.textContent === 'Removed gamedev-2d from alpha: pushed ddddddd. agent-data has the change.',
         'the unassign note lands in the Projects status line');
+      assert.equal(document180.activeElement, note4a, "the answer's note line takes keyboard focus after the re-render");
       // b. Add the shelf skill mshelf to core from its row.
       const shelf4b = part180('Not in any bundle', flat180(galley180.children[0]));
       const row4b = flat180(shelf4b).find((e) => e.tag === 'li' && e.children[0].textContent === 'mshelf');
-      row4b.children.find((c) => c.tag === 'select').value = 'core';
+      flat180(row4b).find((c) => c.tag === 'select').value = 'core';
       assert.deepEqual(await doAction180(() => row4b.children.find((c) => c.tag === 'button' && c.textContent === 'Add to bundle').fire('click')),
         { action: 'add', kind: 'skill', name: 'mshelf', bundle: 'core' });
       const note4b = noteIn180('Not in any bundle', 'shelf');
@@ -11960,6 +11974,7 @@ exec /usr/bin/git "\$@"
       assert.ok(await settle180(() => posts180.length > n5), 'the refused action still POSTed');
       assert.deepEqual(posts180[n5].body, { action: 'assign', project: 'beta', bundle: 'gamedev-2d' });
       assert.ok(await settle180(() => add5.disabled === false && add5.disabledFlips.at(-2) === true), 'the pressed button is re-enabled');
+      assert.equal(document180.activeElement, add5, 'a refused action hands focus back to its pressed button');
       const projects5 = part180('Projects', flat180(galley180.children[0]));
       const status5 = flat180(projects5).find((e) => e.attrs && e.attrs.class === 'status error' && e.attrs.role === 'alert');
       assert.ok(status5, 'the Projects section status shows the refusal');
@@ -11994,6 +12009,7 @@ exec /usr/bin/git "\$@"
       const cancel6 = flat180(confirm6()).find((e) => e.tag === 'button' && e.textContent === 'Cancel');
       const yes6 = flat180(confirm6()).find((e) => e.tag === 'button' && e.textContent === 'Turn on bundles');
       assert.ok(cancel6 && yes6, 'the confirm carries its two buttons');
+      assert.equal(document180.activeElement, yes6, 'opening the confirm focuses its Turn on bundles button');
       const plainPosts180 = [];
       const turnFetch180 = async (url, opts = {}) => {
         const u = String(url);
@@ -12010,6 +12026,11 @@ exec /usr/bin/git "\$@"
       cancel6.fire('click');
       assert.ok(confirm6().hidden, 'Cancel hides the confirm');
       assert.equal(plainPosts180.length, plainPosts0, 'Cancel POSTs nothing');
+      assert.equal(document180.activeElement, turnOn6, 'Cancel hands focus back to the turn-on button');
+      turnOn6.fire('click');
+      confirm6().fire('keydown', { key: 'Escape', preventDefault() {} });
+      assert.ok(confirm6().hidden, 'Escape closes the confirm');
+      assert.equal(document180.activeElement, turnOn6, 'Escape hands focus back to the turn-on button');
       turnOn6.fire('click');
       assert.ok(!confirm6().hidden, 'the confirm reveals again for the real press');
       const sheetBeforeTurn = galley180.children[0];
@@ -12454,7 +12475,7 @@ exec /usr/bin/git "\$@"
       const shelfPart182 = flat182(sheetBefore182).find((e) => e.attrs && e.attrs['aria-label'] === 'Not in any bundle');
       const shelfRow182 = flat182(shelfPart182).find((e) => e.tag === 'li' && e.children[0].textContent === 'mshelf');
       const addBtn182 = shelfRow182.children.find((c) => c.tag === 'button' && c.textContent === 'Add to bundle');
-      shelfRow182.children.find((c) => c.tag === 'select').value = 'core';
+      flat182(shelfRow182).find((c) => c.tag === 'select').value = 'core';
       hold182 = true;
       addBtn182.fire('click');
       assert.ok(await settle182(() => posts182.length === 1), 'the action POSTed /api/bundle');
@@ -12605,7 +12626,7 @@ exec /usr/bin/git "\$@"
       pushFail182 = 'the push failed: no upstream for main';
       const shelfRow182j = flat182(flat182(galley182.children[0]).find((e) => e.attrs && e.attrs['aria-label'] === 'Not in any bundle'))
         .find((e) => e.tag === 'li' && e.children[0].textContent === 'mshelf');
-      shelfRow182j.children.find((c) => c.tag === 'select').value = 'core';
+      flat182(shelfRow182j).find((c) => c.tag === 'select').value = 'core';
       shelfRow182j.children.find((c) => c.tag === 'button' && c.textContent === 'Add to bundle').fire('click');
       const noteText182 = 'Added mshelf to core: committed fffffff, but did not push: the push failed: no upstream for main';
       const slotNote182 = () => flat182(galley182.children[0]).find((e) => e.attrs && e.attrs['data-note-slot'] === 'shelf');
@@ -12621,7 +12642,7 @@ exec /usr/bin/git "\$@"
       const nPostsJ182 = posts182.length;
       const shelfRow182k = flat182(flat182(galley182.children[0]).find((e) => e.attrs && e.attrs['aria-label'] === 'Not in any bundle'))
         .find((e) => e.tag === 'li' && e.children[0].textContent === 'mshelf');
-      shelfRow182k.children.find((c) => c.tag === 'select').value = 'core';
+      flat182(shelfRow182k).find((c) => c.tag === 'select').value = 'core';
       shelfRow182k.children.find((c) => c.tag === 'button' && c.textContent === 'Add to bundle').fire('click');
       assert.ok(await settle182(() => posts182.length === nPostsJ182 + 1), 'the second action POSTed and holds mid-commit');
       location.hash = '#/updates'; // the move while the commit runs (no event fires in the shim)
@@ -13264,6 +13285,15 @@ exec /usr/bin/git "\$@"
         else delete globalThis[g];
       }
     }
+  }
+
+  // The turn-on confirm is square (ALAT-413): DESIGN.md Shapes pins border-radius 0 on
+  // every element, so the .sheet .confirm rule sets no radius.
+  {
+    const css413 = readFileSync(new URL('./web/style.css', import.meta.url), 'utf8');
+    const confirmRule413 = /(?:^|\n)\.sheet \.confirm \{([^}]*)\}/.exec(css413);
+    assert.ok(confirmRule413, 'style.css keeps the .sheet .confirm rule');
+    assert.ok(!/border-radius/.test(confirmRule413[1]), 'the confirm rule sets no border-radius');
   }
 
   // Dashboard check: a checklist tick repaints the commit bar (web/app.js) ====
