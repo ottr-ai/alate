@@ -842,14 +842,31 @@ function setProtectedImportDirs(dirs) {
 // The server's own config and database files ride the op like the directories: a hard
 // link to either inside a source directory carries no link of its own, so the walk's
 // realpath containment passes (the link's own path sits inside the source) and the read
-// would store the linked bytes. The walk matches by identity (dev+ino), which survives
-// saveConfig's rename: every config save writes a fresh inode, so the identity is read
-// from disk right before each walk, never cached from boot.
+// would store the linked bytes. The walk reads each identity (dev+ino) from disk right
+// before the walk, never cached from boot, because saveConfig renames a fresh config
+// over the old file on every save. Identity alone cannot close the class: a link planted
+// before a save keeps the old inode, which the set no longer names, and the -wal/-shm
+// sidecars never ride the set. The walk therefore also refuses any regular file with
+// more than one hard link (git stores no hard links, so a multi-link source file is a
+// plant, not checkout content), and any file whose bytes hold the server's API key: the
+// save's rename also drops the old inode's link count, so the link-count check cannot
+// catch the planted link, but its bytes still carry the key.
 /** @type {string[] | null} */
 let protectedImportFiles = null;
 /** @param {string[] | null} files @returns {void} */
 function setProtectedImportFiles(files) {
   protectedImportFiles = files;
+}
+
+// The server's own API key rides the op like the files do: the walk refuses any source
+// file whose bytes hold it, which covers the config under a name that identity and the
+// link count cannot match — a link planted before a save, a copy or a rename (see the
+// walk's secret check). null disables the check.
+/** @type {string | null} */
+let protectedImportSecret = null;
+/** @param {string | null} secret @returns {void} */
+function setProtectedImportSecret(secret) {
+  protectedImportSecret = secret;
 }
 
 // resolvedIn: an already-resolved { dir, temp, source } to import directly (the editor's
@@ -941,13 +958,29 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null) {
           if (entry.isDirectory()) walk(file, rel);
           else if (entry.isFile()) {
             // A hard link to the config or database file realpaths to its own path inside
-            // walkRoot, so the containment check above passes for it; identity is the only
-            // match that catches it (see protectedImportFiles).
+            // walkRoot, so the containment check above passes for it. Identity catches a
+            // link planted after the last save; saveConfig renames a fresh config over the
+            // old file on every save, so a link planted before a save keeps an inode this
+            // set no longer names, and the -wal/-shm sidecars are never in the set at all.
+            // Git stores no hard links, so any regular file here with more than one link
+            // is a plant, not checkout content (see protectedImportFiles).
             const st = statSync(file);
             if (protectedFileIds !== null && protectedFileIds.some(([dev, ino]) => st.dev === dev && st.ino === ino)) {
               throw Object.assign(new Error(`refusing a source file that is the server config or database file: ${rel}`), { status: 403 });
             }
-            insert.run(rel, readFileSync(file));
+            if (st.nlink > 1) {
+              throw Object.assign(new Error(`refusing a source file with more than one hard link: ${rel}`), { status: 403 });
+            }
+            // The save's rename also drops the old inode's link count, so the check above
+            // cannot catch a link planted before a save (ALAT-360 probe: the planted link
+            // reads nlink 1 after the save). The bytes still carry the API key, so any
+            // walked file that holds it is the config under another name — link, copy or
+            // rename — and the snapshot must never store or serve it.
+            const content = readFileSync(file);
+            if (protectedImportSecret !== null && content.includes(protectedImportSecret)) {
+              throw Object.assign(new Error(`refusing a source file that contains the server's own API key: ${rel}`), { status: 403 });
+            }
+            insert.run(rel, content);
           }
           else throw Object.assign(new Error(`snapshot path is not a regular file: ${rel}`), { status: 400 });
         }
@@ -1838,4 +1871,4 @@ async function remoteHead(name, ref, token, host = '', recorded = null) {
   });
 }
 
-export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, setCountTokenHost, setProtectedImportDirs, setProtectedImportFiles, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };
+export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, setCountTokenHost, setProtectedImportDirs, setProtectedImportFiles, setProtectedImportSecret, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };

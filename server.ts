@@ -196,7 +196,10 @@ if (process.platform !== 'win32') chmodSync(dbFile, 0o600)
 const importGuardDirs = [dirname(CONFIG_FILE), dirname(dbFile)]
 // The two files themselves, not only their directories: a hard link to either inside a
 // source directory passes the walk's realpath containment (the link's own path sits
-// inside the source), so the walk matches by identity (dev+ino), not by name or path.
+// inside the source), so the walk matches these by identity (dev+ino), not by name or
+// path. The walk also refuses any regular file with more than one hard link, which
+// covers a link planted before a save (the rename gives the config a new inode) and the
+// -wal/-shm sidecars, which this set does not name.
 const importGuardFiles = [CONFIG_FILE, dbFile]
 // Names the protected directory a refused boot import hit: the worker's comparison
 // (web/dashboard.mjs importSource) recomputed on the main thread for the operator-facing
@@ -792,7 +795,7 @@ async function selectSource(spec: string, kind?: string, token = dashToken(), fr
       // would answer 409 until restart.
       if (running) throw Object.assign(new Error('provision already running'), { status: 409 })
       importing = true
-      const next = await runImport({ dbFile, state: dashState, spec, kind, token, tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles })
+      const next = await runImport({ dbFile, state: dashState, spec, kind, token, tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey })
       const changed = dashState.source?.spec !== next.source.spec || dashState.source?.kind !== next.source.kind
       const newCommit = next.source.kind === 'repo' && !!next.source.importedSha && next.source.importedSha !== dashState.source?.importedSha
       dashState = next
@@ -1085,7 +1088,7 @@ async function fileEdit(req: FastifyRequest, reply: FastifyReply, del: boolean) 
   }
   const body = (req.body ?? {}) as FileEditBody
   return queuedDashboardWrite(reply, async () => {
-    const res = await runEdit({ dbFile, state: dashState, edit: { ...body, delete: del }, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles })
+    const res = await runEdit({ dbFile, state: dashState, edit: { ...body, delete: del }, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey })
     return writeResult(res)
   })
 }
@@ -1112,7 +1115,7 @@ app.post<{ Body: BundleActionBody | undefined }>('/api/bundle', { bodyLimit: 64 
   }
   const body = (req.body ?? {}) as BundleActionBody
   return queuedDashboardWrite(reply, async () => {
-    const res = await runBundleAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs, protectedFiles: importGuardFiles })
+    const res = await runBundleAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey })
     return writeResult(res)
   })
 })
@@ -1131,7 +1134,7 @@ app.post<{ Body: Record<string, unknown> | undefined }>('/api/entry', { bodyLimi
     plugins: new Set(inventory.user.plugins.map(p => p.name)),
   }
   const body = req.body ?? {}
-  return queuedDashboardWrite(reply, async () => writeResult(await runEntryAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs, protectedFiles: importGuardFiles })))
+  return queuedDashboardWrite(reply, async () => writeResult(await runEntryAction({ dbFile, state: dashState, body, token: dashToken(), tokenHost: config.tokenHost, trustedDir: getTrustedPathSource(), known, protectedDirs: importGuardDirs, protectedFiles: importGuardFiles, secret: config.apiKey })))
 })
 
 // Dashboard settings: stored GitHub key (write-only) and auto-update opt-in. Guarded like /api/import.
@@ -1230,13 +1233,15 @@ if (dashState.source) {
       if (!(err && typeof err === 'object' && 'status' in err && err.status === 403)) throw err
       const offender = bootProtectedDir(source)
       const message = err instanceof Error ? err.message : String(err)
-      // Two 403 classes reach the boot import (web/dashboard.mjs): the directory
-      // containment and the hard-link identity check. Each gets advice that clears it:
-      // moving the config and database out does not remove a planted hard link, and
-      // removing a link does not move a directory out. bootProtectedDir is non-null
-      // only for the directory class, because the file check runs after containment
-      // passed.
+      // Four 403 classes reach the boot import (web/dashboard.mjs): the directory
+      // containment, the hard-link identity check, the link-count check and the API-key
+      // byte match. Each gets advice that clears it: moving the config and database out
+      // does not remove a planted link or a copied file, and removing one of those does
+      // not move a directory out. bootProtectedDir is non-null only for the directory
+      // class, because the file checks run after containment passed.
       const fileRefusal = message.startsWith('refusing a source file that is the server config or database file')
+        || message.startsWith('refusing a source file with more than one hard link')
+        || message.startsWith('refusing a source file that contains the server')
       console.error(offender
         ? `refusing to start: the data source ${source} holds the protected directory ${offender}; move the config and the database out of the data directory`
         : `refusing to start: ${redactSecrets(message, dashToken())}; ${fileRefusal ? 'remove the named file from the data source' : 'move the config and the database out of the data directory'}`)

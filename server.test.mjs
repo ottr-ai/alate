@@ -2,7 +2,7 @@
 // Hermetic: a fixture origin repo, config file and HOME all live in a temp dir; the server runs on an ephemeral port.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { createServer as createStallServer } from 'node:net';
 import { createHash } from 'node:crypto';
@@ -1606,6 +1606,59 @@ try {
         assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin'], `the db-link walk stored nothing: ${filesBody.slice(0, 200)}`);
         assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the refused db-link edit');
       }
+      // A save between the plant and the walk defeats identity matching alone
+      // (ALAT-360): saveConfig renames a fresh config over the old file on every save,
+      // so a link planted before the save keeps an inode that the identity set, read at
+      // walk time, no longer names. /api/settings is the save trigger: it saves the
+      // config without touching the source or the snapshot.
+      unlinkSync(join(leakParent, 'innocent', 'state-leak.db'));
+      const staleSrc = join(leakParent, 'innocent');
+      linkSync(join(leakDir, 'server-config.json'), join(staleSrc, 'cfg-stale.json'));
+      {
+        const savedRes = await fetch(new URL('/api/settings', leakBase), { method: 'POST', headers: { 'Content-Type': 'application/json', origin: leakBase }, body: JSON.stringify({ autoUpdate: false }) });
+        assert.equal(savedRes.status, 200, `the save between the plant and the walk answers 200: ${savedRes.status}`);
+        const res = await post('/api/import', importBody(staleSrc), true);
+        const text = await res.text();
+        assert.equal(res.status, 403, `a keyed walk meeting a config link planted before a save is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.ok(!text.includes(leakKey), 'the stale-link refusal never echoes the apiKey value');
+        assert.equal((await kfGet('/api/file?path=cfg-stale.json')).status, 404, 'the stale-linked config file is not stored');
+        const filesBody = await (await kfGet('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin'], `the stale-link walk stored nothing: ${filesBody.slice(0, 200)}`);
+        assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the stale-link walk');
+      }
+      // The copy move (ALAT-360): a plain copy of the config file is no link at all — a
+      // new inode with one link — so neither identity nor the link count can name it.
+      // Only the byte match catches it, and the same match covers a config renamed into
+      // the source under a new name.
+      unlinkSync(join(staleSrc, 'cfg-stale.json'));
+      copyFileSync(join(leakDir, 'server-config.json'), join(staleSrc, 'cfg-copy.json'));
+      {
+        const res = await post('/api/import', importBody(staleSrc), true);
+        const text = await res.text();
+        assert.equal(res.status, 403, `a keyed walk meeting a plain copy of the config file is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.ok(!text.includes(leakKey), 'the copy refusal never echoes the apiKey value');
+        assert.equal((await kfGet('/api/file?path=cfg-copy.json')).status, 404, 'the copied config file is not stored');
+        const filesBody = await (await kfGet('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin'], `the copy walk stored nothing: ${filesBody.slice(0, 200)}`);
+        assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the copy walk');
+        unlinkSync(join(staleSrc, 'cfg-copy.json'));
+      }
+      // Same refusal for the -wal sidecar, which no identity set names at all: the guard
+      // files hold only the config and the database file themselves. The sidecar keeps
+      // one inode for the server's lifetime, so the link count names it.
+      const walFile = `${join(leakParent, 'state-leak.db')}-wal`;
+      assert.ok(existsSync(walFile), 'the open database holds a -wal sidecar to link');
+      linkSync(walFile, join(staleSrc, 'state-leak-wal.json'));
+      {
+        const res = await post('/api/import', importBody(staleSrc), true);
+        const text = await res.text();
+        assert.equal(res.status, 403, `a keyed walk meeting a hard link to the -wal sidecar is refused: ${res.status} ${text.slice(0, 200)}`);
+        assert.equal((await kfGet('/api/file?path=state-leak-wal.json')).status, 404, 'the hard-linked -wal sidecar is not stored');
+        const filesBody = await (await kfGet('/api/files')).text();
+        assert.deepEqual(JSON.parse(filesBody).files.map(f => f.path), ['data.bin'], `the -wal-link walk stored nothing: ${filesBody.slice(0, 200)}`);
+        assert.ok(!filesBody.includes(leakKey) && !filesBody.includes(leakToken), 'GET /api/files returns no secret after the -wal-link walk');
+        unlinkSync(join(staleSrc, 'state-leak-wal.json'));
+      }
     } finally {
       await stopServer(pLeak);
     }
@@ -1663,9 +1716,11 @@ try {
     assert.ok(lines2[0].includes(`holds the protected directory ${bootConfReal}`), `the one-move refusal names the config directory: ${JSON.stringify(lines2[0])}`);
     assert.ok(lines2[0].includes('move the config and the database out of the data directory'), `the one-move refusal repeats the fix: ${JSON.stringify(lines2[0])}`);
 
+    // The real operator move: the config directory leaves the data source. Writing a
+    // new config outside would not clear it — the original stays behind and holds the
+    // key, which the walk's API-key byte match refuses, so the boot would still exit 1.
     const outsideConf = join(tmp, 'boot-guard-outside-conf');
-    mkdirSync(outsideConf, { recursive: true });
-    writeFileSync(join(outsideConf, 'server-config.json'), JSON.stringify({ apiKey: bootKey }));
+    renameSync(bootConf, outsideConf);
     const p3 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(outsideConf, 'server-config.json'), '--db', join(outsideDb, 'cleared.db'), '--data', bootParent, '--interval', '100000']);
     try {
       const bound = await new Promise((resolve, reject) => {
@@ -1689,10 +1744,10 @@ try {
     // carries the link advice, not the directory advice.
     {
       const linkSource = mkdtempSync(join(tmp, 'boot-guard-link-'));
-      linkSync(join(bootConf, 'server-config.json'), join(linkSource, 'linked-config.json'));
+      linkSync(join(outsideConf, 'server-config.json'), join(linkSource, 'linked-config.json'));
       const outcome4 = await new Promise((resolve, reject) => {
         let buf = '';
-        const p4 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(bootConf, 'server-config.json'), '--db', join(outsideDb, 'linked.db'), '--data', linkSource, '--interval', '100000']);
+        const p4 = spawnServer(['--port', '0', '--host', '127.0.0.1', '--config', join(outsideConf, 'server-config.json'), '--db', join(outsideDb, 'linked.db'), '--data', linkSource, '--interval', '100000']);
         p4.stdout?.on('data', chunk => { buf += chunk; });
         p4.stderr?.on('data', chunk => { buf += chunk; });
         p4.once('close', (code, signal) => resolve({ code, signal, buf }));
