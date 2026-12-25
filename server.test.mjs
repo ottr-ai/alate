@@ -1423,6 +1423,26 @@ try {
         assert.ok(!text.includes(leakKey), `the ${label(source)} refusal never echoes the apiKey value`);
         await assertCleanSnapshot(kfGet, `after the refused keyed ${label(source)} import`);
       }
+      // Acceptance (ALAT-348): a keyed import of an innocent directory that holds a
+      // hard link to the server config file refuses with 403 and stores nothing. The
+      // link's own path sits inside the source, so no directory containment fires;
+      // the walk's file identity check refuses the linked bytes before any read.
+      {
+        const linked = join(leakParent, 'linked');
+        mkdirSync(linked, { recursive: true });
+        writeFileSync(join(linked, 'note.md'), 'a benign file beside the planted link\n');
+        linkSync(join(leakDir, 'server-config.json'), join(linked, 'server-config.json'));
+        try {
+          const res = await post('/api/import', importBody(linked), true);
+          const text = await res.text();
+          assert.equal(res.status, 403, `a keyed import of a directory holding a hard link to the config file is refused: ${res.status} ${text.slice(0, 200)}`);
+          assert.match(text, /refusing a source file that is the server config or database file/, 'the 403 body names the file identity refusal');
+          assert.ok(!text.includes(leakKey), 'the hard-link refusal never echoes the apiKey value');
+          await assertCleanSnapshot(kfGet, 'after the refused hard-link import');
+        } finally {
+          unlinkSync(join(linked, 'server-config.json'));
+        }
+      }
       // Containment row, contains (ALAT-319 review): this server's db sits outside the
       // config directory's parent, so a keyed import of that parent is refused only by
       // the ancestor branch (dirReal starts with walkRoot), never by walkRoot === dirReal.
@@ -9644,6 +9664,20 @@ exec /usr/bin/git "\$@"
       const refuseErr = await err10(() => dash.importSource(dash.loadState(dbR), join(w10, 'miss10'), undefined, null, dbR));
       dash.setProtectedImportDirs(null);
       assert.deepEqual([refuseErr.status, refuseErr.message], [403, 'refusing a path import over the server config or database directory']);
+    }
+
+    // -- Containment by identity (ALAT-348): the walk root matches an ancestor of the
+    // protected directory by dev+ino, not by spelling. A filesystem-root source passes
+    // every spelling compare ('/' + sep is '//' and prefixes no real path), so the old
+    // contains clause could not fire and the walk reached its first entry. The identity
+    // climb refuses before the walk reads anything.
+    {
+      const dbRoot = mkDb10('alat10-root.db');
+      dash.setProtectedImportDirs([join(w10, 'miss10')]);
+      const rootErr = await err10(() => dash.importSource(dash.loadState(dbRoot), '/', undefined, null, dbRoot));
+      dash.setProtectedImportDirs(null);
+      assert.deepEqual([rootErr.status, rootErr.message], [403, 'refusing a path import over the server config or database directory']);
+      assert.deepEqual(dash.listStoredFiles(dbRoot).map(r => ({ ...r })), [], 'the refused root import stores nothing');
     }
 
     // -- Property (ALAT-371): the one secret rule holds for generated sources over the

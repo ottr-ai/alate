@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { assertSourceInside, checkDestination, cloneCommand, collectSkillDirs, dataHost, descriptionText, gitAuthEnv, githubHost, isFileSpec, isGitSegment, originGlob, parseDataSpec, parseGithubHost, parseIndexExec, redactSecrets, repoSpecKind, serverGitEnv, skillRootAlias, SNAP_AGENTS_DIR } from '../lib/data.mjs';
@@ -1025,6 +1025,17 @@ function refuseProtectedSecret(rel, content, token) {
   }
 }
 
+// The contains test for the walk's per-entry escape check: relative(), not a
+// `walkRoot + sep` prefix compare. A prefix compare cannot match a walk root at the
+// filesystem root ('/' + sep is '//' and no real path starts with '//'), while
+// relative() reads the child's position under the fixed approved root: an escape
+// carries '..', and a Windows cross-drive child carries an absolute path.
+/** @param {string} parent @param {string} child @returns {boolean} */
+function insideRoot(parent, child) {
+  const rel = relative(parent, child);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 // resolvedIn: an already-resolved { dir, temp, source } to import directly (the editor's
 // clone), so a write never clones twice. Absent: resolveSource resolves spec as usual.
 // keyed rides to resolveSource: only an op that carries the key or a login session may
@@ -1052,11 +1063,35 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null, key
   // walk cannot reach the protected files (ALAT-319 review).
   const walkRoot = realpathSync(resolved.dir);
   if (protectedImportDirs !== null) {
-    for (const dir of protectedImportDirs) {
-      let dirReal = null;
-      try { dirReal = realpathSync(dir); } catch { continue; }
-      if (walkRoot === dirReal || dirReal.startsWith(walkRoot + sep)) {
-        throw Object.assign(new Error('refusing a path import over the server config or database directory'), { status: 403 });
+    // Identity, not spelling: realpathSync keeps the input's case and rewrites only
+    // symlink components, so on a case-insensitive filesystem a case variant or an
+    // 8.3 short name of a protected directory passes every string compare. statSync
+    // resolves every path component, and dev+ino names the directory itself. Each
+    // protected directory climbs its own ancestors: a walk root that is the directory
+    // or holds it (a parent, the filesystem root) refuses, and a directory that is not
+    // on disk stays a skip with nothing stored to leak yet (ALAT-319 review).
+    /** @type {[number, number] | null} */
+    let rootId = null;
+    try {
+      const st = statSync(walkRoot);
+      rootId = [st.dev, st.ino];
+    } catch { /* a vanished walk root fails the walk below */ }
+    if (rootId !== null) {
+      for (const dir of protectedImportDirs) {
+        try { statSync(dir); } catch { continue; }
+        for (let cur = dir; ;) {
+          let matched = false;
+          try {
+            const st = statSync(cur);
+            matched = st.dev === rootId[0] && st.ino === rootId[1];
+          } catch { break; }
+          if (matched) {
+            throw Object.assign(new Error('refusing a path import over the server config or database directory'), { status: 403 });
+          }
+          const parent = dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
       }
     }
   }
@@ -1122,7 +1157,7 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null, key
           // target. walkRoot is the realpath the containment check approved: every
           // stored file must still realpath under that exact tree.
           const fileReal = realpathSync(file);
-          if (!fileReal.startsWith(walkRoot + sep)) throw Object.assign(new Error(`snapshot path escapes the checked source: ${rel}`), { status: 400 });
+          if (!insideRoot(walkRoot, fileReal)) throw Object.assign(new Error(`snapshot path escapes the checked source: ${rel}`), { status: 400 });
           if (entry.isDirectory()) walk(file, rel);
           else if (entry.isFile()) {
             // A hard link to the config, the database or a database sidecar realpaths to
