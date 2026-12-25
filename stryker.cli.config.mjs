@@ -74,10 +74,14 @@ export default {
   // lib/bundles, lib/worker-lists and lib/env-proxy to the mutate set and nine chain
   // tests to the runner ahead of ALAT-260's kill tests, so the gate scores below this
   // break until those land; the growth must not be reverted to get a run green. The 30 still-alive targets are
-  // equivalent: utf8→'' readFileSync (Buffer/string JSON.parse equivalence), [] glob
+  // equivalent: utf8→'' readFileSync (Buffer/string JSON.parse equivalence; the
+  // lib/data.mjs readFileSync-into-JSON.parse sites sit in originGate and resolveExecPaths,
+  // and readFileSync(f, '') returns a Buffer that JSON.parse decodes as the same utf8
+  // string), [] glob
   // fallbacks no rule name can match, typeof-pin guards shadowed by their truthiness
-  // check, the write-once docStarted state, end-of-line disjunct arms that carry no
-  // state, `$` anchors behind greedy prefixes, quote close/reopen converging with ''
+  // check, the write-once docStarted state (yamlProblems), end-of-line disjunct arms that carry no
+  // state, `$` anchors behind greedy prefixes (descriptionText's plain-scalar strip and
+  // sync-user.mjs's yamlScalar), quote close/reopen converging with ''
   // escapes, yamlScalar trims shadowed by SECRET_KEY greed, the layer scan guard on an
   // empty skill list, and existsSync/spawn-stdio literals that do not change
   // behavior. Raise it when the score rises; never lower it or shrink the mutate set.
@@ -94,21 +98,50 @@ export default {
   //   `added` is read only as truthiness.
   // - assertSourceInside: `||` to `??` on all-boolean operands is equivalent, and the
   //   `rel === ''` disjunct is absorbed by the escape clause.
-  // - descriptionText: 307:24 (drop the split's leading empty element) and 308:11 (skip
-  //   only exact-empty lines) mask each other and are absorbed by the final trim; a `$`
-  //   anchor is redundant behind a greedy `.*`; the trim at 321:10 is a no-op after the
-  //   comment strip; quote-escape regex mutants differ only on backslash-escaped quotes
-  //   no rule fixture carries.
+  // - descriptionText: the MethodExpression mutant that drops the block branch's slice(1)
+  //   keeps only the leading '' element the split('\n') always produces (the match ends at
+  //   the description line's end), and the exact-empty skip absorbs it; the MethodExpression
+  //   mutant on that skip's line.trim() diverges only on a whitespace-only line inside the
+  //   block, where the join trim cannot help (a trailing one it absorbs): pinned
+  //   `description: |\n  a\n \n  b` returns 'a b' vs 'a  b'. A probe over every
+  //   'description:'-bearing literal in the 19 chain test files plus ~1.7M generated fronts
+  //   found no interior whitespace-only block line and no other divergence for either
+  //   mutant. The Regex mutant dropping the `$` from the plain-scalar strip /\s+#.*$/ finds
+  //   the same leftmost span (rest is one line, so the greedy `.*` ends the match), and the
+  //   MethodExpression mutant dropping the return's text.trim() is a no-op (rest enters
+  //   trimmed, the strip ends at the string end, the comment-only case yields '') — 0
+  //   divergences in the same probe for both. Of the sixteen Regex mutants on the two
+  //   quoted-scalar regexes, fifteen die on the clone.test.mjs descriptionText pins
+  //   (`description: "dq # kept"` -> 'dq # kept' vs '"dq', `description: "x" junk` ->
+  //   '"x" junk' vs 'x'); the one survivor, the `^`-anchor removal on the double-quote
+  //   regex, diverges only when a plain value carries a quoted span after non-quote text
+  //   (pinned `description: a"a"` -> 'a"a"' vs 'a'; 503 minimal divergent inputs carry no
+  //   backslash at all), and no chain fixture carries that shape — the escaped-quote
+  //   fixtures that exist feed skillScalarText, never descriptionText.
   // - cloneData/cloneCommand: the token env differs only with an empty GH_TOKEN or both
   //   vars set, and the token never reaches argv or stderr; the mkdtemp prefix and
   //   rmSync `force` flags are unobserved (cleanup is keyed on the mkdtemp handle, and
   //   the target was just created); empty stdio entries coerce to 'pipe'; every reachable
   //   git failure prints a non-whitespace fatal, so the empty-stderr shapes are dead.
-  // - CONFIG origin gate: the flipped guards at 250:19/250:27 diverge only on env-ref
-  //   values with indented continuations, which the fail-closed yamlProblems gate refuses
-  //   before the scan runs; every captured rel starts with '.', so 258:30's anchor is
-  //   absorbed; the unprefixed branch at 261:19 is reachable only from data.mjs's
-  //   outside-root error, whose path never contains '~/'.
-  // resolveDataDir/parseDataSpec survivors (lines 270-291) are outside the named gates.
+  // - CONFIG origin gate (the sync-user.mjs CONFIG-file scan, keyed on configOrigins): the
+  //   LogicalOperator mutant flipping the scan's `!bad && v === ''` guard to `||` also runs
+  //   continuationProblem behind a passing value, so it diverges only on a scalar that
+  //   passes yamlValueProblem (an env reference, or true/false/null) over an indented
+  //   continuation; yamlProblems, which runs on the same portable text before the scan,
+  //   returns no problems for either continuation shape (probe: [] for `apiKey: $TOKEN`
+  //   plus a deeper line and for `apiKey:` plus a deeper literal), so the gate itself
+  //   refuses nothing there and no chain fixture pairs a passing value with a continuation
+  //   (the suite's continuation fixtures all hold empty values, and its passing-value
+  //   fixture has no continuation). The EqualityOperator mutant (`===` to `!==`) is dead
+  //   now: sync-user.test.mjs pins the `apiKey holds an indented multiline value` refusal
+  //   for an empty value over a continuation, which the mutant drops. Every captured rel
+  //   starts with '.' (every ITEMS entry is a dot path and the walk only appends /name), so
+  //   the Regex mutant dropping the `^` from the plan push's /^\./ strip removes the same
+  //   leading dot (pinned `.omp/agent/config.yml` -> `omp/agent/config.yml` under both).
+  //   The catch ternary is dead as a survivor too: the suite pins the prefixed
+  //   `Source ... is outside ...` refusal and the pass-through `resolves outside the
+  //   allowlisted capture roots` and `is not a regular file` messages, which kill both
+  //   ConditionalExpression mutants and every startsWith mutant.
+  // resolveDataDir/parseDataSpec survivors are outside the named gates.
   thresholds: { high: 80, low: 60, break: 76 },
 };
