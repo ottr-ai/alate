@@ -2,7 +2,7 @@
 // Only relative imports: the repo gate bans bare specifiers, and server.ts serves this page same-origin.
 // All dynamic text goes through textContent/createTextNode, never innerHTML.
 
-import { checklistRows, diffLines, listNames, setListName } from './diff.mjs';
+import { checklistRows, diffLines, listNames, PLUGIN_NAME, setListName, SKILL_NAME } from './diff.mjs';
 
 // ---------- DOM helpers ----------
 
@@ -1052,9 +1052,13 @@ function mountEditor(path, d) {
     checklist = h('div', { class: 'paper-scroll checklist-pane' }, count, list);
     refreshList = () => {
       const kind = listKind === 'plugins' ? 'plugin' : 'skill';
-      const known = arrayOf(state.inventory?.user?.[listKind]).map((s) => ({ name: String(s.name ?? ''), desc: s.description || s.version || '' })).filter((s) => s.name);
+      const nameRe = kind === 'plugin' ? PLUGIN_NAME : SKILL_NAME;
+      // A snapshot folder whose name the install refuses (My_Skill) gets no checkbox: a
+      // tick would write a line the install refuses. A listed line of it shows as a
+      // refused row, and the count stays against the tickable names only.
+      const known = arrayOf(state.inventory?.user?.[listKind]).map((s) => ({ name: String(s.name ?? ''), desc: s.description || s.version || '' })).filter((s) => s.name && nameRe.test(s.name));
       const rows = checklistRows(d.text, kind, known.map((k) => k.name));
-      const setCount = () => { const now = checklistRows(d.text, kind, known.map((k) => k.name)); count.textContent = now.names.size + ' of ' + known.length + ' ' + listKind + ' in this bundle.' + (now.refused.length ? ' The install refuses ' + (now.refused.length === 1 ? '1 line' : now.refused.length + ' lines') + ' of this list.' : '') + ' Each change shows as a proof mark on the Text tab. Commit below.'; };
+      const setCount = () => { const now = checklistRows(d.text, kind, known.map((k) => k.name)); const offered = [...known.map((k) => k.name), ...now.extra]; count.textContent = offered.filter((n) => now.names.has(n)).length + ' of ' + offered.length + ' ' + listKind + ' in this bundle.' + (now.refused.length ? ' The install refuses ' + (now.refused.length === 1 ? '1 line' : now.refused.length + ' lines') + ' of this list.' : '') + ' Each change shows as a proof mark on the Text tab. Commit below.'; };
       list.textContent = '';
       for (const it of [...known, ...rows.extra.map((n) => ({ name: n, desc: 'Not in this snapshot.' }))].sort((a, b) => a.name.localeCompare(b.name))) {
         const cb = h('input', { type: 'checkbox', checked: rows.names.has(it.name) });
@@ -1062,7 +1066,7 @@ function mountEditor(path, d) {
         list.append(h('li', null, h('label', null, cb, h('span', { class: 'name', text: it.name }), it.desc ? h('span', { class: 'desc', text: it.desc }) : null)));
       }
       for (const line of rows.refused.sort()) {
-        list.append(h('li', { class: 'refused' }, h('span', { class: 'name', text: line }), h('span', { class: 'desc', text: 'The install refuses this line. Fix it on the Text tab.' })));
+        list.append(h('li', { class: 'refused' }, h('span', { class: 'glyph', 'aria-hidden': 'true' }), h('span', { class: 'name', text: line }), h('span', { class: 'desc', text: 'The install refuses this line. Fix it on the Text tab.' })));
       }
       setCount();
     };
