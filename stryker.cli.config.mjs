@@ -57,23 +57,22 @@ export default {
   // a timeout verdict for a merely slow mutant is a false kill.
   timeoutMS: 20000,
   timeoutFactor: 4,
-  // The dry run itself gets this ceiling (default 5 minutes): the CLI chain grew to the
-  // 16 behavior tests the reach probe pins (measured 6m04s on a loaded box,
-  // 2026-11-29), and a several-fold load stretch puts that past the default and past
-  // the old ceiling, so the calibration run must not inherit a tighter one.
-  dryRunTimeoutMinutes: 15,
+  // The dry run itself gets this ceiling (default 5 minutes): the runner chain is 20
+  // test files since 836c822 grew it from the 16 files that measured 6m04s on a loaded
+  // box (2026-11-29), and no 20-file dry run is measured yet, so the ceiling applies
+  // the 25 minutes 836c822's message states. A several-fold load stretch on a loaded
+  // host must not kill the dry run before any mutant runs — that wastes a release
+  // review's long run — so the calibration run must not inherit a tighter one.
+  dryRunTimeoutMinutes: 25,
   mutate: ["lib/data.mjs", "sync.mjs", "install-user.mjs", "sync-user.mjs", "sync-projects.mjs",
     "install-projects.mjs", "lib/bundles.mjs", "lib/worker-lists.mjs", "lib/env-proxy.mjs"],
   reporters: ["clear-text", "progress"],
-  // The break threshold holds the score of a green gate: 76. The 2026-11-07 full-set
-  // quiet measurement scored 74.35 — the earlier 76.86 came from runs whose workers
-  // shared one TMPDIR and did not cover this full mutate set — and the survivor-kill
-  // tests added the same day restore the score over this break: 198 of the 228
-  // measured survivors in the targeted clusters verify killed per mutant against the
-  // chain, projecting the score to about 81. The 2026-11-29 growth added install-projects,
-  // lib/bundles, lib/worker-lists and lib/env-proxy to the mutate set and nine chain
-  // tests to the runner ahead of ALAT-260's kill tests, so the gate scores below this
-  // break until those land; the growth must not be reverted to get a run green. The 30 still-alive targets are
+  // The break threshold holds the score of a green gate: 82. The measured run behind
+  // it is 836c822's full `npx stryker run stryker.cli.config.mjs`: 82.27 against the
+  // old break 76 with exit 0, after the four install-user-* kill suites verified 733
+  // kills. 836c822 raised the measured score but changed neither this threshold nor
+  // the dry-run ceiling; this commit applies both, because a break about 6 points
+  // under the measured score lets the gate fall that far without failing. The 30 still-alive targets are
   // equivalent: utf8→'' readFileSync (Buffer/string JSON.parse equivalence; the
   // lib/data.mjs readFileSync-into-JSON.parse sites sit in originGate and resolveExecPaths,
   // and readFileSync(f, '') returns a Buffer that JSON.parse decodes as the same utf8
@@ -143,5 +142,5 @@ export default {
   //   allowlisted capture roots` and `is not a regular file` messages, which kill both
   //   ConditionalExpression mutants and every startsWith mutant.
   // resolveDataDir/parseDataSpec survivors are outside the named gates.
-  thresholds: { high: 80, low: 60, break: 76 },
+  thresholds: { high: 80, low: 60, break: 82 },
 };
