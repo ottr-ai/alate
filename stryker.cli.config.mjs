@@ -72,8 +72,9 @@ export default {
   // old break 76 with exit 0, after the four install-user-* kill suites verified 733
   // kills. 836c822 raised the measured score but changed neither this threshold nor
   // the dry-run ceiling; this commit applies both, because a break about 6 points
-  // under the measured score lets the gate fall that far without failing. The 30 still-alive targets are
-  // equivalent: utf8→'' readFileSync (Buffer/string JSON.parse equivalence; the
+  // under the measured score lets the gate fall that far without failing. Of the 228
+  // survivors in the 2026-11-07 target clusters, 198 are killed. The other 30 still-alive
+  // targets are equivalent: utf8→'' readFileSync (Buffer/string JSON.parse equivalence; the
   // lib/data.mjs readFileSync-into-JSON.parse sites sit in originGate and resolveExecPaths,
   // and readFileSync(f, '') returns a Buffer that JSON.parse decodes as the same utf8
   // string), [] glob

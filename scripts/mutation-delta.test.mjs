@@ -1,7 +1,7 @@
 // Self-check for scripts/mutation-delta.mjs: node scripts/mutation-delta.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -256,6 +256,23 @@ assert.deepEqual([...selectFiles(new Map([['server.ts', [[10, 20]]]]), serverCfg
 assert.equal(selectFiles(new Map([['README.md', [[1, 2]]]]), serverCfg.mutate).size, 0);
 assert.deepEqual([...selectFiles(new Map([['install-user.mjs', [[1, 9]]]]), cliCfg.mutate).entries()], [['install-user.mjs', [[1, 9]]]]);
 assert.equal(selectFiles(new Map([['README.md', [[1, 2]]]]), cliCfg.mutate).size, 0);
+
+// The CLI break comment's "still-alive targets" mention stays anchored: the sentence
+// before it names the survivor cluster and its killed count, so the mention's count is
+// a derived remainder, not a bare number (ALAT-361 send-back: a comment rewrite kept
+// the mention and dropped its definition, and a reader could take the 30 as the full
+// survivor set of the 82.27 run).
+const cliComment = readFileSync(new URL('../stryker.cli.config.mjs', import.meta.url), 'utf8')
+  .replace(/\n\s*\/\/ ?/g, ' ');
+const mentionAt = cliComment.indexOf('still-alive targets');
+assert.notEqual(mentionAt, -1, 'the CLI break comment keeps its still-alive targets mention');
+const origin = cliComment.slice(0, mentionAt).match(/Of the (\d+) survivors in the (\S+) target clusters, (\d+) are killed/);
+assert.ok(origin, 'the still-alive targets mention keeps its origin sentence (total survivors, cluster date, killed count) before it');
+assert.equal(
+  Number(/(\d+) still-alive targets/.exec(cliComment)[1]),
+  Number(origin[1]) - Number(origin[3]),
+  'the still-alive count must equal the origin total minus the origin killed count',
+);
 
 // Prefix hardening: a reviewer's diff.noprefix or diff.mnemonicPrefix must not change
 // the parsed keys, so the gate's diff forces the a/ and b/ prefixes and overrides both
