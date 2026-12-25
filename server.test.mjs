@@ -14429,11 +14429,13 @@ exec /usr/bin/git "\$@"
   }
 
   {
-    // The network cap bounds the whole push, not just the git child (ALAT-346 send-back):
-    // a pre-push hook that daemonizes out of the process group with setsid holds push's
-    // stderr past the kill, so resolving at 'close' would hang the call until the daemon
-    // exits. The result resolves at the last kill plus one reap grace after destroying
-    // the pipe ends, so the 15 s cap stays a cap. POSIX-only: setsid and sh.
+    // The injected local deadline bounds the whole pipe-holding push (ALAT-346
+    // send-back): the path-source push takes the local SIGTERM deadline (ALAT-363),
+    // injected here at 400 ms. A pre-push hook that daemonizes out of the process group
+    // with setsid holds push's stderr past the kill, so resolving at 'close' would wait
+    // for the daemon's whole 25 s sleep; the result resolves at the last kill plus one
+    // reap grace after destroying the pipe ends, and the edit fails client-safe.
+    // POSIX-only: setsid and sh.
     if (process.platform !== 'win32') {
       const pushSrc2 = join(tmp, 'push-daemon-source');
       const pushBare2 = join(tmp, 'push-daemon-bare.git');
@@ -14449,7 +14451,7 @@ exec /usr/bin/git "\$@"
       writeFileSync(join(pushSrc2, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsetsid sleep 25 &\n', { mode: 0o755 });
       const push2Cfg = join(tmp, 'server-config-push-daemon.json');
       writeFileSync(push2Cfg, JSON.stringify({ apiKey: null }));
-      const push2Srv = spawnServer(['--port', '0', '--config', push2Cfg, '--db', join(tmp, 'state-push-daemon.db')], testServerEnv);
+      const push2Srv = spawnServer(['--port', '0', '--config', push2Cfg, '--db', join(tmp, 'state-push-daemon.db')], { ...testServerEnv, ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: '400' });
       try {
         const { apiKey: push2Key, base: push2Base } = await awaitStartup(push2Srv);
         const push2Auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${push2Key}` };
@@ -14460,9 +14462,9 @@ exec /usr/bin/git "\$@"
         const er = await fetch(new URL('/api/file', push2Base), { method: 'PUT', headers: push2Auth, body: JSON.stringify({ path: 'notes.md', content: 'seed notes\npush daemon\n', base: before.hash, message: 'test: pipe-holding push daemon' }) });
         const push2Took = Date.now() - push2Start;
         const push2Body = await er.json();
-        assert.equal(er.status, 200, JSON.stringify(push2Body));
-        assert.equal(push2Body.pushed, true, 'the push landed');
-        assert.ok(push2Took < 20000, `the 15 s cap still bounds a pipe-holding push (${push2Took} ms)`);
+        assert.equal(er.status, 502, JSON.stringify(push2Body));
+        assert.match(String(push2Body.error ?? ''), /^git push failed/);
+        assert.ok(push2Took < 10000, `the injected local deadline still bounds a pipe-holding push (${push2Took} ms)`);
         assert.equal(existsSync(join(pushSrc2, '.git', 'index.lock')), false, 'the bounded push left no .git/index.lock');
       } finally { await stopServer(push2Srv); }
     }
