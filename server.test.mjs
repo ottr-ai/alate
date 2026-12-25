@@ -12637,6 +12637,73 @@ exit 0
   }
 
   {
+    // Deferred check against a queued import: an edit holds the worker, an import queues
+    // behind it, and a check that arrives during the edit is deferred. The edit's release
+    // point must go through runDeferredCheck like the import's own release point: it may
+    // start the check only once no op is queued, because a check that starts between the
+    // edit and the queued import writes its rows inside the import's transaction
+    // (busy_timeout 50 ms on the checker's connection) and lands "update check failed"
+    // with stale rows (ALAT-392).
+    const queueCfg = join(tmp, 'server-config-queue-defer.json');
+    writeFileSync(queueCfg, JSON.stringify({ apiKey: null }));
+    const queueSource = join(tmp, 'queue-defer-source');
+    mkdirSync(queueSource, { recursive: true });
+    writeFileSync(join(queueSource, 'rule.md'), '---\ndescription: queue defer rule\n---\n\nBody\n');
+    const queueSrv = spawnServer(['--port', '0', '--config', queueCfg, '--db', join(tmp, 'state-queue-defer.db'), '--interval', '100000'], { ...testServerEnv, ALATE_TEST_WORKER_DELAY_MS: '2500' });
+    try {
+      const { apiKey: queueKey, base: queueBase } = await awaitStartup(queueSrv);
+      const queueAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${queueKey}` };
+      const updatesAt = async () => (await (await fetch(new URL('/api/updates', queueBase), { headers: { Authorization: `Bearer ${queueKey}` } })).json()).checkedAt;
+      // The setup import settles together with its own follow-up check, so `staleAt` is
+      // the last served checkedAt while the race below runs. A path source keeps the
+      // repo timer check away, and the long --interval keeps every tick away.
+      const setupRes = await fetch(new URL(`${queueBase}/api/import`), { method: 'POST', headers: queueAuth, body: JSON.stringify({ source: queueSource }) });
+      const setupText = await setupRes.text();
+      assert.equal(setupRes.status, 200, `the setup import failed: ${setupText}`);
+      assert.equal(JSON.parse(setupText).ok, true);
+      await waitFor(async () => (await updatesAt()) !== null, 10_000);
+      const staleAt = await updatesAt();
+      assert.ok(staleAt, 'the setup check left a checkedAt to compare against');
+      // The edit dequeues first and holds the worker; the import is sent while it runs,
+      // so selectSource queues it behind the edit, and the check that arrives during the
+      // edit is deferred. The check's response still carrying the stale checkedAt proves
+      // it was deferred, not run.
+      const editP = fetch(new URL(`${queueBase}/api/file`), { method: 'PUT', headers: queueAuth, body: JSON.stringify({ path: 'queued-edit.md', base: null, content: 'queued edit\n' }) });
+      await new Promise(r => setTimeout(r, 300));
+      const importP = fetch(new URL(`${queueBase}/api/import`), { method: 'POST', headers: queueAuth, body: JSON.stringify({ source: queueSource }) });
+      // The window poll below may fail (the bug's own signal) while this request is still
+      // in flight: mark it handled so the teardown cannot turn its rejection into an
+      // unhandled one; the await below still observes the real outcome.
+      importP.catch(() => { });
+      const deferredRes = await fetch(new URL('/api/updates/check', queueBase), { method: 'POST', headers: { Authorization: `Bearer ${queueKey}` } });
+      assert.equal(deferredRes.status, 200);
+      const deferredAt = (await deferredRes.json()).checkedAt;
+      assert.equal(deferredAt, staleAt, 'the check arrived during the edit and was deferred, not run');
+      const editRes = await editP;
+      const editText = await editRes.text();
+      assert.equal(editRes.status, 200, `the edit failed: ${editText}`);
+      assert.equal(JSON.parse(editText).ok, true);
+      // The edit's release point runs while the queued import is still in flight: its
+      // own worker delay holds it for another >=2500 ms past the dequeue. No check may
+      // start in this window, so the served checkedAt must stay the stale one for the
+      // whole window; a check that starts here writes inside the import's transaction.
+      const windowEnd = Date.now() + 1000;
+      while (Date.now() < windowEnd) {
+        const duringAt = await updatesAt();
+        assert.equal(duringAt, staleAt, 'a check started while the queued import was still in flight');
+        await new Promise(r => setTimeout(r, 100));
+      }
+      // The import settles: the deferred check runs now and serves a fresh checkedAt.
+      const importRes = await importP;
+      const importText = await importRes.text();
+      assert.equal(importRes.status, 200, `the queued import failed: ${importText}`);
+      assert.equal(JSON.parse(importText).ok, true);
+      await waitFor(async () => (await updatesAt()) > staleAt, 10_000);
+      assert.ok((await updatesAt()) > staleAt, 'the deferred check ran after the import settled, not before');
+    } finally { await stopServer(queueSrv); }
+  }
+
+  {
     // The closed network set (clone, ls-remote, fetch, push) keeps the 15 s SIGKILL cap
     // and every local subcommand takes the 120 s SIGTERM deadline. Direct classifier
     // asserts: fetch has no caller to drive, and each element of the card's closed set

@@ -1051,11 +1051,12 @@ async function queuedDashboardWrite(reply: FastifyReply, work: () => Promise<{ [
       throw err
     } finally {
       editing = false
-      // A check that arrived during the edit was deferred: run exactly one now.
-      if (checkDeferred) {
-        checkDeferred = false
-        void updateCheckAfterChange()
-      }
+      // A check that arrived during the edit was deferred: run exactly one, but only
+      // once no op is queued behind this edit. runDeferredCheck holds it while
+      // opsQueued > 0, so a check that arrives during the edit cannot start between
+      // the edit and a queued import and write its rows inside the import's
+      // transaction (busy_timeout 50 ms on the checker's connection).
+      runDeferredCheck()
     }
   })
   importChain = run.then(() => undefined, () => undefined)
