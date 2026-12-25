@@ -655,12 +655,21 @@ const GIT_NET_TIMEOUT_MS = 15000;
 // much larger deadline with SIGTERM instead of SIGKILL: a hook-heavy commit may run for
 // minutes, and SIGTERM lets git run its own lockfile cleanup first, so a deadline kill
 // cannot strand .git/index.lock in the operator's work tree (SIGKILL strands it, and
-// every later git call there fails on the stale lock). Network subcommands keep the
-// short SIGKILL cap above: a stalled remote holds no operator lock. The override keeps
-// the SIGTERM path testable without a real long hook (ALATE_TEST_FETCH_TIMEOUT_MS form).
+// every later git call there fails on the stale lock). A push in the operator's own
+// work tree (the path source) takes this deadline too: that tree's pre-push hook runs
+// there, and the 15 s SIGKILL cap below would kill a hook that needs longer and fail
+// every edit push on a test-suite hook. The network set (clone, ls-remote, fetch, and
+// the repo-source push in the server's temp clone) keeps the cap: a stalled remote
+// must not hold a route, and a SIGKILL there strands only the temp clone that the
+// failure path deletes. The override keeps the SIGTERM path testable without a
+// real long hook (ALATE_TEST_FETCH_TIMEOUT_MS form).
 const GIT_LOCAL_TIMEOUT_MS = 120000;
 /** @returns {number} */
 const gitLocalTimeoutMs = () => { const n = Number(process.env.ALATE_TEST_GIT_LOCAL_TIMEOUT_MS); return n > 0 ? n : GIT_LOCAL_TIMEOUT_MS; };
+// The local deadline object: SIGTERM first, so git runs its own lockfile cleanup on a
+// deadline kill instead of stranding locks in the operator's work tree.
+/** @returns {{ timeout: number, killSignal: NodeJS.Signals }} */
+const gitLocalDeadline = () => ({ timeout: gitLocalTimeoutMs(), killSignal: 'SIGTERM' });
 
 // The git subcommand of runGit-style args: identity pins (-c k=v) may precede it.
 /** @param {string[]} args @returns {string} */
@@ -672,12 +681,16 @@ const gitSubcommand = args => {
   return '';
 };
 
-// Deadline and signal of a git spawn: the four network subcommands keep the short
-// SIGKILL cap, every local subcommand gets the longer SIGTERM deadline.
+// Deadline and signal of a git spawn: the network subcommands keep the short
+// SIGKILL cap, every local subcommand gets the longer SIGTERM deadline. The one
+// override lives at its call site: the path-source push (editPathSource) passes the
+// local deadline because it runs the operator's pre-push hook in the operator's own
+// work tree; the repo-source push (editRepoSource, the server's temp clone) keeps the
+// cap — no operator hook runs in a fresh clone.
 /** @param {string[]} args @returns {{ timeout: number, killSignal: NodeJS.Signals }} */
 const gitSpawnDeadline = args => (['clone', 'ls-remote', 'fetch', 'push'].includes(gitSubcommand(args))
   ? { timeout: GIT_NET_TIMEOUT_MS, killSignal: 'SIGKILL' }
-  : { timeout: gitLocalTimeoutMs(), killSignal: 'SIGTERM' });
+  : gitLocalDeadline());
 
 // Host of a git URL; '' for a local path (gitAuthEnv attaches no auth there either way).
 /** @param {string} url @returns {string} */
@@ -1163,6 +1176,13 @@ function setTrustedPathSource(dir) {
 function getTrustedPathSource() {
   return trustedSourceDir;
 }
+// The resolved trusted dir when dir is the operator-configured source folder (a path
+// source): the one tree whose hooks and repo config the server deliberately runs. A
+// missing dir is git's own error, so the check reports null instead of throwing.
+/** @param {string} dir @returns {string | null} */
+const trustedPathDirFor = dir => {
+  try { return trustedSourceDir !== null && realpathSync(dir) === trustedSourceDir ? trustedSourceDir : null; } catch { return null; }
+};
 
 // git in dir; env carries auth through per-process config, never argv or URL. A
 // foreign-owned work tree needs safe.directory for git to run in it at all, and git
@@ -1173,15 +1193,14 @@ function getTrustedPathSource() {
 // dashboard request names at runtime keeps failing every git call, and its hooks and
 // repo config never execute. Resolved, because git compares the entry against the
 // resolved path. For the server's own temp clones the argument never applies: they are
-// server-owned, so their ownership check already passes.
-/** @param {string} dir @param {string[]} args @param {NodeJS.ProcessEnv} [env] */
-function runGit(dir, args, env = serverGitEnv()) {
-  /** @type {string[]} */
-  let safe = [];
-  try {
-    if (trustedSourceDir !== null && realpathSync(dir) === trustedSourceDir) safe = ['-c', `safe.directory=${trustedSourceDir}`];
-  } catch { /* a missing dir is git's own error */ }
-  return spawnSync('git', ['-C', dir, ...safe, ...args], { env, encoding: 'utf8', ...gitSpawnDeadline(args) });
+// server-owned, so their ownership check already passes. The spawn deadline defaults to
+// gitSpawnDeadline(args); the path-source push overrides it at its call site (the
+// operator's pre-push hook runs there and needs the local SIGTERM deadline).
+/** @param {string} dir @param {string[]} args @param {NodeJS.ProcessEnv} [env] @param {{ timeout: number, killSignal: NodeJS.Signals }} [deadline] */
+function runGit(dir, args, env = serverGitEnv(), deadline = gitSpawnDeadline(args)) {
+  const trusted = trustedPathDirFor(dir);
+  const safe = trusted === null ? [] : ['-c', `safe.directory=${trusted}`];
+  return spawnSync('git', ['-C', dir, ...safe, ...args], { env, encoding: 'utf8', ...deadline });
 }
 
 // Repo-source git (alate's own temp clone, ls-remote, push with the token): the isolated
@@ -1305,7 +1324,9 @@ async function editPathSource(state, db, src, ops, token) {
       if (runGit(dir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']).status !== 0) {
         warning = 'no upstream configured; the commit stayed local';
       } else {
-        const push = runGit(dir, ['push']);
+        // The push runs this tree's pre-push hook (its own hooks apply untouched), so it
+        // takes the local SIGTERM deadline; the temp-clone push keeps the network cap.
+        const push = runGit(dir, ['push'], undefined, gitLocalDeadline());
         if (push.status !== 0) failure = Object.assign(new Error(`git push failed: ${redactSecrets(push.stderr.trim(), token)}`), { status: 502 });
         else pushed = true;
       }

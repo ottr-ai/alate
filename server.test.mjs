@@ -12708,7 +12708,9 @@ exit 0
     // and every local subcommand takes the 120 s SIGTERM deadline. Direct classifier
     // asserts: fetch has no caller to drive, and each element of the card's closed set
     // needs its own pin, so a mutant that drops one from the list cannot pass
-    // (ALAT-327 send-back).
+    // (ALAT-327 send-back). The one deadline override lives at the path-source push's
+    // call site (editPathSource), not in this classifier: the end-to-end hook tests
+    // pin it.
     const net327 = { timeout: 15000, killSignal: 'SIGKILL' };
     const local327 = { timeout: 120000, killSignal: 'SIGTERM' };
     assert.deepEqual(gitSpawnDeadline(['clone', '--quiet', '--depth', '1', 'https://x/own/data', '/tmp/d']), net327, 'clone keeps the network cap');
@@ -12835,10 +12837,11 @@ exit 0
   }
 
   {
-    // A push that outlasts the network cap: the path source's plain `git push` keeps the
-    // 15 s SIGKILL cap. A pre-receive hook on the bare upstream that sleeps past the cap
-    // stands in for a stalled remote; the commit itself is fast, so the push is the only
-    // thing the deadline can fire in. POSIX-only: the hook is an sh script.
+    // A pre-push hook in the operator's own work tree past the 15 s network cap: the
+    // path-source push takes the local SIGTERM deadline instead (ALAT-363), so a
+    // test-suite hook that runs 20 s finishes and the edit lands on the bare remote. A
+    // mutant that keeps the path-source push on the network cap SIGKILLs git at 15 s
+    // and fails this edit. POSIX-only: the hook is an sh script.
     if (process.platform !== 'win32') {
       const pushSrc = join(tmp, 'push-cap-source');
       const pushBare = join(tmp, 'push-cap-bare.git');
@@ -12851,9 +12854,12 @@ exit 0
       assert.equal(git(['-C', pushSrc, 'commit', '-qm', 'seed']).status, 0);
       assert.equal(git(['-C', pushSrc, 'remote', 'add', 'origin', pushBare]).status, 0);
       assert.equal(git(['-C', pushSrc, 'push', '-q', '-u', 'origin', 'main']).status, 0);
-      writeFileSync(join(pushBare, 'hooks', 'pre-receive'), '#!/bin/sh\nsleep 16\n', { mode: 0o755 });
+      mkdirSync(join(pushSrc, '.git', 'hooks'), { recursive: true });
+      writeFileSync(join(pushSrc, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsleep 20\nexit 0\n', { mode: 0o755 });
       const pushCfg = join(tmp, 'server-config-push-cap.json');
       writeFileSync(pushCfg, JSON.stringify({ apiKey: null }));
+      // No ALATE_TEST_GIT_LOCAL_TIMEOUT_MS override: the default 120 s local deadline
+      // must outlast the 20 s hook that the 15 s network cap could not.
       const pushSrv = spawnServer(['--port', '0', '--config', pushCfg, '--db', join(tmp, 'state-push-cap.db')], testServerEnv);
       try {
         const { apiKey: pushKey, base: pushBase } = await awaitStartup(pushSrv);
@@ -12861,15 +12867,52 @@ exit 0
         const ir = await fetch(new URL(`${pushBase}/api/import`), { method: 'POST', headers: pushAuth, body: JSON.stringify({ source: pushSrc }) });
         assert.equal(ir.status, 200, JSON.stringify(await ir.json()));
         const before = await (await fetch(new URL('/api/file?path=notes.md', pushBase), { headers: pushAuth })).json();
-        const pushStart = Date.now();
         const er = await fetch(new URL('/api/file', pushBase), { method: 'PUT', headers: pushAuth, body: JSON.stringify({ path: 'notes.md', content: 'seed notes\npush past the cap\n', base: before.hash, message: 'test: push past the cap' }) });
+        const pushBody = await er.json();
+        assert.equal(er.status, 200, `the edit survives the 20 s pre-push hook: ${JSON.stringify(pushBody)}`);
+        assert.equal(pushBody.pushed, true, 'the edit pushed past the 20 s hook');
+        assert.ok(git(['--git-dir', pushBare, 'show', 'main:notes.md'], { encoding: 'utf8' }).stdout.includes('push past the cap'), 'the push reached the bare remote');
+        assert.equal(existsSync(join(pushSrc, '.git', 'refs', 'remotes', 'origin', 'main.lock')), false, 'the push left no remote-tracking ref lock');
+      } finally { await stopServer(pushSrv); }
+    }
+  }
+
+  {
+    // The repo-source push keeps the 15 s SIGKILL cap (ALAT-363): it runs in the
+    // server's own temp clone, where no operator hook executes, so a stalled remote
+    // must not hold the edit route past the cap. A pre-receive hook on the bare
+    // upstream that sleeps past the cap stands in for the stalled remote. POSIX-only:
+    // the hook is an sh script.
+    if (process.platform !== 'win32') {
+      const rpushBare = join(tmp, 'gh', 'demo', 'pushcap.git');
+      const rpushSeed = join(tmp, 'push-cap-repo-seed');
+      assert.equal(git(['init', '-q', '--bare', '-b', 'main', rpushBare]).status, 0);
+      mkdirSync(rpushSeed, { recursive: true });
+      writeFileSync(join(rpushSeed, 'notes.md'), 'seed notes\n');
+      assert.equal(git(['init', '-q', '-b', 'main', rpushSeed]).status, 0);
+      git(['-C', rpushSeed, 'config', 'user.name', 't']);
+      git(['-C', rpushSeed, 'config', 'user.email', 't@t']);
+      assert.equal(git(['-C', rpushSeed, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', rpushSeed, 'commit', '-qm', 'seed']).status, 0);
+      assert.equal(git(['-C', rpushSeed, 'push', '-q', rpushBare, 'main']).status, 0);
+      writeFileSync(join(rpushBare, 'hooks', 'pre-receive'), '#!/bin/sh\nsleep 16\n', { mode: 0o755 });
+      const rpushCfg = join(tmp, 'server-config-repo-push-cap.json');
+      writeFileSync(rpushCfg, JSON.stringify({ apiKey: null }));
+      const rpushSrv = spawnServer(['--port', '0', '--config', rpushCfg, '--db', join(tmp, 'state-repo-push-cap.db')], testServerEnv);
+      try {
+        const { apiKey: rpushKey, base: rpushBase } = await awaitStartup(rpushSrv);
+        const rpushAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${rpushKey}` };
+        const ir = await fetch(new URL(`${rpushBase}/api/import`), { method: 'POST', headers: rpushAuth, body: JSON.stringify({ source: 'https://github.com/demo/pushcap.git', kind: 'repo' }) });
+        assert.equal(ir.status, 200, JSON.stringify(await ir.json()));
+        const before = await (await fetch(new URL('/api/file?path=notes.md', rpushBase), { headers: rpushAuth })).json();
+        const pushStart = Date.now();
+        const er = await fetch(new URL('/api/file', rpushBase), { method: 'PUT', headers: rpushAuth, body: JSON.stringify({ path: 'notes.md', content: 'seed notes\nrepo push past the cap\n', base: before.hash, message: 'test: repo push past the cap' }) });
         const pushTook = Date.now() - pushStart;
         const pushBody = await er.json();
         assert.equal(er.status, 502, JSON.stringify(pushBody));
-        assert.ok(String(pushBody.error ?? '').startsWith('git push failed'), `the stalled push reports its failure: ${pushBody.error}`);
-        assert.ok(pushTook < 20000, `the stalled push gave up within the network cap (${pushTook}ms)`);
-        assert.equal(existsSync(join(pushSrc, '.git', 'index.lock')), false, 'the killed push left no .git/index.lock in the work tree');
-      } finally { await stopServer(pushSrv); }
+        assert.ok(String(pushBody.error ?? '').startsWith('git push failed'), `the stalled repo push reports its failure: ${pushBody.error}`);
+        assert.ok(pushTook < 20000, `the stalled repo push gave up within the network cap (${pushTook}ms)`);
+      } finally { await stopServer(rpushSrv); }
     }
   }
 
@@ -13320,11 +13363,14 @@ exit 0
   }
 
   {
-    // A push is a network subcommand: it keeps the 15 s SIGKILL cap, so a slow pre-push
-    // hook still finishes inside it and the edit lands on the bare remote. A mutant that
-    // misclassifies the subcommand (the scan's start index, its -c comparison or the
-    // exhausted-scan return) gives the push the local deadline instead, and the 300 ms
-    // local override kills the hook mid-push, so the edit fails where it must succeed.
+    // A push in the operator's own work tree takes the local deadline (ALAT-363): the
+    // 2 s pre-push hook dies at the 300 ms override, so the edit fails with git's own
+    // refusal and SIGTERM leaves no lock behind. A mutant that keeps the path-source
+    // push on the network cap (the old contract) lets the hook finish and the push
+    // succeed. A mutant that misclassifies the subcommand (the scan's start index, its
+    // -c comparison or the exhausted-scan return) moves the deadline class the same
+    // way, because the editor git calls here lead with the -c safe.directory and
+    // identity pairs that the scan must skip.
     const ppCfg = join(tmp, 'server-config-push-deadline.json');
     writeFileSync(ppCfg, JSON.stringify({ apiKey: null }));
     const ppSeed = join(tmp, 'push-deadline-seed');
@@ -13337,8 +13383,9 @@ exit 0
     assert.equal(git(['init', '-q', '--bare', '-b', 'main', ppBare]).status, 0);
     git(['-C', ppSeed, 'remote', 'add', 'origin', ppBare]);
     assert.equal(git(['-C', ppSeed, 'push', '-q', '-u', 'origin', 'main']).status, 0);
+    const ppHookStarted = join(tmp, 'push-deadline-hook-started');
     mkdirSync(join(ppSeed, '.git', 'hooks'), { recursive: true });
-    writeFileSync(join(ppSeed, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsleep 2\nexit 0\n');
+    writeFileSync(join(ppSeed, '.git', 'hooks', 'pre-push'), `#!/bin/sh\ntouch '${ppHookStarted}'\nsleep 2\nexit 0\n`);
     chmodSync(join(ppSeed, '.git', 'hooks', 'pre-push'), 0o755);
     const ppSrv = spawnServer(['--port', '0', '--data', realpathSync(ppSeed), '--config', ppCfg, '--db', join(tmp, 'state-push-deadline.db')], {
       ...testServerEnv,
@@ -13347,13 +13394,21 @@ exit 0
     try {
       const { apiKey: ppKey, base: ppBase } = await awaitStartup(ppSrv);
       const ppAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${ppKey}` };
-      // The --data boot trusts the source (ALAT-305), so every editor git call carries the
-      // -c safe.directory pair ahead of its subcommand, and the deadline args lead with it.
       let r = await fetch(new URL('/api/file', ppBase), { method: 'PUT', headers: ppAuth, body: JSON.stringify({ path: 'added.md', base: null, content: '---\ndescription: push deadline added\n---\n\nEdited body\n', message: 'test: push deadline class' }) });
       const ppBody = await r.json();
-      assert.equal(r.status, 200, `the push rides the network deadline: ${r.status} ${JSON.stringify(ppBody)}`);
-      assert.equal(ppBody.pushed, true, 'the edit pushed to the upstream');
-      assert.ok(git(['--git-dir', ppBare, 'show', 'main:added.md'], { encoding: 'utf8' }).stdout.includes('Edited body'), 'the push reached the bare remote');
+      assert.equal(r.status, 502, `the push dies at the local deadline: ${r.status} ${JSON.stringify(ppBody)}`);
+      assert.match(String(ppBody.error ?? ''), /^git push failed/, 'the refusal names the push');
+      assert.equal(existsSync(ppHookStarted), true, 'the pre-push hook started before the deadline');
+      assert.equal(existsSync(join(ppSeed, '.git', 'index.lock')), false, 'the SIGTERM deadline left no .git/index.lock');
+      assert.equal(existsSync(join(ppSeed, '.git', 'refs', 'remotes', 'origin', 'main.lock')), false, 'the SIGTERM deadline left no remote-tracking ref lock');
+      assert.equal(git(['-C', ppSeed, 'log', '-1', '--format=%s'], { encoding: 'utf8' }).stdout.trim(), 'test: push deadline class', 'the commit stayed local');
+      assert.notEqual(git(['--git-dir', ppBare, 'show', 'main:added.md'], { encoding: 'utf8' }).status, 0, 'the killed push never reached the bare remote');
+      // The work tree stays usable: the SIGTERM cleanup let a later push through (the
+      // test-side git calls run with no override, so the 2 s hook finishes here).
+      writeFileSync(join(ppSeed, 'after.md'), 'after the deadline\n');
+      assert.equal(git(['-C', ppSeed, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', ppSeed, '-c', 'user.name=t', '-c', 'user.email=t', 'commit', '-qm', 'after the deadline']).status, 0);
+      assert.equal(git(['-C', ppSeed, 'push', '-q']).status, 0, 'a later push succeeds after the deadline kill');
     } finally { await stopServer(ppSrv); }
   }
 
