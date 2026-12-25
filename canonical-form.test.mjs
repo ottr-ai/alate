@@ -248,6 +248,12 @@ async function sectionB() {
       const back = toStoredForm('omp/agent/mcp.json', rendered, { roots: CAPTURE_ROOTS }).bytes;
       assert.ok(back.equals(stored), `the win32 round trip is not byte-stable: stored ${stored.toString('utf8')} != returned ${back.toString('utf8')}`);
     });
+    attempt('B toStoredForm keeps a /root file byte for byte', () => {
+      const input = bytes('{"plugins":{"x":{"path":"/root/.omp/plugins/x","id":12345678901234567890,"v":1.0}}}');
+      const out = toStoredForm('omp/agent/plugins-lock.json', input, { roots: CAPTURE_ROOTS });
+      assert.ok(out.bytes.equals(input), `toStoredForm rewrote a JSON file whose path does not move: ${out.bytes.toString('utf8')} != ${input.toString('utf8')}`);
+      assert.deepEqual(out.notes, [], `toStoredForm reported a move for a file with no move: ${JSON.stringify(out.notes)}`);
+    });
   } catch (err) {
     failures.push(`B (fixture error): ${err.message}`);
   }
