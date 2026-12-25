@@ -14,7 +14,7 @@
 // silently. A refusal (invalid manifest, a path guard) writes nothing and exits 1. Snapshot
 // .md/.mdc items pass the sibling hidden-character gate before they install: a laced file
 // stays out per item, a copy this path installed before is removed, and the run exits 1.
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { assertSourceInside, canonicalizeBytes, checkDestination, describeProblem, fingerprint, parseArgs, PROVISION_ENV, readBaselines, renderForTarget, resolveDataDir, resolveExecPaths, ruleProblems, safeRel, writeBaselines, writeProvisionResults } from './lib/data.mjs';
 
@@ -97,6 +97,13 @@ function install(root, manifestPath) {
     if (!existsSync(liveDir) || !statSync(liveDir).isDirectory()) {
       console.log(`projects/${name}: no checkout at ${liveDir}; skipped`);
       continue;
+    }
+    // The checkout folder itself is a path below the chosen root: a link at <root>/<name>
+    // moves every write below it outside the projects root, so it gets the same guard class
+    // as the paths below it (checkDestination refuses any symlink component below the
+    // chosen root). One throw here refuses the whole run in the plan pass, before any write.
+    if (lstatSync(liveDir).isSymbolicLink()) {
+      throw new Error(`projects/${name}: checkout folder ${liveDir} is a symbolic link below the chosen root ${root}`);
     }
     const extraSet = new Set(extras);
     for (const rel of [...new Set([...contextFiles, ...extras])]) {

@@ -45,7 +45,10 @@ Per listed file `<name>/<rel>` (the snapshot-relative key format of
 3. Path guards (refusal class, whole run, nothing written, exit 1, fatal results):
    a source that escapes the snapshot (`assertSourceInside`), a destination that
    escapes the checkout, a symlink component below the checkout root, a directory
-   or multiply-linked file at the destination (`checkDestination`).
+   or multiply-linked file at the destination (`checkDestination`). The checkout
+   folder itself is guarded the same way: a folder at `<root>/<name>` that is a
+   symbolic link refuses the run in the plan pass before any write, because a link
+   there moves every write below it outside the projects root (ALAT-332).
 4. Content gate for `.md`/`.mdc` snapshot items, in any letter case (per item, like the sibling
    scripts): `ruleProblems(key, text, { frontmatter: false })` — project context is
    never a rule, so the frontmatter requirement stays off. A file with problems is

@@ -212,6 +212,37 @@ try {
   assert.equal(r.status, 1);
   assert.ok(!existsSync(join(tmp, 'outside-h')), 'a refusal wrote through the symlink');
 
+  // (h2) A checkout folder that is itself a symbolic link refuses like the path guards
+  // below it (whole run, nothing written, exit 1): a link at <root>/<name> moves every
+  // write below it outside the projects root. The folder is checked with the same guard
+  // class as the paths under it, before any write, and a normal folder still installs.
+  {
+    const outside = join(tmp, 'outside-h2');
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, 'mine.txt'), 'mine\n');
+    const wsS = join(tmp, 'ws-h2');
+    mkdirSync(wsS, { recursive: true });
+    symlinkSync(outside, join(wsS, 'proj'));
+    manifest({ contextFiles: ['AGENTS.md'], projects: { proj: ['sub/payload.txt'] } });
+    put(data, 'projects/proj/AGENTS.md', '# linked rules\n');
+    put(data, 'projects/proj/sub/payload.txt', 'payload\n');
+    const resultsH2 = join(tmp, 'results-h2.json');
+    r = run(['--data', data, '--root', wsS], { env: { ...process.env, ALATE_PROVISION_RESULTS: resultsH2 } });
+    assert.equal(r.status, 1, `a symlinked checkout folder must refuse: ${r.stdout}`);
+    assert.match(r.stderr, /symbolic link/, r.stderr);
+    assert.deepEqual(readdirSync(outside).sort(), ['mine.txt'], 'a refusal wrote into the linked folder');
+    assert.ok(lstatSync(join(wsS, 'proj')).isSymbolicLink(), 'the planted checkout link was replaced');
+    const parsedH2 = JSON.parse(readFileSync(resultsH2, 'utf8'));
+    assert.equal(parsedH2.fatal, true, 'the checkout-folder guard is a whole-run refusal');
+    assert.match(parsedH2.error, /symbolic link/);
+    manifest({ contextFiles: ['AGENTS.md'], projects: { plain: [] } });
+    mkdirSync(join(wsS, 'plain'), { recursive: true });
+    put(data, 'projects/plain/AGENTS.md', '# plain rules\n');
+    r = run(['--data', data, '--root', wsS]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(readFileSync(join(wsS, 'plain', 'AGENTS.md'), 'utf8'), '# plain rules\n');
+  }
+
   // (i) A project name with '..' refuses in the manifest validation.
   manifest({ contextFiles: [], projects: { '../outside': [] } });
   r = run(withRoot);
