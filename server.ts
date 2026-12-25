@@ -573,7 +573,7 @@ app.get('/health', async () => {
   // (read-only bind mount, root) — see isWritableDir in web/dashboard.mjs.
   const src = dashState.source
   const writeFlags = src && src.kind === 'path'
-    ? { git: isGitWorkTree(src.name), writable: isWritableDir(src.name) }
+    ? { git: await isGitWorkTree(src.name), writable: isWritableDir(src.name) }
     : { git: null, writable: null }
   return {
     ok: true,

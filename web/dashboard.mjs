@@ -711,14 +711,19 @@ const GIT_NET_TIMEOUT_MS = 15000;
 // much larger deadline with SIGTERM instead of SIGKILL: a hook-heavy commit may run for
 // minutes, and SIGTERM lets git run its own lockfile cleanup first, so a deadline kill
 // cannot strand .git/index.lock in the operator's work tree (SIGKILL strands it, and
-// every later git call there fails on the stale lock). A push in the operator's own
-// work tree (the path source) takes this deadline too: that tree's pre-push hook runs
-// there, and the 15 s SIGKILL cap below would kill a hook that needs longer and fail
-// every edit push on a test-suite hook. The network set (clone, ls-remote, fetch, and
-// the repo-source push in the server's temp clone) keeps the cap: a stalled remote
-// must not hold a route, and a SIGKILL there strands only the temp clone that the
-// failure path deletes. The override keeps the SIGTERM path testable without a
-// real long hook (ALATE_TEST_FETCH_TIMEOUT_MS form).
+// every later git call there fails on the stale lock). The deadline kill reaches the
+// whole process group (spawnGitGroup) and stays a limit for the whole call: the SIGKILL
+// escalation is armed at spawn, a survivor that holds git's pipes cannot starve 'close'
+// past the last kill plus one reap grace, and a pre-commit hook that is still staging a
+// file dies before the response instead of recreating a lock after git's own cleanup
+// (ALAT-346). A push in the operator's own work tree (the path source) takes this
+// deadline too: that tree's pre-push hook runs there, and the 15 s SIGKILL cap below
+// would kill a hook that needs longer and fail every edit push on a test-suite hook.
+// The network set (clone, ls-remote, fetch, and the repo-source push in the server's
+// temp clone) keeps the cap: a stalled remote must not hold a route, and a SIGKILL
+// there strands only the temp clone that the failure path deletes. The override keeps
+// the SIGTERM path testable without a real long hook (ALATE_TEST_GIT_LOCAL_TIMEOUT_MS
+// form).
 const GIT_LOCAL_TIMEOUT_MS = 120000;
 /** @returns {number} */
 const gitLocalTimeoutMs = () => { const n = Number(process.env.ALATE_TEST_GIT_LOCAL_TIMEOUT_MS); return n > 0 ? n : GIT_LOCAL_TIMEOUT_MS; };
@@ -924,10 +929,10 @@ async function repoCommitLabel(src, token) {
 // '' when the folder is not a git work tree or has no commits. runGit adds
 // safe.directory for the operator-configured source dir, so a work tree another user
 // owns (the compose /data bind mount) counts like it does for /health's git flag.
-/** @param {string} dir @returns {string} */
-function pathCommitLabel(dir) {
-  const count = runGit(dir, ['rev-list', '--count', 'HEAD']);
-  const short = runGit(dir, ['rev-parse', '--short', 'HEAD']);
+/** @param {string} dir @returns {Promise<string>} */
+async function pathCommitLabel(dir) {
+  const count = await runGit(dir, ['rev-list', '--count', 'HEAD']);
+  const short = await runGit(dir, ['rev-parse', '--short', 'HEAD']);
   return count.status === 0 && short.status === 0 && /^\d+$/.test(count.stdout.trim()) ? `${count.stdout.trim()}-${short.stdout.trim()}` : '';
 }
 
@@ -1074,7 +1079,7 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null, key
   // importedSha.
   resolved.source.commitLabel = resolved.source.kind === 'repo'
     ? await repoCommitLabel(resolved.source, token)
-    : pathCommitLabel(resolved.dir);
+    : await pathCommitLabel(resolved.dir);
   try {
     const inventory = scanInventory(resolved.dir, resolved.temp ? null : dirname(resolved.dir));
     const previous = state.inventory;
@@ -1088,7 +1093,7 @@ async function importSource(state, spec, kind, token, db, resolvedIn = null, key
     // foreign-owned repo records its list, an untrusted, untracked, or index-less one
     // records nothing, and the provision then never changes an existing file's mode.
     // serverGitEnv applies, like every other git child of the server.
-    const lsExec = runGit(resolved.dir, ['ls-files', '--stage', '-z']);
+    const lsExec = await runGit(resolved.dir, ['ls-files', '--stage', '-z']);
     const execPaths = lsExec.status === 0 ? parseIndexExec(lsExec.stdout) : null;
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -1293,11 +1298,114 @@ const trustedPathDirFor = dir => {
 // server-owned, so their ownership check already passes. The spawn deadline defaults to
 // gitSpawnDeadline(args); the path-source push overrides it at its call site (the
 // operator's pre-push hook runs there and needs the local SIGTERM deadline).
-/** @param {string} dir @param {string[]} args @param {NodeJS.ProcessEnv} [env] @param {{ timeout: number, killSignal: NodeJS.Signals }} [deadline] */
-function runGit(dir, args, env = serverGitEnv(), deadline = gitSpawnDeadline(args)) {
+// spawnSync's default output cap: an overflowing runGit child dies the way spawnSync
+// kills an overflow (with the deadline's signal), so the exec-index read of a huge repo
+// keeps yielding no list instead of growing without bound.
+const GIT_MAX_BUFFER = 1024 * 1024;
+// Grace between the group SIGTERM and the SIGKILL escalation: git and its children run
+// their own lockfile cleanup on SIGTERM, so the grace only covers a hook that traps the
+// signal.
+const GROUP_TERM_GRACE_MS = 1000;
+// SIGKILL leaves no live process; the budget only covers the reap.
+const GROUP_KILL_GRACE_MS = 1000;
+const GROUP_GONE_POLL_MS = 25;
+
+// True while any process of the group still exists: kill(-pgid, 0) is the probe, ESRCH
+// means the group is gone, EPERM means it exists but is not ours to signal. Windows has
+// no negative-pid kill, so the group wait is skipped there and killGitGroup falls back
+// to the child-only kill (the spawnSync behavior).
+/** @param {number} pgid @returns {boolean} */
+function groupAlive(pgid) {
+  if (process.platform === 'win32') return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return /** @type {{ code?: string }} */ (err).code !== 'ESRCH';
+  }
+}
+
+/** @param {number} pgid @param {number} budgetMs @returns {Promise<boolean>} */
+async function waitGroupGone(pgid, budgetMs) {
+  const end = Date.now() + budgetMs;
+  while (groupAlive(pgid)) {
+    if (Date.now() >= end) return false;
+    await new Promise(resolve => setTimeout(resolve, GROUP_GONE_POLL_MS));
+  }
+  return true;
+}
+
+// Signal the spawned git child and its whole process group: the detached spawn made the
+// child its group leader, so the negative pid reaches a hook and the hook's own git
+// children too. The child-only kill of a plain spawnSync left a staging pre-commit hook
+// alive, and its orphaned `git add` recreated a lock after git's own cleanup (ALAT-346).
+// The child.kill fallback covers Windows (no negative-pid kill) and a group that already
+// exited (ESRCH).
+/** @param {{ pid?: number, kill: (signal?: NodeJS.Signals) => boolean }} child @param {NodeJS.Signals} sig @returns {void} */
+function killGitGroup(child, sig) {
+  if (process.platform === 'win32') { child.kill(sig); return; }
+  try {
+    process.kill(-/** @type {number} */ (child.pid), sig);
+  } catch {
+    child.kill(sig);
+  }
+}
+
+// spawnSync-shaped git run whose child leads its own process group. The deadline and
+// the buffer cap both kill the whole group with the configured signal, and a killed run
+// waits for the group to exit (SIGTERM grace, then SIGKILL escalation) before its
+// result is returned, so no group member can recreate .git/index.lock after the call
+// answers (ALAT-346).
+/**
+ * @param {string[]} args
+ * @param {NodeJS.ProcessEnv} env
+ * @param {{ timeout: number, killSignal: NodeJS.Signals }} deadline
+ * @returns {Promise<{ status: number | null, signal: NodeJS.Signals | null, stdout: string, stderr: string }>}
+ */
+async function spawnGitGroup(args, env, deadline) {
+  const child = spawn('git', args, { env, detached: process.platform !== 'win32' });
+  let stdout = '';
+  let stderr = '';
+  let capped = false;
+  const cap = () => {
+    if (capped || stdout.length + stderr.length <= GIT_MAX_BUFFER) return;
+    capped = true;
+    killGitGroup(child, deadline.killSignal);
+  };
+  child.stdout?.setEncoding('utf8');
+  child.stderr?.setEncoding('utf8');
+  child.stdout?.on('data', chunk => { stdout += chunk; cap(); });
+  child.stderr?.on('data', chunk => { stderr += chunk; cap(); });
+  const timer = deadline.timeout > 0 ? setTimeout(() => killGitGroup(child, deadline.killSignal), deadline.timeout) : undefined;
+  const [code, signal] = await /** @type {Promise<[number | null, NodeJS.Signals | null]>} */ (new Promise(resolve => {
+    let settled = false;
+    /** @param {number | null} c @param {NodeJS.Signals | null} s */
+    const done = (c, s) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve([c, s]);
+    };
+    child.once('close', done);
+    child.once('error', () => done(null, null));
+  }));
+  if ((signal !== null || capped) && typeof child.pid === 'number' && groupAlive(child.pid)) {
+    if (deadline.killSignal === 'SIGTERM' && !(await waitGroupGone(child.pid, GROUP_TERM_GRACE_MS))) {
+      killGitGroup(child, 'SIGKILL');
+    }
+    await waitGroupGone(child.pid, GROUP_KILL_GRACE_MS);
+  }
+  return { status: code, signal, stdout, stderr };
+}
+
+/**
+ * @param {string} dir @param {string[]} args @param {NodeJS.ProcessEnv} [env] @param {{ timeout: number, killSignal: NodeJS.Signals }} [deadline]
+ * @returns {Promise<{ status: number | null, signal: NodeJS.Signals | null, stdout: string, stderr: string }>}
+ */
+async function runGit(dir, args, env = serverGitEnv(), deadline = gitSpawnDeadline(args)) {
   const trusted = trustedPathDirFor(dir);
   const safe = trusted === null ? [] : ['-c', `safe.directory=${trusted}`];
-  return spawnSync('git', ['-C', dir, ...safe, ...args], { env, encoding: 'utf8', ...deadline });
+  return spawnGitGroup(['-C', dir, ...safe, ...args], env, deadline);
 }
 
 // Repo-source git (alate's own temp clone, ls-remote, push with the token): the isolated
@@ -1307,9 +1415,9 @@ const repoGitBase = () => ({ ...serverGitEnv(), GIT_ALLOW_PROTOCOL: 'https:file'
 // True when dir sits inside a git work tree — the gate editPathSource uses before it
 // commits, and the `git` flag GET /health reports for a path source (specs/source-write-flags.md).
 // rev-parse never writes to the folder.
-/** @param {string} dir @returns {boolean} */
-function isGitWorkTree(dir) {
-  return runGit(dir, ['rev-parse', '--is-inside-work-tree']).status === 0;
+/** @param {string} dir @returns {Promise<boolean>} */
+async function isGitWorkTree(dir) {
+  return (await runGit(dir, ['rev-parse', '--is-inside-work-tree'])).status === 0;
 }
 
 // Read-only write signal for a path source (the `writable` flag GET /health reports).
@@ -1322,9 +1430,9 @@ function isWritableDir(dir) {
 }
 
 // -c identity only when the tree has none: a commit must always be possible.
-/** @param {string} dir @param {NodeJS.ProcessEnv} env @returns {string[]} */
-function identArgs(dir, env) {
-  const id = runGit(dir, ['config', 'user.email'], env);
+/** @param {string} dir @param {NodeJS.ProcessEnv} env @returns {Promise<string[]>} */
+async function identArgs(dir, env) {
+  const id = await runGit(dir, ['config', 'user.email'], env);
   return id.status !== 0 || !id.stdout.trim() ? ['-c', 'user.name=alate', '-c', 'user.email=alate@localhost'] : [];
 }
 
@@ -1336,21 +1444,21 @@ function identArgs(dir, env) {
  * @param {string} message
  * @param {NodeJS.ProcessEnv} env
  * @param {string | undefined} token
- * @returns {string}
+ * @returns {Promise<string>}
  */
-function commitEdit(dir, rels, message, env, token) {
+async function commitEdit(dir, rels, message, env, token) {
   // `:(literal)` makes git match each rel as that one path only: a glob-like rel
   // (safeRelPath allows `*`, `?`, `[`, `]`) cannot pull other files into the add, the
   // commit or the push that follows it. safeRelPath refuses `:`, so the prefix cannot
   // collide with a rel.
   const paths = rels.map(rel => `:(literal)${rel}`);
-  const add = runGit(dir, ['add', '-A', '--', ...paths], env);
+  const add = await runGit(dir, ['add', '-A', '--', ...paths], env);
   if (add.status !== 0) fail(400, `git add failed: ${redactSecrets(add.stderr.trim(), token)}`);
   // The pathspecs keep a path-kind edit from sweeping the operator's unrelated staged index
   // into this commit and the push that follows it.
-  const commit = runGit(dir, [...identArgs(dir, env), 'commit', '-m', message, '--', ...paths], env);
+  const commit = await runGit(dir, [...await identArgs(dir, env), 'commit', '-m', message, '--', ...paths], env);
   if (commit.status !== 0) fail(400, `git commit failed: ${redactSecrets(commit.stderr.trim(), token)}`);
-  const head = runGit(dir, ['rev-parse', 'HEAD'], env);
+  const head = await runGit(dir, ['rev-parse', 'HEAD'], env);
   if (head.status !== 0) fail(400, `cannot read the new commit for ${rels[0]}`);
   return head.stdout.trim();
 }
@@ -1381,9 +1489,9 @@ async function editRepoSource(state, db, src, ops, token, keyed) {
     for (const op of ops) applyToTree(resolved.dir, op.rel, op.base, op.bytes);
     const url = remoteUrl(src.name, src.host);
     const env = gitAuthEnv(url, gitTokenFor(token, url, undefined, src.name), repoGitBase());
-    const commit = commitEdit(resolved.dir, ops.map(op => op.rel), ops[0].message, env, token);
-    const branch = src.ref || runGit(resolved.dir, ['rev-parse', '--abbrev-ref', 'HEAD'], env).stdout.trim();
-    const push = runGit(resolved.dir, ['push', 'origin', `HEAD:${branch}`], env);
+    const commit = await commitEdit(resolved.dir, ops.map(op => op.rel), ops[0].message, env, token);
+    const branch = src.ref || (await runGit(resolved.dir, ['rev-parse', '--abbrev-ref', 'HEAD'], env)).stdout.trim();
+    const push = await runGit(resolved.dir, ['push', 'origin', `HEAD:${branch}`], env);
     if (push.status !== 0) fail(502, `git push failed: ${redactSecrets(push.stderr.trim(), token)}`);
     resolved.source.importedSha = commit;
     const next = await importSource(state, src.spec, src.kind, token, db, resolved, keyed);
@@ -1425,15 +1533,15 @@ async function editPathSource(state, db, src, ops, token, keyed) {
   let commit = '', pushed = false, warning;
   /** @type {StatusedError | null} */
   let failure = null;
-  if (isGitWorkTree(dir)) {
+  if (await isGitWorkTree(dir)) {
     try {
-      commit = commitEdit(dir, ops.map(op => op.rel), ops[0].message, serverGitEnv(), token);
-      if (runGit(dir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']).status !== 0) {
+      commit = await commitEdit(dir, ops.map(op => op.rel), ops[0].message, serverGitEnv(), token);
+      if ((await runGit(dir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])).status !== 0) {
         warning = 'no upstream configured; the commit stayed local';
       } else {
         // The push runs this tree's pre-push hook (its own hooks apply untouched), so it
         // takes the local SIGTERM deadline; the temp-clone push keeps the network cap.
-        const push = runGit(dir, ['push'], undefined, gitLocalDeadline());
+        const push = await runGit(dir, ['push'], undefined, gitLocalDeadline());
         if (push.status !== 0) failure = Object.assign(new Error(`git push failed: ${redactSecrets(push.stderr.trim(), token)}`), { status: 502 });
         else pushed = true;
       }
@@ -2059,4 +2167,4 @@ async function remoteHead(name, ref, token, host = '', recorded = null) {
   });
 }
 
-export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, refuseProtectedSecret, setCountTokenHost, setTokenRepo, setProtectedImportDirs, setProtectedImportFiles, setProtectedImportSecret, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };
+export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, refuseProtectedSecret, setCountTokenHost, setTokenRepo, setProtectedImportDirs, setProtectedImportFiles, setProtectedImportSecret, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline, groupAlive, killGitGroup };

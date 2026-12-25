@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { forAll, isGitSegment, keepTemp } from './lib/data.mjs';
 
 import { checklistRows, diffLines, listNames, setListName } from './web/diff.mjs';
-import { gitSpawnDeadline, originCovers, withoutOrigin, withOwnText } from './web/dashboard.mjs';
+import { gitSpawnDeadline, groupAlive, killGitGroup, originCovers, withoutOrigin, withOwnText } from './web/dashboard.mjs';
 import { mergeLineSources, mergeNamedSources, parseNameList } from './lib/bundles.mjs';
 import { checkUpdates, cmpVer, initUpdates, isValidUpdateRecord, loadUpdates, rowErrorText } from './lib/updates.mjs';
 import { SHIPPED_REPO, SHIPPED_PIN, shippedSkills } from './lib/shipped.mjs';
@@ -9294,9 +9294,9 @@ exec /usr/bin/git "\$@"
     const flagsGit = join(w10, 'flags-git');
     mkdirSync(flagsGit, { recursive: true });
     assert.equal(git(['init', flagsGit]).status, 0);
-    assert.equal(dash.isGitWorkTree(flagsGit), true, 'a git folder is a work tree');
+    assert.equal(await dash.isGitWorkTree(flagsGit), true, 'a git folder is a work tree');
     mkdirSync(join(w10, 'flags-plain'), { recursive: true });
-    assert.equal(dash.isGitWorkTree(join(w10, 'flags-plain')), false, 'a plain folder is no work tree');
+    assert.equal(await dash.isGitWorkTree(join(w10, 'flags-plain')), false, 'a plain folder is no work tree');
     assert.equal(dash.isWritableDir(flagsGit), true, 'a writable folder reports writable');
     // As root, access(W_OK) passes on any existing folder, so the false case needs non-root.
     if (process.getuid?.() !== 0) {
@@ -9320,14 +9320,14 @@ exec /usr/bin/git "\$@"
       assert.equal(spawnSync('chown', ['-R', '65534', flagsForeign]).status, 0);
       // Without the operator-configured trust the ownership check stays on: a foreign
       // repo that only a runtime request chose stays inert, so its hooks never run.
-      assert.equal(dash.isGitWorkTree(flagsForeign), false, 'a foreign-owned folder stays refused without the boot-config trust');
+      assert.equal(await dash.isGitWorkTree(flagsForeign), false, 'a foreign-owned folder stays refused without the boot-config trust');
       // The commit label rides the same trust: without safe.directory the import of the
       // foreign-owned source stores no label, with it the count lands (ALAT-212 send-back).
       const dbFlagNo = mkDb10('alat10-flag-no.db');
       const stNoTrust = await dash.importSource(dash.loadState(dbFlagNo), flagsForeign, 'path', null, dbFlagNo);
       assert.equal(stNoTrust.source.commitLabel, '', 'a foreign-owned path source stores no label without the boot-config trust');
       dash.setTrustedPathSource(flagsForeign);
-      assert.equal(dash.isGitWorkTree(flagsForeign), true, 'a foreign-owned git folder is still a work tree');
+      assert.equal(await dash.isGitWorkTree(flagsForeign), true, 'a foreign-owned git folder is still a work tree');
       const dbFlag = mkDb10('alat10-flag.db');
       const stTrust = await dash.importSource(dash.loadState(dbFlag), flagsForeign, 'path', null, dbFlag);
       assert.equal(stTrust.source.commitLabel, `1-${flagsShort}`, 'a foreign-owned path source counts once the operator-configured trust applies');
@@ -14113,6 +14113,86 @@ exec /usr/bin/git "\$@"
       assert.match(String(slowAdd.body.error ?? ''), /^git add failed/);
       assert.equal(existsSync(addLock), false, 'the SIGTERM deadline left no .git/index.lock after the add kill');
       assert.equal(git(['-C', addSrc, 'commit', '--allow-empty', '-qm', 'after the add deadline']).status, 0, 'a later commit succeeds after the add kill');
+    }
+  }
+
+  {
+    // A pre-commit hook that stages a file after the deadline (ALAT-346): the child-only
+    // SIGTERM left the hook alive, and its own `git add a` — run with the GIT_INDEX_FILE
+    // the commit handed it — recreated a lock after git's own cleanup had removed it, so
+    // later git calls there failed on the stale lock. On git 2.47.3 the reviewer's
+    // commit -am repro lands the hook's add on .git/index.lock itself; the dashboard's
+    // add-then-commit flow lands it on a next-index temp lock — either way the orphan
+    // keeps mutating the work tree after the response. The group kill reaches the hook
+    // and its children, and the call waits for the whole group to exit before it
+    // answers, so nothing of the hook survives. POSIX-only: the hook is an sh script.
+    if (process.platform !== 'win32') {
+      const stageSrc = join(tmp, 'stage-cap-source');
+      assert.equal(git(['init', '-q', '-b', 'main', stageSrc]).status, 0);
+      writeFileSync(join(stageSrc, 'notes.md'), 'seed notes\n');
+      git(['-C', stageSrc, 'config', 'user.name', 't']);
+      git(['-C', stageSrc, 'config', 'user.email', 't@t']);
+      assert.equal(git(['-C', stageSrc, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', stageSrc, 'commit', '-qm', 'seed']).status, 0);
+      writeFileSync(join(stageSrc, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nsleep 1\necho fmt >> a\ngit add a\n', { mode: 0o755 });
+      const stageLock = join(stageSrc, '.git', 'index.lock');
+      const stageCfg = join(tmp, 'server-config-stage-cap.json');
+      writeFileSync(stageCfg, JSON.stringify({ apiKey: null }));
+      const stageSrv = spawnServer(['--port', '0', '--config', stageCfg, '--db', join(tmp, 'state-stage-cap.db')], { ...testServerEnv, ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: '400' });
+      try {
+        const { apiKey: stageKey, base: stageBase } = await awaitStartup(stageSrv);
+        const stageAuth = { 'Content-Type': 'application/json', Authorization: `Bearer ${stageKey}` };
+        const ir = await fetch(new URL(`${stageBase}/api/import`), { method: 'POST', headers: stageAuth, body: JSON.stringify({ source: stageSrc }) });
+        assert.equal(ir.status, 200, JSON.stringify(await ir.json()));
+        const before = await (await fetch(new URL('/api/file?path=notes.md', stageBase), { headers: stageAuth })).json();
+        const er = await fetch(new URL('/api/file', stageBase), { method: 'PUT', headers: stageAuth, body: JSON.stringify({ path: 'notes.md', content: 'seed notes\nstaging hook beyond the cap\n', base: before.hash, message: 'test: staging pre-commit hook' }) });
+        const stageBody = await er.json();
+        assert.equal(er.status, 400, JSON.stringify(stageBody));
+        assert.match(String(stageBody.error ?? ''), /^git commit failed/);
+        // Past the hook's wake time (sleep 1) and its staging window: whatever the
+        // orphaned hook would have written must already be there.
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        assert.equal(existsSync(stageLock), false, 'no .git/index.lock 2 s after the failed edit');
+        const stageLocks = readdirSync(join(stageSrc, '.git')).filter(name => name.endsWith('.lock'));
+        assert.deepEqual(stageLocks, [], `no lock file survives the deadline kill in .git: ${stageLocks.join(', ')}`);
+        assert.equal(existsSync(join(stageSrc, 'a')), false, 'the staging hook never staged its file');
+        // The work tree stays usable with the hook still installed: a later commit runs
+        // the hook (its sleep 1 and its git add inside the live lock) and succeeds.
+        assert.equal(git(['-C', stageSrc, 'commit', '--allow-empty', '-qm', 'after the deadline']).status, 0, 'a following commit succeeds');
+      } finally { await stopServer(stageSrv); }
+    }
+  }
+
+  {
+    // The group kill's platform split, pinned directly (ALAT-225 discipline: signal only
+    // the processes the platform API proves, detach from the rest). POSIX reaches the
+    // whole group through the negative pid — the detached spawn made the child its
+    // leader — and the probe sees the group empty again after the kill. Windows has no
+    // negative-pid kill: only the child handle itself gets the signal, never a negative
+    // pid, and the group wait is skipped.
+    if (process.platform !== 'win32') {
+      const groupChild = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+      await new Promise(resolve => groupChild.once('spawn', resolve));
+      assert.equal(groupAlive(groupChild.pid), true, 'the detached child leads a live group');
+      killGitGroup(groupChild, 'SIGTERM');
+      let alive = true;
+      for (let i = 0; i < 50 && alive; i++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        alive = groupAlive(groupChild.pid);
+      }
+      assert.equal(alive, false, 'the group SIGTERM killed the whole group');
+      assert.equal(groupAlive(groupChild.pid), false, 'the group is gone after the kill');
+    }
+    const savedPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      const killCalls = [];
+      const fakeChild = /** @type {{ pid?: number, kill: (signal?: NodeJS.Signals) => boolean }} */ ({ pid: 4194303, kill: sig => { killCalls.push(sig); return true; } });
+      killGitGroup(fakeChild, 'SIGTERM');
+      assert.deepEqual(killCalls, ['SIGTERM'], 'the Windows branch signals only the child handle, never a negative pid');
+      assert.equal(groupAlive(4194303), false, 'the Windows group wait is skipped');
+    } finally {
+      Object.defineProperty(process, 'platform', savedPlatform);
     }
   }
 
