@@ -358,6 +358,27 @@ function scanInventory(dir, liveRoot = null) {
     for (const p of plugins) { p.bundles = []; p.shelf = false; }
   }
 
+  // The shared-name refusal (ALAT-323) for one project: parts hold [label, names]
+  // pairs in merge order (the label is `core`, a bundle name, or `workers/<p>`).
+  // The install's resolveBundlePlan refuses the whole run when a per-project,
+  // non-core skill name matches two or more snapshot skill directories; the scan
+  // carries the same refusal as a warning. A name core names installs into the
+  // home roots at its own paths, so it never refuses. Returns the merged rows.
+  /** @param {string} projectName @param {[string, string[]][]} parts @returns {{ item: string, source: string }[]} */
+  const sharedNameWarnings = (projectName, parts) => {
+    const rows = mergeNamedSources(parts);
+    for (const row of rows) {
+      if (row.source === 'core') continue;
+      const dirs = skillNameDirs.get(row.item);
+      if (!dirs || dirs.length < 2) continue;
+      const carriers = parts
+        .filter(([, names]) => names.includes(row.item))
+        .map(([label]) => label.startsWith('workers/') ? `${label}/skills.txt` : `bundles/${label}/skills.txt`);
+      warnings.push(`${carriers.join(', ')}: skill "${row.item}" matches more than one snapshot skill directory (${[...dirs].sort().join(', ')}); the per-project folder of project "${projectName}" would hold one merged copy of both, so the run refuses`);
+    }
+    return rows;
+  };
+
   // Per-project effective lists (specs/bundles.md merge order): core, then the
   // project's bundles whose folder exists, then the project's own workers/<p>/
   // lists. Every item keeps its first source; env.txt restatements win and keep
@@ -416,20 +437,7 @@ function scanInventory(dir, liveRoot = null) {
       try { toolParts.push([`workers/${projectName}`, mergeToolsSources([[`workers/${projectName}/tools.json`, ownTools]]).map(r => r.item)]); }
       catch (err) { warnings.push(/** @type {Error} */ (err).message); }
     }
-    const mergedSkills = mergeNamedSources(skillParts);
-    // The install's resolveBundlePlan refuses a per-project skill name that two or
-    // more snapshot skill directories share (ALAT-323): the dashboard carries the same
-    // refusal as a warning, so the board shows what the next provision refuses. A name
-    // core names installs into the home roots at its own paths, so it never refuses.
-    for (const row of mergedSkills) {
-      if (row.source === 'core') continue;
-      const dirs = skillNameDirs.get(row.item);
-      if (!dirs || dirs.length < 2) continue;
-      const carriers = skillParts
-        .filter(([, names]) => names.includes(row.item))
-        .map(([label]) => label.startsWith('workers/') ? `${label}/skills.txt` : `bundles/${label}/skills.txt`);
-      warnings.push(`${carriers.join(', ')}: skill "${row.item}" matches more than one snapshot skill directory (${[...dirs].sort().join(', ')}); the per-project folder of project "${projectName}" would hold one merged copy of both, so the run refuses`);
-    }
+    const mergedSkills = sharedNameWarnings(projectName, skillParts);
     return {
       skills: mergedSkills,
       plugins: mergeNamedSources(pluginParts),
@@ -523,6 +531,23 @@ function scanInventory(dir, liveRoot = null) {
     }
   } else if (existsSync(join(dir, 'projects'))) {
     warnings.push('projects/projects.json: missing or unparseable; showing what exists');
+  }
+
+  // Workers-only projects (specs/bundles.md): the install adds every workers/<p>/
+  // folder but _all as a project even when the manifest lacks it or the entry, so
+  // each such folder's own list runs the same shared-name check (ALAT-323). A
+  // manifest-named project already runs the check with its own list. Core rides
+  // every project, so its names keep their exemption here too. Outside bundles
+  // mode no worker folder is a project, and the map stays empty.
+  const manifestNames = new Set(projects.named.map(p => p.name));
+  const coreBundle = bundles.find(b => b.name === 'core');
+  for (const [name, lists] of workerNameLists) {
+    if (name === '_all' || manifestNames.has(name)) continue;
+    /** @type {[string, string[]][]} */
+    const parts = [];
+    if (coreBundle) parts.push(['core', coreBundle.skills]);
+    parts.push([`workers/${name}`, lists.skills]);
+    sharedNameWarnings(name, parts);
   }
 
   // U3: userFiles came off the fused user/ walk above; an absent user/ is normal

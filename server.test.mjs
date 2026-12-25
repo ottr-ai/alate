@@ -6441,6 +6441,68 @@ exec /usr/bin/git "\$@"
   assert.ok(body.inventory.projects.named[0].effective.skills.some(e => e.item === 'dup' && e.source === 'core'), 'core carries the shared name');
   assert.deepEqual(body.inventory.warnings, [], 'a core-named name installs into the home roots and never refuses');
 
+  // Workers-only projects (specs/bundles.md case B7): the install adds every
+  // workers/<p>/ folder but _all as a project even when projects.json lacks it,
+  // so the scan warns for their own lists too. Path sources: no manifest at all,
+  // a manifest that names alpha but not beta, and the core exemption.
+  const dupWorkersSeed = join(tmp, 'dup-workers-seed');
+  mkdirSync(join(dupWorkersSeed, 'user', 'omp', 'agent', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(dupWorkersSeed, 'user', 'omp', 'agent', 'skills', 'dup', 'SKILL.md'), fm('dup skill one'));
+  mkdirSync(join(dupWorkersSeed, 'user', 'agents', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(dupWorkersSeed, 'user', 'agents', 'skills', 'dup', 'SKILL.md'), fm('dup skill two'));
+  mkdirSync(join(dupWorkersSeed, 'bundles'), { recursive: true });
+  mkdirSync(join(dupWorkersSeed, 'workers', 'alpha'), { recursive: true });
+  writeFileSync(join(dupWorkersSeed, 'workers', 'alpha', 'skills.txt'), 'dup\n');
+  mkdirSync(join(dupWorkersSeed, 'workers', '_all'), { recursive: true });
+  writeFileSync(join(dupWorkersSeed, 'workers', '_all', 'skills.txt'), 'dup\n');
+  r = await postImport(JSON.stringify({ source: dupWorkersSeed }));
+  assert.equal(r.status, 200, JSON.stringify(await r.json()));
+  r = await get('/api/state');
+  assert.equal(r.status, 200);
+  body = await r.json();
+  assert.equal(body.inventory.projects.named.length, 0, 'no manifest, no named projects');
+  assert.deepEqual(body.inventory.warnings, [
+    'workers/alpha/skills.txt: skill "dup" matches more than one snapshot skill directory (user/agents/skills/dup, user/omp/agent/skills/dup); the per-project folder of project "alpha" would hold one merged copy of both, so the run refuses',
+  ], 'the workers-only folder warns; the _all fleet folder is no project');
+
+  const dupManifestSeed = join(tmp, 'dup-manifest-seed');
+  mkdirSync(join(dupManifestSeed, 'user', 'omp', 'agent', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(dupManifestSeed, 'user', 'omp', 'agent', 'skills', 'dup', 'SKILL.md'), fm('dup skill one'));
+  mkdirSync(join(dupManifestSeed, 'user', 'agents', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(dupManifestSeed, 'user', 'agents', 'skills', 'dup', 'SKILL.md'), fm('dup skill two'));
+  mkdirSync(join(dupManifestSeed, 'bundles'), { recursive: true });
+  mkdirSync(join(dupManifestSeed, 'workers', 'alpha'), { recursive: true });
+  writeFileSync(join(dupManifestSeed, 'workers', 'alpha', 'skills.txt'), 'dup\n');
+  mkdirSync(join(dupManifestSeed, 'workers', 'beta'), { recursive: true });
+  writeFileSync(join(dupManifestSeed, 'workers', 'beta', 'skills.txt'), 'dup\n');
+  mkdirSync(join(dupManifestSeed, 'projects', 'alpha'), { recursive: true });
+  writeFileSync(join(dupManifestSeed, 'projects', 'projects.json'), `${JSON.stringify({ contextFiles: [], projects: { alpha: { extras: [], bundles: [] } } }, null, 2)}\n`);
+  r = await postImport(JSON.stringify({ source: dupManifestSeed }));
+  assert.equal(r.status, 200, JSON.stringify(await r.json()));
+  r = await get('/api/state');
+  assert.equal(r.status, 200);
+  body = await r.json();
+  assert.deepEqual(body.inventory.warnings, [
+    'workers/alpha/skills.txt: skill "dup" matches more than one snapshot skill directory (user/agents/skills/dup, user/omp/agent/skills/dup); the per-project folder of project "alpha" would hold one merged copy of both, so the run refuses',
+    'workers/beta/skills.txt: skill "dup" matches more than one snapshot skill directory (user/agents/skills/dup, user/omp/agent/skills/dup); the per-project folder of project "beta" would hold one merged copy of both, so the run refuses',
+  ], 'the manifest-named project warns once through its effective merge, the workers-only folder once on its own');
+
+  const dupWorkersCoreSeed = join(tmp, 'dup-workers-core-seed');
+  mkdirSync(join(dupWorkersCoreSeed, 'user', 'omp', 'agent', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(dupWorkersCoreSeed, 'user', 'omp', 'agent', 'skills', 'dup', 'SKILL.md'), fm('dup skill one'));
+  mkdirSync(join(dupWorkersCoreSeed, 'user', 'agents', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(dupWorkersCoreSeed, 'user', 'agents', 'skills', 'dup', 'SKILL.md'), fm('dup skill two'));
+  mkdirSync(join(dupWorkersCoreSeed, 'bundles', 'core'), { recursive: true });
+  writeFileSync(join(dupWorkersCoreSeed, 'bundles', 'core', 'skills.txt'), `${skillsHeader('core')}dup\n`);
+  mkdirSync(join(dupWorkersCoreSeed, 'workers', 'alpha'), { recursive: true });
+  writeFileSync(join(dupWorkersCoreSeed, 'workers', 'alpha', 'skills.txt'), 'dup\n');
+  r = await postImport(JSON.stringify({ source: dupWorkersCoreSeed }));
+  assert.equal(r.status, 200, JSON.stringify(await r.json()));
+  r = await get('/api/state');
+  assert.equal(r.status, 200);
+  body = await r.json();
+  assert.deepEqual(body.inventory.warnings, [], 'a core-named name never refuses, also for a workers-only project');
+
   // u. turn-on never writes a name the install refuses (ALAT-262). The known plugin set
   // holds the omp installed-plugin form name@marketplace (the installed_plugins.json
   // keys), so the turn-on lists it and the install must accept it; a skill folder name
@@ -13030,6 +13092,174 @@ exec /usr/bin/git "\$@"
       assert.equal((child.stdout?.match(/CHILD-REJECTED: setProtectedImportSecret/g) ?? []).length, 2, `both sequential ops fail closed with the setter error: ${child.stdout?.slice(0, 300)}`);
     } finally {
       rmSync(guardDir, { recursive: true, force: true });
+    }
+  }
+
+  // Dashboard check: the Checklist shows one row per name (ALAT-347) ====
+  // The snapshot can hold two skill directories of one basename (ALAT-323). The
+  // Checklist must render one checkbox row for that name and count it once; two rows
+  // would toggle the same draft line without repainting each other.
+  {
+    const globals347 = ['document', 'window', 'Node', 'navigator', 'matchMedia', 'localStorage', 'location', 'setInterval', 'fetch', 'requestAnimationFrame'];
+    const saved347 = Object.fromEntries(globals347.map((g) => [g, Object.getOwnPropertyDescriptor(globalThis, g)]));
+    class StubNode347 {}
+    class StubText347 extends StubNode347 {
+      constructor(text) { super(); this.text = text; }
+      get textContent() { return this.text; }
+    }
+    class StubEl347 extends StubNode347 {
+      constructor(tag) {
+        super();
+        this.tag = tag;
+        this.children = [];
+        this.attrs = {};
+        this.dataset = {};
+        this.style = { setProperty() {} };
+        this.hidden = false;
+        this.scrollTop = 0;
+        this.isConnected = true;
+        this.listeners = {};
+        this._text = null;
+        this._disabled = false;
+        this.disabledFlips = [];
+      }
+      get textContent() { return this._text != null ? this._text : this.children.map((c) => c.textContent).join(''); }
+      set textContent(v) { this._text = String(v); this.children.length = 0; }
+      get className() { return this.attrs.class || ''; }
+      set className(v) { this.attrs.class = v; }
+      get classList() {
+        if (!this._classList) {
+          const el = this;
+          const read = () => new Set(String(el.attrs.class || '').split(' ').filter(Boolean));
+          const write = (set) => { el.attrs.class = [...set].join(' '); };
+          this._classList = {
+            toggle(c, on) { const s = read(); if (on === undefined) on = !s.has(c); if (on) s.add(c); else s.delete(c); write(s); },
+            add(...cs) { const s = read(); for (const c of cs) s.add(c); write(s); },
+            remove(...cs) { const s = read(); for (const c of cs) s.delete(c); write(s); },
+            contains(c) { return read().has(c); },
+          };
+        }
+        return this._classList;
+      }
+      get disabled() { return this._disabled; }
+      set disabled(v) { this._disabled = v === true; this.disabledFlips.push(this._disabled); }
+      get value() { return this.attrs.value || ''; }
+      set value(v) { this.attrs.value = String(v); }
+      get firstChild() { return this.children[0]; }
+      get open() { return this.attrs.open !== undefined; }
+      set open(v) { if (v) this.attrs.open = ''; else delete this.attrs.open; }
+      get title() { return this.attrs.title || ''; }
+      set title(v) { this.attrs.title = v; }
+      setAttribute(k, v) { this.attrs[k] = String(v); }
+      getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+      removeAttribute(k) { delete this.attrs[k]; }
+      append(...kids) { for (const k of kids) if (k != null && k !== false) this.children.push(k); }
+      addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+      fire(type, ev) { for (const fn of this.listeners[type] || []) fn(ev || { preventDefault() {} }); }
+      querySelector() { return new StubEl347('span'); }
+      querySelectorAll() { return []; }
+      focus() {}
+      remove() {}
+    }
+    const ids347 = new Map();
+    const document347 = {
+      documentElement: new StubEl347('html'),
+      body: new StubEl347('body'),
+      createElement: (tag) => new StubEl347(tag),
+      createTextNode: (t) => new StubText347(String(t)),
+      createDocumentFragment: () => new StubEl347('#fragment'),
+      getElementById: (id) => {
+        if (!ids347.has(id)) ids347.set(id, new StubEl347('div'));
+        return ids347.get(id);
+      },
+    };
+    const sha347 = 'd'.repeat(64);
+    const now347 = new Date().toISOString();
+    const state347 = {
+      source: { kind: 'repo', name: 'demo/data', ref: 'main', importedSha: sha347, importedAt: now347 },
+      updates: { updates: [], checkedAt: now347 },
+      inventory: {
+        rules: [], warnings: [],
+        user: { configFiles: [], others: [], extensions: [],
+          skills: [
+            { path: 'user/omp/agent/skills/shared/SKILL.md', name: 'shared', description: 'Installs everywhere.', origin: 'skills', bundles: ['core'], shelf: false },
+            { path: 'user/agents/skills/shared/SKILL.md', name: 'shared', description: 'Shared again from the agents root.', origin: 'agents-skills', bundles: ['core'], shelf: false },
+            { path: 'user/omp/agent/skills/bundled/SKILL.md', name: 'bundled', description: 'Bundle-only skill.', origin: 'skills', bundles: [], shelf: false },
+          ],
+          plugins: [],
+        },
+        bundles: [{ name: 'core', files: ['skills.txt'], skills: ['shared'], plugins: [], items: { apt: [], tools: [], env: [], requirements: [] } }],
+        projects: { contextFiles: [], named: [] },
+      },
+    };
+    const files347 = [{ path: 'bundles/core/skills.txt', bytes: 8 }];
+    const fetch347 = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/state')) return { ok: true, status: 200, json: async () => state347 };
+      if (u.includes('/api/files')) return { ok: true, status: 200, json: async () => ({ files: files347 }) };
+      if (u.includes('/api/file?path=')) {
+        const p = decodeURIComponent(u.split('path=')[1]);
+        return p === 'bundles/core/skills.txt'
+          ? { ok: true, status: 200, json: async () => ({ hash: 'e'.repeat(64), content: 'shared\n', binary: false, bytes: 8 }) }
+          : { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+      }
+      return { ok: true, status: 200, json: async () => null };
+    };
+    try {
+      const setGlobal347 = (name, value) => {
+        try { globalThis[name] = value; } catch { Object.defineProperty(globalThis, name, { value, configurable: true, writable: true }); }
+      };
+      for (const [k, v] of Object.entries({
+        document: document347,
+        window: { addEventListener() {} },
+        Node: StubNode347,
+        navigator: {},
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+        localStorage: { getItem: () => null, setItem() {} },
+        location: { hash: '#/file/bundles/core/skills.txt' },
+        setInterval: () => 0,
+        fetch: fetch347,
+        requestAnimationFrame: (fn) => setTimeout(() => fn(0), 0),
+      })) setGlobal347(k, v);
+      await import('./web/app.js?alat347check');
+      const galley347 = document347.getElementById('galley');
+      const flat347 = (el, out = []) => { out.push(el); for (const c of el.children || []) flat347(c, out); return out; };
+      const settle347 = async (cond) => {
+        for (let i = 0; i < 500 && !cond(); i++) await new Promise((r) => setTimeout(r, 10));
+        return cond();
+      };
+      const press347 = () => flat347(galley347).find((e) => e.attrs && e.attrs['aria-label'] === 'Commit');
+      assert.ok(await settle347(() => press347()), 'the file editor mounted over /api/file');
+      const commit347 = flat347(press347()).find((e) => e.tag === 'button' && e.textContent === 'Commit and push');
+      assert.ok(commit347, 'the commit bar carries Commit and push');
+      const tree347 = document347.getElementById('tree');
+      const anchor347 = flat347(tree347).find((e) => e.tag === 'a' && e.attrs['aria-current'] === 'page');
+      assert.ok(anchor347 && anchor347.attrs.title === 'bundles/core/skills.txt', 'the index marks the open file');
+      tree347.querySelector = () => anchor347;
+
+      const tabs347 = flat347(galley347).find((e) => e.attrs && e.attrs['aria-label'] === 'View');
+      const tList347 = tabs347.children.find((e) => e.textContent === 'Checklist');
+      tList347.fire('click');
+      const pane347 = flat347(galley347).find((e) => e.attrs && String(e.attrs.class || '').split(' ').includes('checklist-pane'));
+      const rows347 = flat347(pane347).filter((e) => e.tag === 'label');
+      assert.equal(rows347.length, 2, 'one row per name: the duplicated basename collapses to one row');
+      const sharedRows347 = rows347.filter((l) => l.children[1] && l.children[1].textContent === 'shared');
+      assert.equal(sharedRows347.length, 1, 'the shared name has exactly one row');
+      const sharedCb347 = sharedRows347[0].children[0];
+      assert.ok(sharedCb347.attrs.checked !== undefined, 'the shared row starts ticked, the draft names it');
+      const count347 = flat347(galley347).find((e) => e.attrs && e.attrs.class === 'note');
+      assert.ok(count347.textContent.startsWith('1 of 2'), 'the count line counts the duplicated name once');
+      const bundled347 = rows347.find((l) => l.children[1] && l.children[1].textContent === 'bundled');
+      const cb347 = bundled347.children[0];
+      cb347.checked = true;
+      cb347.fire('change');
+      assert.ok(await settle347(() => commit347.disabled === false), 'the tick unlocks Commit and push');
+      assert.ok(count347.textContent.startsWith('2 of 2'), 'the count line counts the ticked name once');
+    } finally {
+      for (const [g, d] of Object.entries(saved347)) {
+        if (d) Object.defineProperty(globalThis, g, d);
+        else delete globalThis[g];
+      }
     }
   }
 
