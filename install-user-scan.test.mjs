@@ -890,6 +890,31 @@ try {
       },
     ]);
 
+    // A snapshot entry under user/ottr would install over ~/.ottr, ottr's own state
+    // (ALAT-396, security audit run-1): a skill folder there, like
+    // user/ottr/project-skills/p/x/, is no skill root (collectSkillDirs never collects it),
+    // so no origin, structure, or scan gate ever judges it, and the generic snapshot walk
+    // installs its bytes. The installer plans ~/.ottr's own content itself: bundles mode
+    // derives the per-project skill rels from the snapshot's own skill roots, and the
+    // worker lists come from the data repo's workers/ root, so a snapshot never needs
+    // user/ottr. Every run with the entry refuses before any scan or write, in any case
+    // variant of the name.
+    const ottrPlant = (t, variant) => {
+      t.put(t.data, `user/${variant}/project-skills/p/evil-x/SKILL.md`, skillMd('evil-x'));
+      t.put(t.reports, 'evil-x.json', report([HIGH('SC7')]));
+    };
+    waves.push(['lower', 'upper', 'mixed'].map(variant => async () => {
+      const name = { lower: 'ottr', upper: 'OTTR', mixed: 'Ottr' }[variant];
+      const t = fixture(`ottr-plant-${variant}`, ['control']);
+      ottrPlant(t, name);
+      const r = await runInstall(t);
+      assert.equal(r.status, 1, r.out + r.err);
+      assert.ok(r.err.includes(`refusing: user/${name} would install into ~/.ottr`), r.err);
+      assert.ok(!existsSync(t.calls), 'the refusal comes before any scan');
+      assert.ok(!existsSync(join(t.home, '.ottr')), 'nothing lands in ~/.ottr');
+      assert.ok(!existsSync(join(t.home, '.omp')), 'the refusal is all-or-nothing: no other item installs either');
+    }));
+
     // loadReviews rejects every broken shape with the file path and the rule; a missing
     // file holds no entries and an unreadable one names the errno. Each probe asserts the
     // exact text, so a dropped check or a rewritten message fails the run.

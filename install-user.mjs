@@ -6,7 +6,8 @@
 // turn reads; see specs/agent-layer-switch.md for the layout, link set, and cleanup rules.
 //   data dir: --data <dir>, else --repo (shallow clone), else $ALATE_DATA, else ../agent-data beside this checkout
 // Paths mirror the home directory minus the leading dot (user/omp/agent/config.yml -> ~/.omp/agent/config.yml).
-// A snapshot entry user/alate (any case) refuses the run: it would land in ~/.alate, alate's own state.
+// A snapshot entry user/alate or user/ottr (any case) refuses the run: it would land in
+// ~/.alate or ~/.ottr, alate's or ottr's own state.
 // On a live machine omp's own state is the source of truth, so an existing file that differs is refused,
 // never overwritten, unless it still holds what alate last installed there (~/.alate/installed.json
 // records it): nobody changed it since, so the newer snapshot replaces it. --force overrides for a
@@ -1353,10 +1354,20 @@ try {
   assertSourceInside(data.dir, userRoot);
   // ~/.alate holds alate's own state (installed.json, the scan pass cache, layers). A
   // snapshot entry user/alate would map onto it and plant scan verdicts or install records,
-  // so it refuses the run before any scan or write. The match ignores case: a
-  // case-insensitive file system maps user/Alate onto the same dir.
-  const reserved = readdirSync(userRoot).find(name => name.toLowerCase() === 'alate');
-  if (reserved !== undefined) throw new Error(`refusing: user/${reserved} would install into ~/.alate, alate's own state dir; remove it from the snapshot`);
+  // so it refuses the run before any scan or write. ~/.ottr holds ottr's own state, which
+  // the installer plans itself: bundles mode derives the per-project skill rels
+  // (ottr/project-skills/<project>/<name>/) from the snapshot's own skill roots, and the
+  // worker lists come from the data repo's workers/ root, so a snapshot never needs
+  // user/ottr. A snapshot entry user/ottr is redundant and, for a folder no skill root
+  // covers such as user/ottr/project-skills/p/x/, installs past the origin, structure, and
+  // scan gates (ALAT-396), so it refuses the run before any scan or write too. The match
+  // ignores case: a case-insensitive file system maps user/Alate and user/Ottr onto the
+  // same dirs.
+  const reserved = readdirSync(userRoot).find(name => name.toLowerCase() === 'alate' || name.toLowerCase() === 'ottr');
+  if (reserved !== undefined) {
+    const state = reserved.toLowerCase() === 'alate' ? "~/.alate, alate's own state dir" : "~/.ottr, ottr's own state dir";
+    throw new Error(`refusing: user/${reserved} would install into ${state}; remove it from the snapshot`);
+  }
   // The review entries for baseline acceptances above MEDIUM (specs/skillspector-reviewed-
   // acceptances.md) load before any write or layer creation, in both modes: an invalid file
   // refuses the whole run, naming the file, and a missing one holds no entries.
