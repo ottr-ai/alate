@@ -981,9 +981,11 @@ async function fileView(path) {
     } catch (e) {
       if (parseRoute().path !== path) return;
       galley.textContent = '';
-      galley.append(h('article', { class: 'sheet' }, h('header', { class: 'sheet-head' }, h('h1', { text: path }),
+      const head = h('header', { class: 'sheet-head' }, h('h1', { text: path }),
         h('p', { class: 'lede alert', text: e.status === 404 ? 'This file is not in the imported snapshot. It may be deleted, or the index is out of date.' : e.message }),
-        h('p', null, h('a', { href: '#/', text: 'Back to the overview' })))));
+        h('p', null, h('a', { href: '#/', text: 'Back to the overview' })));
+      galley.append(h('article', { class: 'sheet' }, head));
+      showFlash(head);
       return;
     }
     if (parseRoute().path !== path) return; // the visitor moved on while it loaded
@@ -1021,6 +1023,7 @@ function mountEditor(path, d) {
   if (d.binary) {
     galley.append(head, h('div', { class: 'binary' },
       h('p', { text: 'This is a binary file (' + bytes(d.bytes) + '). alate can delete it, but it cannot edit it as text.' })));
+    showFlash(head.querySelector('.sheet-head'));
     if (deleteBtn) deleteBtn.addEventListener('click', () => deleteFile(path, d, deleteBtn, galley.querySelector('.binary')));
     if (deleteEntryBtn) deleteEntryBtn.addEventListener('click', () => deleteEntry(ent, deleteEntryBtn, galley.querySelector('.binary')));
     return;
@@ -1247,12 +1250,13 @@ let flash = null; // one-shot status line after a navigation
 
 // Shows the pending flash on the view that is current now: every view but the file view
 // carries it in the sheet head here, and a file view mounts it into its press bar when
-// the editor mounts (mountEditor). A direct render() never runs the hashchange handler,
-// so every flash set around one must call this, or the note lingers for a later,
-// unrelated view.
-function showFlash() {
-  if (!flash || parseRoute().view === 'file') return;
-  $('galley').querySelector('.sheet-head')?.append(h('p', { class: 'lede', role: 'status', text: flash }));
+// the editor mounts (mountEditor); the binary and failed-load file views have no press
+// bar, so they pass their own sheet head. A direct render() never runs the hashchange
+// handler, so every flash set around one must call this, or the note lingers for a
+// later, unrelated view.
+function showFlash(into) {
+  if (!flash || (!into && parseRoute().view === 'file')) return;
+  (into ?? $('galley').querySelector('.sheet-head'))?.append(h('p', { class: 'lede', role: 'status', text: flash }));
   flash = null;
 }
 
@@ -1373,6 +1377,13 @@ export function galleyInUse() {
 // guard added here covers both. Exported for the server.test.mjs DOM shim.
 export function tickBlocked() {
   return busy || document.hidden || !state || !state.source || !!$('tree').querySelector('.tree-new');
+}
+
+// The note the last write parked, or null once a view consumed it: the binary and
+// failed-load file views spend it in their sheet heads, so it never lingers for a
+// later, unrelated view. Exported for the server.test.mjs DOM shim.
+export function flashPending() {
+  return flash;
 }
 
 // Poll so server-side imports and update checks show up. Never repaint a view with input

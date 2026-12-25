@@ -11375,6 +11375,67 @@ exit 0
       const press8 = flat180(galley180).find((e) => e.attrs && e.attrs.class === 'press');
       const status8 = flat180(press8).find((e) => e.attrs && String(e.attrs.class || '').startsWith('status'));
       assert.equal(status8.textContent, 'Pushed ddddddd. agent-data has the change.');
+
+      // 9. A binary file view has no press bar: the pushed note rides the binary view's
+      // sheet head and flash is spent, so no stale note waits for a later, unrelated
+      // view (ALAT-393).
+      location.hash = '#/file/bundles/core/apt.txt';
+      fileGet180 = { path: 'bundles/core/apt.txt', content: '', hash: 'a'.repeat(64), binary: true, bytes: 40 };
+      const beforeFile9 = galley180.children[0];
+      const app393 = await import('./web/app.js?alat393binary');
+      assert.ok(await settle180(() => {
+        const s = galley180.children[0];
+        return s && s !== beforeFile9 && flat180(galley180).some((e) => e.attrs && String(e.attrs.class || '').split(' ').includes('binary'));
+      }), 'the binary file view rendered its binary pane');
+      const addBundle9 = flat180(tree180).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'New bundle');
+      assert.ok(addBundle9, 'the bundles folder carries the + create control on the binary file view');
+      addBundle9.fire('click');
+      const form9 = spawned180.filter((e) => e.tag === 'form' && e.attrs.class === 'tree-new').pop();
+      const input9 = form9.children.find((c) => c.tag === 'input' && c.attrs['aria-label'] === 'New bundle name');
+      input9.value = 'binview';
+      assert.deepEqual(await doAction180(() => form9.fire('submit', { preventDefault() {} })), { action: 'create', name: 'binview' });
+      const head9 = flat180(galley180).find((e) => e.attrs && String(e.attrs.class || '').split(' ').includes('sheet-head'));
+      const note9 = head9 && flat180(head9).find((e) => e.attrs && e.attrs.role === 'status');
+      assert.ok(note9 && note9.attrs.class === 'lede'
+        && note9.textContent === 'Pushed ddddddd. agent-data has the change.',
+        "the pushed note shows in the binary view's sheet head");
+      assert.equal(app393.flashPending(), null, 'the binary view spent the note; flash holds nothing for a later view');
+
+      // 10. A file view whose load failed has no press bar either: the note rides the
+      // error sheet head and flash is spent (ALAT-393). The stub answers 404 for every
+      // GET /api/file, so the boot fails the load and the action's re-render fails it again.
+      const failFile10 = async (url, opts = {}) => {
+        const u = String(url);
+        if (String(opts.method || 'GET').toUpperCase() === 'GET' && u.includes('/api/file?')) {
+          return { ok: false, status: 404, json: async () => ({ error: 'no such file' }) };
+        }
+        return fetch180(url, opts);
+      };
+      globalThis.fetch = failFile10;
+      location.hash = '#/file/projects/projects.json';
+      const beforeFile10 = galley180.children[0];
+      const app10 = await import('./web/app.js?alat393error');
+      assert.ok(await settle180(() => {
+        const s = galley180.children[0];
+        return s && s !== beforeFile10 && flat180(s).some((e) => e.attrs
+          && e.attrs.class === 'lede alert' && String(e.textContent).startsWith('This file is not in the imported snapshot'));
+      }), 'the failed file view rendered its error sheet');
+      const addBundle10 = flat180(tree180).find((e) => e.tag === 'button' && e.attrs['aria-label'] === 'New bundle');
+      assert.ok(addBundle10, 'the bundles folder carries the + create control on the failed file view');
+      addBundle10.fire('click');
+      const form10 = spawned180.filter((e) => e.tag === 'form' && e.attrs.class === 'tree-new').pop();
+      const input10 = form10.children.find((c) => c.tag === 'input' && c.attrs['aria-label'] === 'New bundle name');
+      input10.value = 'errview';
+      assert.deepEqual(await doAction180(() => form10.fire('submit', { preventDefault() {} })), { action: 'create', name: 'errview' });
+      assert.ok(await settle180(() => {
+        const head = flat180(galley180).find((e) => e.attrs && String(e.attrs.class || '').split(' ').includes('sheet-head'));
+        const note = head && flat180(head).find((e) => e.attrs && e.attrs.role === 'status');
+        return note && note.textContent === 'Pushed ddddddd. agent-data has the change.';
+      }), "the pushed note shows in the failed view's sheet head");
+      const head10 = flat180(galley180).find((e) => e.attrs && String(e.attrs.class || '').split(' ').includes('sheet-head'));
+      const note10 = head10 && flat180(head10).find((e) => e.attrs && e.attrs.role === 'status');
+      assert.ok(note10 && note10.attrs.class === 'lede', 'the failed view carries the note as its one-shot status');
+      assert.equal(app10.flashPending(), null, 'the failed view spent the note; flash holds nothing for a later view');
     } finally {
       for (const [g, d] of Object.entries(saved180)) {
         if (d) Object.defineProperty(globalThis, g, d);
