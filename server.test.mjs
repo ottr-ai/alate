@@ -6377,6 +6377,70 @@ exec /usr/bin/git "\$@"
   assert.equal(turnCommitCount(), turnCommitsAfter, 'the second click makes no commit');
   assert.equal(turnDisk('bundles/core/skills.txt'), '# skills of bundle core\n# one name per line; # comments and blank lines are ignored\nalpha\npi-skill\nzeta\n');
 
+  // A per-project skill name that two snapshot skill directories share (ALAT-323): the
+  // install's resolveBundlePlan refuses the whole run, so the scan warns with the same
+  // refusal text naming both directories, and the effective list still shows the name.
+  // Path sources, one per carrier class: a bundle list, the project's own worker list,
+  // and the core exemption (a core-named name installs into the home roots and never
+  // refuses).
+  const dupSeed = join(tmp, 'dup-seed');
+  mkdirSync(join(dupSeed, 'user', 'omp', 'agent', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(dupSeed, 'user', 'omp', 'agent', 'skills', 'dup', 'SKILL.md'), fm('dup skill one'));
+  mkdirSync(join(dupSeed, 'user', 'agents', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(dupSeed, 'user', 'agents', 'skills', 'dup', 'SKILL.md'), fm('dup skill two'));
+  mkdirSync(join(dupSeed, 'bundles', 'dupb'), { recursive: true });
+  writeFileSync(join(dupSeed, 'bundles', 'dupb', 'skills.txt'), `${skillsHeader('dupb')}dup\n`);
+  mkdirSync(join(dupSeed, 'projects', 'alpha'), { recursive: true });
+  writeFileSync(join(dupSeed, 'projects', 'projects.json'), `${JSON.stringify({ contextFiles: [], projects: { alpha: { extras: [], bundles: ['dupb'] } } }, null, 2)}\n`);
+  r = await postImport(JSON.stringify({ source: dupSeed }));
+  assert.equal(r.status, 200, JSON.stringify(await r.json()));
+  r = await get('/api/state');
+  assert.equal(r.status, 200);
+  body = await r.json();
+  assert.ok(body.inventory.user.skills.some(s => s.name === 'dup' && s.origin === 'skills')
+    && body.inventory.user.skills.some(s => s.name === 'dup' && s.origin === 'agents-skills'), 'both dup directories are inventoried');
+  assert.ok(body.inventory.projects.named[0].effective.skills.some(e => e.item === 'dup' && e.source === 'dupb'), 'the shared name stays a normal effective item');
+  assert.deepEqual(body.inventory.warnings, [
+    'bundles/dupb/skills.txt: skill "dup" matches more than one snapshot skill directory (user/agents/skills/dup, user/omp/agent/skills/dup); the per-project folder of project "alpha" would hold one merged copy of both, so the run refuses',
+  ]);
+
+  const dupOwnSeed = join(tmp, 'dup-own-seed');
+  mkdirSync(join(dupOwnSeed, 'user', 'omp', 'agent', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(dupOwnSeed, 'user', 'omp', 'agent', 'skills', 'dup', 'SKILL.md'), fm('dup skill one'));
+  mkdirSync(join(dupOwnSeed, 'user', 'agents', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(dupOwnSeed, 'user', 'agents', 'skills', 'dup', 'SKILL.md'), fm('dup skill two'));
+  mkdirSync(join(dupOwnSeed, 'bundles'), { recursive: true });
+  mkdirSync(join(dupOwnSeed, 'workers', 'alpha'), { recursive: true });
+  writeFileSync(join(dupOwnSeed, 'workers', 'alpha', 'skills.txt'), 'dup\n');
+  mkdirSync(join(dupOwnSeed, 'projects', 'alpha'), { recursive: true });
+  writeFileSync(join(dupOwnSeed, 'projects', 'projects.json'), `${JSON.stringify({ contextFiles: [], projects: { alpha: { extras: [], bundles: [] } } }, null, 2)}\n`);
+  r = await postImport(JSON.stringify({ source: dupOwnSeed }));
+  assert.equal(r.status, 200, JSON.stringify(await r.json()));
+  r = await get('/api/state');
+  assert.equal(r.status, 200);
+  body = await r.json();
+  assert.ok(body.inventory.projects.named[0].effective.skills.some(e => e.item === 'dup' && e.source === 'workers/alpha'), 'the own worker list carries the shared name');
+  assert.deepEqual(body.inventory.warnings, [
+    'workers/alpha/skills.txt: skill "dup" matches more than one snapshot skill directory (user/agents/skills/dup, user/omp/agent/skills/dup); the per-project folder of project "alpha" would hold one merged copy of both, so the run refuses',
+  ]);
+
+  const dupCoreSeed = join(tmp, 'dup-core-seed');
+  mkdirSync(join(dupCoreSeed, 'user', 'omp', 'agent', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(dupCoreSeed, 'user', 'omp', 'agent', 'skills', 'dup', 'SKILL.md'), fm('dup skill one'));
+  mkdirSync(join(dupCoreSeed, 'user', 'agents', 'skills', 'dup'), { recursive: true });
+  writeFileSync(join(dupCoreSeed, 'user', 'agents', 'skills', 'dup', 'SKILL.md'), fm('dup skill two'));
+  mkdirSync(join(dupCoreSeed, 'bundles', 'core'), { recursive: true });
+  writeFileSync(join(dupCoreSeed, 'bundles', 'core', 'skills.txt'), `${skillsHeader('core')}dup\n`);
+  mkdirSync(join(dupCoreSeed, 'projects', 'alpha'), { recursive: true });
+  writeFileSync(join(dupCoreSeed, 'projects', 'projects.json'), `${JSON.stringify({ contextFiles: [], projects: { alpha: { extras: [], bundles: [] } } }, null, 2)}\n`);
+  r = await postImport(JSON.stringify({ source: dupCoreSeed }));
+  assert.equal(r.status, 200, JSON.stringify(await r.json()));
+  r = await get('/api/state');
+  assert.equal(r.status, 200);
+  body = await r.json();
+  assert.ok(body.inventory.projects.named[0].effective.skills.some(e => e.item === 'dup' && e.source === 'core'), 'core carries the shared name');
+  assert.deepEqual(body.inventory.warnings, [], 'a core-named name installs into the home roots and never refuses');
+
   // u. turn-on never writes a name the install refuses (ALAT-262). The known plugin set
   // holds the omp installed-plugin form name@marketplace (the installed_plugins.json
   // keys), so the turn-on lists it and the install must accept it; a skill folder name

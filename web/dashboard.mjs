@@ -120,6 +120,10 @@ function scanInventory(dir, liveRoot = null) {
   // the install, so it is warned here and left out.
   /** @type {SkillInfo[]} */
   const skills = [];
+  // Basename -> the snapshot rels of every skill directory of that name (ALAT-323):
+  // the install's resolveBundlePlan refuses a per-project skill name that two or more
+  // directories share, and projectEffective warns with the same refusal text.
+  const skillNameDirs = new Map();
   let userFiles = 0;
   const userRoot = join(dir, 'user');
   let walkUser = existsSync(userRoot);
@@ -148,13 +152,17 @@ function scanInventory(dir, liveRoot = null) {
       assertSourceInside(dir, skillDir);
       const rel = `user/${relative(userRoot, skillDir).split(sep).join('/')}`;
       const segs = rel.split('/');
+      const name = segs[segs.length - 1];
+      const sameName = skillNameDirs.get(name);
+      if (sameName) sameName.push(rel);
+      else skillNameDirs.set(name, [rel]);
       const root = segs[segs.length - 2];
       const parent = segs.slice(1, -2).join('/');
       const origin = parent === 'omp/agent' ? root
         : parent === SNAP_AGENTS_DIR && root === 'skills' ? 'agents-skills'
         : parent === '' ? root : `${parent}/${root}`;
       const skillMd = join(skillDir, 'SKILL.md');
-      skills.push({ name: segs[segs.length - 1], origin, path: `${rel}/SKILL.md`, description: existsSync(skillMd) ? mdDescription(skillMd) : '', bundles: [], shelf: false });
+      skills.push({ name, origin, path: `${rel}/SKILL.md`, description: existsSync(skillMd) ? mdDescription(skillMd) : '', bundles: [], shelf: false });
     }
     for (const alias of rootAliases) {
       const info = skillRootAlias(basename(alias));
@@ -408,8 +416,22 @@ function scanInventory(dir, liveRoot = null) {
       try { toolParts.push([`workers/${projectName}`, mergeToolsSources([[`workers/${projectName}/tools.json`, ownTools]]).map(r => r.item)]); }
       catch (err) { warnings.push(/** @type {Error} */ (err).message); }
     }
+    const mergedSkills = mergeNamedSources(skillParts);
+    // The install's resolveBundlePlan refuses a per-project skill name that two or
+    // more snapshot skill directories share (ALAT-323): the dashboard carries the same
+    // refusal as a warning, so the board shows what the next provision refuses. A name
+    // core names installs into the home roots at its own paths, so it never refuses.
+    for (const row of mergedSkills) {
+      if (row.source === 'core') continue;
+      const dirs = skillNameDirs.get(row.item);
+      if (!dirs || dirs.length < 2) continue;
+      const carriers = skillParts
+        .filter(([, names]) => names.includes(row.item))
+        .map(([label]) => label.startsWith('workers/') ? `${label}/skills.txt` : `bundles/${label}/skills.txt`);
+      warnings.push(`${carriers.join(', ')}: skill "${row.item}" matches more than one snapshot skill directory (${[...dirs].sort().join(', ')}); the per-project folder of project "${projectName}" would hold one merged copy of both, so the run refuses`);
+    }
     return {
-      skills: mergeNamedSources(skillParts),
+      skills: mergedSkills,
       plugins: mergeNamedSources(pluginParts),
       apt: mergeLineSources(lineParts('apt.txt'), {}),
       env: mergeLineSources(lineParts('env.txt'), { lastWins: true }),

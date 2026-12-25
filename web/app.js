@@ -1101,8 +1101,15 @@ function mountEditor(path, d) {
       const nameRe = kind === 'plugin' ? PLUGIN_NAME : SKILL_NAME;
       // A snapshot folder whose name the install refuses (My_Skill) gets no checkbox: a
       // tick would write a line the install refuses. A listed line of it shows as a
-      // refused row, and the count stays against the tickable names only.
-      const known = arrayOf(state.inventory?.user?.[listKind]).map((s) => ({ name: String(s.name ?? ''), desc: s.description || s.version || '' })).filter((s) => s.name && nameRe.test(s.name));
+      // refused row, and the count stays against the tickable names only. One row per
+      // name: the snapshot can hold two skill directories of one basename (ALAT-323),
+      // and two rows would toggle the same list line without repainting each other
+      // and would count the name twice.
+      const known = [];
+      for (const s of arrayOf(state.inventory?.user?.[listKind])) {
+        const name = String(s.name ?? '');
+        if (name && nameRe.test(name) && !known.some(k => k.name === name)) known.push({ name, desc: s.description || s.version || '' });
+      }
       const rows = checklistRows(d.text, kind, known.map((k) => k.name));
       const setCount = () => { const now = checklistRows(d.text, kind, known.map((k) => k.name)); const offered = [...known.map((k) => k.name), ...now.extra]; count.textContent = offered.filter((n) => now.names.has(n)).length + ' of ' + offered.length + ' ' + listKind + ' in this bundle.' + (now.refused.length ? ' The install refuses ' + (now.refused.length === 1 ? '1 line' : now.refused.length + ' lines') + ' of this list.' : '') + ' Each change shows as a proof mark on the Text tab. Commit below.'; };
       list.textContent = '';
