@@ -5191,9 +5191,15 @@ exec /usr/bin/git "\$@"
 
       // The auto-update re-import of that source sends no token either.
       mark = spawns().length;
+      const movedSha = git(['-C', join(bindGh, 'demo', 'other'), 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
       await bindSend('POST', '/api/settings', { autoUpdate: true }, true);
       await waitFor(() => authsOf(mark, 'clone', 'demo/other').length > 0, 10_000);
       await bindSend('POST', '/api/settings', { autoUpdate: false }, true);
+      // The clone spawn sits inside the still-running re-import op: while it runs,
+      // updateCheck defers and a check would answer from the stale single-flight pass
+      // with no requests. Wait for the op to settle: selectSource stores the fresh head
+      // only after the worker op returned.
+      await waitFor(async () => JSON.parse(await (await fetch(new URL('/api/state', bindBase))).text()).source?.importedSha === movedSha, 15_000);
       assert.ok(authsOf(mark, 'clone', 'demo/other').every(auth => auth === ''), 'the auto-update re-import of another repo sends no token');
       assert.equal(tokenRepo(), 'github.com/demo/data', 'the auto-update re-import does not change the configured repo');
 
