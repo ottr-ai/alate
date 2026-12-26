@@ -473,8 +473,26 @@ async function runBundleAction(body, btn, status) {
       } else {
         flash = e.message;
         flashAlert = true;
-        if (parseRoute().view === 'file') render(); // the remount carries the flash into the press bar
-        showFlash();
+        const route = parseRoute();
+        if (route.view !== 'file') {
+          showFlash(); // the sheet head of the view the visitor is on now
+        } else if (editor && editor.path === route.path) {
+          // The editor for this path is mounted: the error goes beside its controls. A
+          // render here would rebuild the editor and drop the visitor's typed commit
+          // message, the caret and the scroll position, for a failure that changed no
+          // state.
+          editor.status.className = 'status alert';
+          editor.status.textContent = e.message;
+          flash = null;
+          flashAlert = false;
+        } else {
+          // A mounted binary view or the file view's error sheet takes the note in its
+          // sheet head in place; a load that still runs takes it at its mount. A render
+          // here would start a SECOND load that races the first: whichever load mounts
+          // last would rebuild the view without the note, and the failure would vanish
+          // again.
+          flashInto($('galley').querySelector('.sheet-head'));
+        }
       }
     }
     if (btn) btn.disabled = false;
@@ -1004,12 +1022,13 @@ async function fileView(path) {
       drafts.set(path, d);
     } catch (e) {
       if (parseRoute().path !== path) return;
-      galley.textContent = '';
       const head = h('header', { class: 'sheet-head' }, h('h1', { text: path }),
         h('p', { class: 'lede alert', text: e.status === 404 ? 'This file is not in the imported snapshot. It may be deleted, or the index is out of date.' : e.message }),
         h('p', null, h('a', { href: '#/', text: 'Back to the overview' })));
+      galley.textContent = '';
       galley.append(h('article', { class: 'sheet' }, head));
-      showFlash(head);
+      // The error sheet consumes a pending note too, or it would linger for a later view.
+      flashInto(head);
       return;
     }
     if (parseRoute().path !== path) return; // the visitor moved on while it loaded
@@ -1037,11 +1056,11 @@ function mountEditor(path, d) {
   // A file inside a skill or project folder also offers the delete of the whole folder.
   const ent = d.isNew ? null : entryOf(path);
   const deleteEntryBtn = ent ? h('button', { type: 'button', class: 'btn danger', text: 'Delete ' + ent.kind }) : null;
-  const head = h('header', { class: 'file-head' },
-    h('div', { class: 'title sheet-head' },
+  const headTitle = h('div', { class: 'title sheet-head' },
       h('h1', { text: name }),
       h('p', { class: 'meta', text: [group.name, dir, d.isNew ? 'new file' : bytes(d.bytes)].join(' · ') }),
-      describe(path) ? h('p', { class: 'lede clamp', text: describe(path) }) : null),
+      describe(path) ? h('p', { class: 'lede clamp', text: describe(path) }) : null);
+  const head = h('header', { class: 'file-head' }, headTitle,
     h('div', { class: 'actions' }, deleteEntryBtn, deleteBtn));
 
   if (d.binary) {
@@ -1050,6 +1069,9 @@ function mountEditor(path, d) {
     showFlash(head.querySelector('.sheet-head'));
     if (deleteBtn) deleteBtn.addEventListener('click', () => deleteFile(path, d, deleteBtn, galley.querySelector('.binary')));
     if (deleteEntryBtn) deleteEntryBtn.addEventListener('click', () => deleteEntry(ent, deleteEntryBtn, galley.querySelector('.binary')));
+    // The binary view carries no press bar, but it must not swallow a pending note: the
+    // flash lands in its sheet head here, or it would linger for a later, unrelated view.
+    flashInto(headTitle);
     return;
   }
 
@@ -1281,10 +1303,21 @@ let flashAlert = false; // the pending flash is an error: its carriers style it 
 // bar, so they pass their own sheet head. A direct render() never runs the hashchange
 // handler, so every flash set around one must call this, or the note lingers for a
 // later, unrelated view. An error flash announces itself with the alert class and role,
-// where the success note rides the plain lede status line.
+// where the success note rides the plain lede status line (flashInto).
 function showFlash(into) {
   if (!flash || (!into && parseRoute().view === 'file')) return;
-  (into ?? $('galley').querySelector('.sheet-head'))?.append(h('p', { class: flashAlert ? 'lede alert' : 'lede', role: flashAlert ? 'alert' : 'status', text: flash }));
+  flashInto(into ?? $('galley').querySelector('.sheet-head'));
+}
+
+// Writes the pending flash into a sheet head and clears it. The one-shot flash has one
+// consumer per landing place: showFlash for the non-file views, the editor's press bar
+// and the binary view's head in mountEditor, the error sheet's head in fileView, and the
+// failure catch's in-place write for a view that already mounted. An error flash
+// announces itself with the alert class and role, where the success note rides the plain
+// lede status line.
+function flashInto(head) {
+  if (!head || !flash) return;
+  head.append(h('p', { class: flashAlert ? 'lede alert' : 'lede', role: flashAlert ? 'alert' : 'status', text: flash }));
   flash = null;
   flashAlert = false;
 }

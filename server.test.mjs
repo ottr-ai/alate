@@ -12057,7 +12057,8 @@ exit 0
   // window stub records its listeners, so the test moves the visitor by setting
   // location.hash and firing the real hashchange handler (render() rebuilds the galley and
   // detaches the captured status line, which the isConnected walk reports), and the fetch
-  // stub can park the POST, so the failure always lands after the move.
+  // stub can park the POST and the file GET, so the failure lands after the move, while a
+  // file view still loads, or on a view that already mounted.
   {
     const ids183 = new Map();
     const globals183 = ['document', 'window', 'Node', 'navigator', 'matchMedia', 'localStorage', 'location', 'setInterval', 'fetch'];
@@ -12214,17 +12215,24 @@ exit 0
       { path: 'apt.txt', bytes: 40 },
       { path: 'bundles/core/apt.txt', bytes: 24 },
       { path: 'bundles/gamedev-2d/skills.txt', bytes: 32 },
+      { path: 'logo.png', bytes: 9 },
+      { path: 'logo2.png', bytes: 9 },
       { path: 'projects/projects.json', bytes: 512 },
       { path: 'user/omp/agent/managed-skills/mshelf/SKILL.md', bytes: 300 },
     ];
     // failAt183 makes the next POST /api/bundle answer the 400 shape, which api() turns
     // into a thrown Error with .status and the message from data.error. holdPost183 parks
     // the next POST on a promise, so the test can move the visitor mid-commit and release
-    // the failure after the move. fileGet183 answers GET /api/file for the file view.
+    // the failure after the move. fileGet183 answers GET /api/file for the file view, and
+    // holdFile183 parks every file GET on one shared latch (release resolves them in
+    // start order), so a test can land the rejection before the file view's load answers
+    // and then let the loads finish in a deterministic order.
     const posts183 = [];
+    const gets183 = [];
     let failAt183 = null;
     let failMsg183 = '';
     let holdPost183 = null;
+    let holdFile183 = null;
     let fileGet183 = null;
     const fetch183 = async (url, opts = {}) => {
       const u = String(url);
@@ -12238,7 +12246,9 @@ exit 0
         }
         return { ok: true, status: 200, json: async () => ({ ok: true, commit: 'd'.repeat(64), pushed: true, state: state183 }) };
       }
+      if (method === 'GET') gets183.push({ url: u });
       if (method === 'GET' && u.includes('/api/file?') && fileGet183) {
+        if (holdFile183) await holdFile183;
         return { ok: true, status: 200, json: async () => fileGet183 };
       }
       const out = u.includes('/api/state') ? state183 : u.includes('/api/files') ? { files: files183 } : null;
@@ -12353,6 +12363,91 @@ exit 0
         const slot = projects && flat183(projects).find((e) => e.attrs && e.attrs['data-note-slot'] === 'projects');
         return !!slot && slot.attrs.class === 'status alert' && slot.textContent === REFUSAL183;
       }), 'the refusal lands in the Projects note slot of the Overview the visitor returned to');
+
+      // e. The editor for the path is mounted and holds a typed commit message: the
+      // refusal writes into its press bar in place. A render here would rebuild the
+      // editor and drop the message, the caret and the scroll position (input-loss).
+      let release183e = null;
+      holdPost183 = new Promise((r) => { release183e = r; });
+      failAt183 = posts183.length + 1;
+      failMsg183 = REFUSAL183;
+      await pressAssign183();
+      fileGet183 = { path: 'bundles/gamedev-2d/skills.txt', content: 'bundled\nshelfy\n', hash: 'f'.repeat(64), binary: false, bytes: 15 };
+      move183('#/file/bundles/gamedev-2d/skills.txt');
+      assert.ok(await settle183(() => flat183(galley183).some((e) => e.attrs && e.attrs.class === 'press')), 'the editor mounted for the typed message');
+      const msg183e = flat183(galley183).find((e) => e.tag === 'input' && e.attrs.id === 'commit-msg');
+      const status183e = flat183(galley183).find((e) => e.attrs && String(e.attrs.class || '').startsWith('status'));
+      assert.ok(msg183e && status183e, 'the press bar carries its message input and status line');
+      msg183e.value = 'alate: my typed message';
+      release183e();
+      assert.ok(await settle183(() => !!live183('status alert', REFUSAL183)), 'the refusal lands in the mounted press bar');
+      const msgAfter183e = flat183(galley183).find((e) => e.tag === 'input' && e.attrs.id === 'commit-msg');
+      const statusAfter183e = flat183(galley183).find((e) => e.attrs && String(e.attrs.class || '').startsWith('status'));
+      assert.ok(msgAfter183e === msg183e && statusAfter183e === status183e, 'the failure rebuilt no editor part');
+      assert.equal(msgAfter183e.value, 'alate: my typed message', 'the typed commit message survives the refusal');
+
+      // f. The rejection lands while the file view still loads: the flash stays for the
+      // load that already runs, and the catch starts no second load — a second load
+      // would race the first and mount last without the note (error-not-visible).
+      move183('#/');
+      let release183f = null;
+      let release183fFile = null;
+      holdPost183 = new Promise((r) => { release183f = r; });
+      failAt183 = posts183.length + 1;
+      failMsg183 = REFUSAL183;
+      await pressAssign183();
+      fileGet183 = { path: 'bundles/core/apt.txt', content: 'curl\n', hash: 'a'.repeat(64), binary: false, bytes: 5 };
+      holdFile183 = new Promise((r) => { release183fFile = r; });
+      const fileGets183 = () => gets183.filter((g) => g.url.includes('/api/file')).length;
+      const nBefore183f = fileGets183();
+      move183('#/file/bundles/core/apt.txt');
+      assert.ok(await settle183(() => fileGets183() === nBefore183f + 1), 'the file view started its one load');
+      assert.ok(!flat183(galley183).some((e) => e.attrs && e.attrs.class === 'press'), 'the editor has not mounted while the load parks');
+      release183f(); // the rejection lands while the load still parks
+      await new Promise((r) => setTimeout(r, 50)); // let the failure branch run to completion
+      release183fFile(); // the load answers now
+      assert.ok(await settle183(() => !!live183('status alert', REFUSAL183)), 'the refusal shows once the load lands');
+      assert.equal(fileGets183(), nBefore183f + 1, 'the failure branch started no second load');
+
+      // g. A binary file view has no editor: the refusal shows in its sheet head — in
+      // place when the view is already mounted, at its mount when the view still loads
+      // (error-not-visible; every mount path consumes the flash).
+      const binNote183 = () => {
+        const head = flat183(galley183).find((e) => e.attrs && String(e.attrs.class || '').split(' ').includes('sheet-head'));
+        return head && flat183(head).find((e) => e.attrs && e.attrs.class === 'lede alert'
+          && e.attrs.role === 'alert' && e.textContent === REFUSAL183);
+      };
+      // g1. The binary view is already mounted when the refusal lands.
+      move183('#/');
+      let release183g = null;
+      holdPost183 = new Promise((r) => { release183g = r; });
+      failAt183 = posts183.length + 1;
+      failMsg183 = REFUSAL183;
+      await pressAssign183();
+      fileGet183 = { path: 'logo.png', content: '', hash: 'b'.repeat(64), binary: true, bytes: 9 };
+      move183('#/file/logo.png');
+      assert.ok(await settle183(() => flat183(galley183).some((e) => e.attrs && e.attrs.class === 'binary')), 'the binary view mounted');
+      release183g();
+      assert.ok(await settle183(() => !!binNote183()), 'the refusal shows in the binary view sheet head');
+      // g2. The rejection lands while a binary view still loads: its mount takes the note.
+      move183('#/');
+      let release183g2 = null;
+      let release183g2File = null;
+      holdPost183 = new Promise((r) => { release183g2 = r; });
+      failAt183 = posts183.length + 1;
+      failMsg183 = REFUSAL183;
+      await pressAssign183();
+      fileGet183 = { path: 'logo2.png', content: '', hash: 'c'.repeat(64), binary: true, bytes: 9 };
+      holdFile183 = new Promise((r) => { release183g2File = r; });
+      const nBefore183g2 = fileGets183();
+      move183('#/file/logo2.png');
+      assert.ok(await settle183(() => fileGets183() === nBefore183g2 + 1 && !flat183(galley183).some((e) => e.attrs && e.attrs.class === 'binary')),
+        'the binary view still loads when the refusal lands');
+      release183g2();
+      await new Promise((r) => setTimeout(r, 50)); // let the failure branch run to completion
+      release183g2File();
+      assert.ok(await settle183(() => !!binNote183()), 'the refusal shows once the binary view mounts');
+      assert.equal(fileGets183(), nBefore183g2 + 1, 'the failure branch started no second load for the binary view');
     } finally {
       for (const [g, d] of Object.entries(saved183)) {
         if (d) Object.defineProperty(globalThis, g, d);
