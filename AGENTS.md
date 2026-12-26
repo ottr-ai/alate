@@ -187,10 +187,19 @@ Integration keeps linear history; never a merge commit.
    A worktree rebase over the shared main `.git` can print `packed-refs.lock` Permission denied lines and still succeed: judge the rebase by the resulting branch ref and the ahead/behind counts, and leave the main checkout untouched.
 2. Resolve conflicts keeping both intents. If the two intents genuinely cannot
    coexist, stop and ask which wins.
-3. Re-run the full verified chain from Commands on the rebased branch; it must pass.
-4. Report integrated. Do not run git in the main checkout: after you report
+3. Finish all local work before joining the gate-slot queue: fetch origin, rebase onto
+   `origin/main`, resolve conflicts, commit, and run the standalone gates that need no slot
+   (the standalone-gates bullet under "Acceptance decisions", the ALAT-305 lesson). Call
+   `gate_slot` acquire with class `suite` only as the step immediately before the full
+   verified-chain run. While holding the queue head, run nothing but the chain. When acquire
+   returns the GATE_SLOT_WAIT marker, report needs_you and end the turn without starting
+   other work. Evidence: ALAT-331 — turns 2 and 6 joined the queue before the commit and
+   parked in GATE_SLOT_WAIT (570.00 s and 497.73 s), and turn 3, the restart, held the head
+   about 28 minutes while it did fix work, until the operator stopped it (1652.98 s).
+4. Re-run the full verified chain from Commands on the rebased branch; it must pass.
+5. Report integrated. Do not run git in the main checkout: after you report
    integrated, the board server fast-forwards `main` to the card branch with its
    own git and pushes it. If the fast-forward fails because `main` moved
    meanwhile, redo step 1 and retry.
-5. Never force-push. If a push keeps failing after one rebase-and-retry, stop
+6. Never force-push. If a push keeps failing after one rebase-and-retry, stop
    and ask the user.
