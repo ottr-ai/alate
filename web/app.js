@@ -1056,11 +1056,11 @@ function mountEditor(path, d) {
   // A file inside a skill or project folder also offers the delete of the whole folder.
   const ent = d.isNew ? null : entryOf(path);
   const deleteEntryBtn = ent ? h('button', { type: 'button', class: 'btn danger', text: 'Delete ' + ent.kind }) : null;
-  const headTitle = h('div', { class: 'title sheet-head' },
+  const head = h('header', { class: 'file-head' },
+    h('div', { class: 'title sheet-head' },
       h('h1', { text: name }),
       h('p', { class: 'meta', text: [group.name, dir, d.isNew ? 'new file' : bytes(d.bytes)].join(' · ') }),
-      describe(path) ? h('p', { class: 'lede clamp', text: describe(path) }) : null);
-  const head = h('header', { class: 'file-head' }, headTitle,
+      describe(path) ? h('p', { class: 'lede clamp', text: describe(path) }) : null),
     h('div', { class: 'actions' }, deleteEntryBtn, deleteBtn));
 
   if (d.binary) {
@@ -1069,9 +1069,6 @@ function mountEditor(path, d) {
     showFlash(head.querySelector('.sheet-head'));
     if (deleteBtn) deleteBtn.addEventListener('click', () => deleteFile(path, d, deleteBtn, galley.querySelector('.binary')));
     if (deleteEntryBtn) deleteEntryBtn.addEventListener('click', () => deleteEntry(ent, deleteEntryBtn, galley.querySelector('.binary')));
-    // The binary view carries no press bar, but it must not swallow a pending note: the
-    // flash lands in its sheet head here, or it would linger for a later, unrelated view.
-    flashInto(headTitle);
     return;
   }
 
