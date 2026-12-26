@@ -12281,11 +12281,11 @@ exec /usr/bin/git "\$@"
       };
       const n9 = posts180.length;
       overlapControls180().treeAdds[0].fire('click'); // opens the name field while no write runs
-      const form9 = spawned180.filter((e) => e.tag === 'form' && e.attrs.class === 'tree-new').pop();
-      assert.ok(form9, 'the second action opens the inline name field');
-      const name9 = form9.children.find((c) => c.tag === 'input' && c.attrs['aria-label'] === 'New bundle name');
-      assert.ok(name9, 'the form carries the bundle name field');
-      name9.value = 'overlapkit';
+      const oform = spawned180.filter((e) => e.tag === 'form' && e.attrs.class === 'tree-new').pop();
+      assert.ok(oform, 'the second action opens the inline name field');
+      const oname = oform.children.find((c) => c.tag === 'input' && c.attrs['aria-label'] === 'New bundle name');
+      assert.ok(oname, 'the form carries the bundle name field');
+      oname.value = 'overlapkit';
       holdPostAt180 = n9 + 1;
       let releaseA180 = null;
       holdPost180 = new Promise((r) => { releaseA180 = r; });
@@ -12293,15 +12293,15 @@ exec /usr/bin/git "\$@"
       assert.ok(await settle180(() => posts180.length === n9 + 1), 'the first action POSTed and parks');
       assert.equal(appOverlap.tickBlocked(), true, 'the running write holds tickBlocked');
       assertLocked180(true, 'every bundle control locks while the write runs');
-      assert.equal(name9.disabled, true, 'the open name field locks while the write runs');
+      assert.equal(oname.disabled, true, 'the open name field locks while the write runs');
       holdPostAt180 = n9 + 2;
       let releaseB180 = null;
       holdPost180 = new Promise((r) => { releaseB180 = r; });
-      form9.fire('submit', { preventDefault() {} });
+      oform.fire('submit', { preventDefault() {} });
       assert.ok(await settle180(() => posts180.length === n9 + 2), 'the second action POSTed and parks');
       assert.equal(appOverlap.tickBlocked(), true, 'two running writes hold tickBlocked');
       assertLocked180(true, 'every bundle control stays locked for the second write');
-      assert.equal(name9.disabled, true, 'the open name field stays locked for the second write');
+      assert.equal(oname.disabled, true, 'the open name field stays locked for the second write');
       const galleyBeforeA9 = galley180.children[0];
       releaseA180();
       assert.ok(await settle180(() => galley180.children[0] !== galleyBeforeA9), 'the first answer re-rendered while the second write still runs');

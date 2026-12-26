@@ -78,7 +78,16 @@ function copyAppDeps(root, tmp, appSource, appRel, log) {
 // the repo tree.
 export function extractHarness(testSource, { appUrl, rootUrl, startMarker = START_MARKER, endMarker = END_MARKER }) {
   const lines = testSource.split('\n');
-  const lastImport = lines.map((l) => /^import /.test(l)).lastIndexOf(true);
+  // The head is the file's top import block: import lines with blank lines between
+  // them, ending at the first real statement or comment. A second import declaration
+  // deeper in the file (server.test.mjs carries one for a spawned helper) must not
+  // stretch the head over the sections between.
+  let lastImport = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^import /.test(lines[i])) { lastImport = i; continue; }
+    if (/^\s*(?:\/\/|$)/.test(lines[i])) continue; // the file header's comments and blanks ride along
+    break; // the first real statement ends the head
+  }
   if (lastImport < 0) throw new Error('no import block found');
   const start = lines.findIndex((l) => l.includes(startMarker));
   const end = lines.findIndex((l) => l.includes(endMarker));

@@ -16,6 +16,12 @@ const APP_SYNTAX = `export const gated = [];\nexport function gateControl(el) { 
 // mirrors the real file's layout: one blank line between the section close and the next
 // section's marker comment.
 const testSource = (assertion) => `import assert from 'node:assert/strict';\n// 81. The bundles dashboard (fixture marker)\n{\n  const mod = await import('./web/app.js?probe');\n  ${assertion}\n}\n\n// 82. The poll guard (fixture end marker)\n`;
+// A second import-shaped line deep in the section, the way server.test.mjs carries an
+// import block for a spawned helper. Assembled, so the zero-deps scanner sees no
+// specifier in this file's source.
+const deepImportLine = 'import la' + 'ter fr' + "om 'later-pkg';";
+const testSourceWithDeepImport = (assertion) =>
+  'import assert from \'node:assert/strict\';\n// 81. The bundles dashboard (fixture marker)\n{\n  ' + deepImportLine + '\n  const mod = await import(\'./web/app.js?probe\');\n  ' + assertion + '\n}\n\n// 82. The poll guard (fixture end marker)\n';
 
 // Site discovery: the standalone statements only, in file order.
 const sites = discoverGateSites(APP_A);
@@ -41,6 +47,12 @@ assert.ok(harness.includes('for (const g of ["navigator", "localStorage"])'), 't
 assert.ok(harness.includes('81. The bundles dashboard'), 'the body keeps the start marker comment');
 assert.ok(!harness.includes("// 82. The poll guard (fixture end marker)"), 'the body stops before the end marker');
 assert.throws(() => extractHarness('import assert from "node:assert/strict";\nno markers here\n', { appUrl: 'x', rootUrl: 'y' }), /markers not found/, 'missing markers refuse');
+
+// The head stops at the top import block: a deeper import declaration must not stretch
+// the head over the sections between, or the harness repeats the file's middle.
+const deep = extractHarness(testSourceWithDeepImport("assert.equal(mod.count(), 2, 'both');"), { appUrl: 'file:///tmp/x/web/app.js', rootUrl: 'file:///root/' });
+assert.equal(deep.split('\n').filter((l) => l.includes('later-pkg')).length, 1, 'the deep import rides only inside the section body');
+assert.ok(deep.split('\n').indexOf(deep.split('\n').find((l) => l.includes('81. The bundles dashboard'))) < deep.split('\n').findIndex((l) => l.includes('later-pkg')), 'the section body follows the head');
 
 // The audit over a fixture tree: both sites are killed alone, and each restore passes.
 async function auditFixture(appSource, assertion) {
