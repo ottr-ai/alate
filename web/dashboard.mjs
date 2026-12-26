@@ -785,26 +785,21 @@ function setCountTokenHost(host) {
   countTokenHost = typeof host === 'string' && host !== '' ? host : null;
 }
 
-// The repo the stored token serves: the state's repo-source name, null for a path
-// source or no source. setTokenBinding rides every worker op (lib/server-worker.mjs)
-// and the boot, so the gate below compares each clone, count, ls-remote and push
-// target with the configured repo — the source config.repo holds in server.ts. Like
-// countTokenHost, an unset binding restricts nothing: the server sets it on every op,
-// and a direct importSource caller (the unit checks) keeps the old ride-by-default.
-/** @type {string | null} */
-let tokenRepo = null;
-/** @type {boolean} */
-let tokenRepoSet = false;
-// True when the op rode the operator's key, a login session, or the boot import: the
-// operator may retarget the configured repo, and the clone then still needs the token
-// for the private repo it names. A key-free import keeps the token home.
-/** @type {boolean} */
-let tokenAuthed = false;
-/** @param {{ source?: { kind?: string, name?: string } | null } | null | undefined} state @param {boolean} [authed=false] @returns {void} */
-function setTokenBinding(state, authed = false) {
-  tokenRepo = state?.source?.kind === 'repo' ? (state.source?.name ?? null) : null;
-  tokenRepoSet = true;
-  tokenAuthed = !!authed;
+// The one repo the stored token serves, as 'host/name' (ALAT-331): the repo the
+// operator configured (server.ts config.tokenRepo), never the repo a key-free import
+// stored. null: no configured repo, so the token stays home. undefined: never set, a
+// direct importSource caller (the unit checks), which keeps the ride-by-default; the
+// server sets it on every worker op (lib/server-worker.mjs applyGuards) and at boot.
+/** @type {string | null | undefined} */
+let tokenRepo;
+// True for one of the operator's own imports: the token rides to its target, which the
+// server then stores as the configured repo.
+let tokenApproving = false;
+/** @param {string | null} repo @param {boolean} [approving=false] @returns {void} */
+function setTokenRepo(repo, approving = false) {
+  refuseUndefinedGuard('setTokenRepo', repo);
+  tokenRepo = repo;
+  tokenApproving = approving;
 }
 /** @param {string | undefined} token @param {string} host @param {string | null} [recorded=null] @param {string | null} [repo=null] @returns {string | undefined} */
 function countTokenFor(token, host, recorded = null, repo = null) {
@@ -817,12 +812,9 @@ function countTokenFor(token, host, recorded = null, repo = null) {
   }
   if (host !== ambient) return undefined;
   if (recorded !== null && recorded !== ambient) return undefined;
-  // The stored token serves only the configured repo (ALAT-331): a key-free import of
-  // another repo on the same host must not reach it with the operator's token — the
-  // clone would otherwise read private repos the token can access. An authenticated
-  // import (setTokenBinding) may retarget, so its clone and count keep the token. An
-  // unset binding restricts nothing, like the unset recorded host above.
-  if (!tokenAuthed && tokenRepoSet && repo !== tokenRepo) return undefined;
+  // Only the configured repo (ALAT-331): the token can read private repos, so no other
+  // repo on the same host may be cloned, counted, checked or pushed with it.
+  if (tokenRepo !== undefined && !tokenApproving && `${host}/${repo}` !== tokenRepo) return undefined;
   return token;
 }
 /** @param {string | undefined} token @param {string} host @param {string | null} [repo=null] @returns {string | undefined} */
@@ -2020,4 +2012,4 @@ async function remoteHead(name, ref, token, host = '', recorded = null) {
   });
 }
 
-export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, refuseProtectedSecret, setCountTokenHost, setTokenBinding, setProtectedImportDirs, setProtectedImportFiles, setProtectedImportSecret, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };
+export { scanInventory, importSource, isGitWorkTree, isWritableDir, loadState, remoteHead, refuseProtectedSecret, setCountTokenHost, setTokenRepo, setProtectedImportDirs, setProtectedImportFiles, setProtectedImportSecret, snapshotData, readStoredFile, listStoredFiles, applyFileEdit, applyBundleAction, applyEntryAction, originCovers, withoutOrigin, withOwnText, setTrustedPathSource, getTrustedPathSource, gitSpawnDeadline };
