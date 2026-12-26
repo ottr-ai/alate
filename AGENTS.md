@@ -76,7 +76,10 @@ works for a dry run).
   logic changes (it runs both mutation configs). It is slow, so it is not
   part of the fast chain.
   Work turns skip `npm run test:mutation` and say so in their report.
-  A work turn also skips `npm run test:mutation:delta`. This rule applies
+  A work turn also skips `npm run test:mutation:delta`. These two exemptions
+  name the mutation gates only. No change class — a docs-only change
+  included — skips the full verified chain: Merging changes step 4 runs it on
+  the rebased branch before a merge. This rule applies
   also when the card acceptance names that command, and the report then names
   the replaced acceptance line. When a card names surviving mutants, prove
   each kill with a targeted run: apply each named mutant to a scratch copy,
