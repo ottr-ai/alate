@@ -14,11 +14,11 @@
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "5.3.1",
     "@fontsource-variable/source-serif-4": "5.3.2",
-    "fastify": "^5.12.9"
+    "fastify": "^5.12.10"
   },
   "devDependencies": {
     "@stryker-mutator/core": "^10.1.1",
     "@types/node": "^26.6.11",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
