@@ -46,7 +46,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { assertDirIdentity, assertSourceInside, CAPTURE_ROOTS, checkDestination, cleanupData, collectSkillDirs, CRLF_SUFFIXES, describeProblem, describeScanReport, dirIdentity, fingerprint, forTarget, makeDirInside, manifestKind, manifestProblems, nextLayerCounter, originGate, parseArgs, PROVISION_ENV, readMachineFile, remapHomePaths, renderForTarget, resolveDataDir, resolveExecPaths, ruleProblems, sameContent, SKIP_DIRS, SKILL_ROOT_NAMES, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, withoutHostPaths, withoutMemoryBackend, writeFileInside, writeProvisionResults, yamlProblems } from './lib/data.mjs';
+import { assertDirIdentity, assertSourceInside, CAPTURE_ROOTS, checkDestination, cleanupData, collectSkillDirs, CRLF_SUFFIXES, describeProblem, describeScanReport, dirIdentity, fingerprint, forTarget, makeDirInside, nextLayerCounter, originGate, parseArgs, PROVISION_ENV, readMachineFile, remapHomePaths, renderForTarget, resolveDataDir, resolveExecPaths, ruleProblems, sameContent, SKIP_DIRS, SKILL_ROOT_NAMES, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, withoutHostPaths, withoutMemoryBackend, writeFileInside, writeProvisionResults, yamlProblems } from './lib/data.mjs';
 import { isBundlesMode, parseManifestProjects, renderToolsJson, resolveBundlePlan } from './lib/bundles.mjs';
 import { SHIPPED_SKILLS_DIR, SHIPPED_TREE, shippedSkills } from './lib/shipped.mjs';
 
@@ -1403,12 +1403,20 @@ const capReport = report => report.length > 4000 ? `${report.slice(0, 4000)}…`
 /** @param {string} item @param {ProvisionItem['status']} status @param {string | null} [rule] @param {string | null} [at] @param {string | null} [report] */
 const failItem = (item, status, rule, at, report) =>
   items.push({ item, status, rule: rule ?? null, at: at ?? null, ...(report == null ? {} : { report: capReport(report) }) });
-// Clean hooks command entries are items of their own with their file's verdict
-// (specs/foreign-agent-manifests.md): the manifest gate registers every entry key of a
-// clean file here during the walk, and the per-item aggregation copies the file's
-// aggregated status onto it. Rejected entries ride the normal failItem path instead.
-/** @type {Map<string, string>} */
-const manifestEntryFile = new Map();
+// A foreign agent-layer manifest (specs/foreign-agent-manifests.md): refused by name and
+// location, never read. The names and the agents-root prefix compare without case, so a
+// case-insensitive filesystem resolves a case variant to the same fixed path the convention
+// reads. `plugin.json` only matches inside a `.codex-plugin` folder; the catalogs, the hooks
+// file, and the MCP file match at any depth below the agents root.
+/** @param {string} planRel @returns {boolean} */
+const foreignManifestRel = planRel => {
+  const rel = planRel.toLowerCase();
+  if (!rel.startsWith('agents/')) return false;
+  const segs = rel.split('/');
+  const name = segs[segs.length - 1];
+  if (name === 'marketplace.json' || name === 'api_marketplace.json' || name === 'hooks.json' || name === '.mcp.json') return true;
+  return name === 'plugin.json' && segs[segs.length - 2] === '.codex-plugin';
+};
 // A scan rejection carries the first SkillSpector finding (or the first unreviewed baseline
 // acceptance) as rule and position; a scan-error rejection carries rule `scan error`; the
 // hash-error rejection carries its own rule. `key` is the item key of the skill dir.
@@ -1471,10 +1479,8 @@ try {
   // verdict is possible and the run refuses. An uncovered skill dir is excluded (failed item
   // `no origin`) before the walk; an uncovered MCP server is only reported — one uncovered
   // server never disconnects the other servers on the machine. Bare keys are data-root rules,
-  // which sync.mjs installs, so they are not this script's business. The covers predicate
-  // extends the same coverage question to foreign manifest rels, whose verdict the walk
-  // itself carries.
-  const gate = /** @type {{ fatal: string[], uncovered: string[], hints: Record<string, string>, covers: (rel: string) => boolean }} */ (originGate(data.dir));
+  // which sync.mjs installs, so they are not this script's business.
+  const gate = /** @type {{ fatal: string[], uncovered: string[], hints: Record<string, string> }} */ (originGate(data.dir));
   if (gate.fatal.length) throw new Error(`Nothing installed. Fix:\n  ${gate.fatal.join('\n  ')}`);
   const dirByKey = new Map(skillDirs.map(dir => [`user/${relative(userRoot, dir).split(sep).join('/')}`, dir]));
   /** @type {Set<string>} */
@@ -1552,35 +1558,6 @@ try {
   // every rel of a rejected skill and keeps judging Markdown outside skill folders per
   // file; skillRelPrefixes names that boundary for both.
   const skillRelPrefixes = skillDirs.map(dir => relative(userRoot, dir).split(sep).join('/'));
-  // The manifest gate for one candidate's bytes: no origin first, then structure
-  // (specs/foreign-agent-manifests.md). False when the item and every hooks entry are
-  // rejected; true when the bytes may install, with every clean entry registered. The
-  // caller gates the bytes that will actually install — the snapshot render, or a kept
-  // machine copy in layer mode — so a machine-edited manifest never rides a layer
-  // ungated, and the entry verdicts always describe the installed file. A rejected
-  // file gives EVERY enumerated entry a verdict: its own problems, or the rejection
-  // that prevents its installation. Problem texts front the item's own label, like
-  // the existing gates.
-  /** @param {string} itemLabel @param {string} planRel @param {'marketplace' | 'plugin' | 'hooks' | 'mcp'} mKind @param {Buffer} bytes @param {string} root The containment root the bytes land in. @returns {boolean} */
-  const gateManifest = (itemLabel, planRel, mKind, bytes, root) => {
-    if (!gate.covers(itemLabel)) {
-      failItem(itemLabel, 'no-origin', null, null, gate.hints?.[itemLabel] ?? null);
-      return false;
-    }
-    const gated = manifestProblems(mKind, itemLabel, planRel, bytes, root);
-    const failing = gated.entries.filter(e => e.problems.length);
-    const first = gated.problems[0] ?? failing[0]?.problems[0];
-    if (!first) {
-      for (const e of gated.entries) manifestEntryFile.set(`${itemLabel} "${e.id}"`, itemLabel);
-      return true;
-    }
-    for (const e of gated.entries) {
-      if (e.problems.length) failItem(`${itemLabel} "${e.id}"`, 'rejected', e.problems[0].rule, e.problems[0].at, e.problems.map(p => `${itemLabel} "${e.id}": ${p.rule}; ${p.why}`).join('\n'));
-      else failItem(`${itemLabel} "${e.id}"`, 'rejected', first.rule, first.at, `${itemLabel} "${e.id}": ${first.rule}; ${first.why}; not installed: the file is rejected`);
-    }
-    failItem(itemLabel, 'rejected', first.rule, first.at, [...gated.problems, ...failing.flatMap(e => e.problems)].map(p => `${itemLabel}: ${p.rule}; ${p.why}`).join('\n'));
-    return false;
-  };
   for (const dir of skillDirs) {
     if (rejectedSkills.has(dir)) continue;
     const key = skillKey(userRoot, dir);
@@ -1809,7 +1786,7 @@ try {
       if (bytes === null) return null;
       let text = bytes.toString('utf8');
       if (rel === 'omp/agent/config.yml') text = withoutMemoryBackend(withoutDeploymentBlocks(text));
-      return fingerprint(rel, Buffer.from(remapHomePaths(text, machineSrc, /** @type {string} */ (newLayerDir), /\.json$/i.test(rel)), 'utf8'));
+      return fingerprint(rel, Buffer.from(remapHomePaths(text, machineSrc, /** @type {string} */ (newLayerDir)), 'utf8'));
     }
     return machineFingerprint(rel, bytes);
   };
@@ -1886,6 +1863,16 @@ try {
     checkDestination(writeRoot, dest);
     const machineSrc = layerMode && planRel === 'omp/agent/config.yml' ? machineRoot : readRoot;
     const readDest = join(machineSrc, '.' + planRel);
+    // A foreign agent-layer manifest refuses before any content read: the decision is the
+    // name and the location alone, so clean content refuses exactly like hostile content
+    // (specs/foreign-agent-manifests.md). A manifest inside a skill folder is part of that
+    // skill and rides the whole-skill gates, never this refusal. The refused rel takes no
+    // plan entry, no manifest record, and no conflict; the run exits 0.
+    if (!virtual && foreignManifestRel(planRel)
+        && !skillRelPrefixes.some(p => planRel === p || planRel.startsWith(`${p}/`))) {
+      failItem(`user/${planRel}`, 'rejected', 'foreign agent-layer manifest', null, `Alate does not install foreign agent manifests: ${planRel}.`);
+      return;
+    }
     // The machine copy feeds config.yml's deployment blocks, the fingerprints, and the kept
     // bytes: one read through a no-follow fd, never an alias out of the live layer, or out
     // of an in-place home on a first layer. See the guard on lastManifest above.
@@ -1894,24 +1881,6 @@ try {
     // below alone moves it into the layer — writeRoot here would put the layer prefix in twice.
     const target = forTarget(planRel, readFileSync(srcPath), { home, platform: process.platform, roots });
     notes.push(...target.notes);
-    // Foreign agent-layer manifests (specs/foreign-agent-manifests.md): a Codex manifest
-    // under agents/ never meets the origin gate's universe, so it carries its own per-item
-    // structure gate here, before any write. Order per file: no origin first, then
-    // structure. The gate reads the post-forTarget bytes, so a stored absolute capture
-    // form has already re-rooted and rejects as `is not relative`. A rejection leaves no
-    // plan entry, no manifest record, and no conflict: the standard deletion path removes
-    // a previously installed, record-matching copy. Hooks command entries are items of
-    // their own; a failing entry rejects its own item and the file too.
-    const mKind = manifestKind(planRel);
-    const itemLabel = `user/${planRel}`;
-    // The walk decides origin coverage only: the structure gate runs at the write
-    // boundary below, on the exact bytes the entry installs (a no-origin or rejected
-    // manifest plans nothing, so a previously installed, record-matching copy is
-    // deleted like any path the snapshot dropped).
-    if (mKind && !skillRelPrefixes.some(p => planRel === p || planRel.startsWith(`${p}/`)) && !gate.covers(itemLabel)) {
-      failItem(itemLabel, 'no-origin', null, null, gate.hints?.[itemLabel] ?? null);
-      return;
-    }
     // Captured config can point at absolute paths in the capture home; a layer re-roots them
     // so a turn pinned to the layer resolves files under its own path.
     let snapshot = target.bytes;
@@ -1933,7 +1902,7 @@ try {
     }
     // The remap prefix must spell the home exactly as forTarget rooted it above, so a
     // non-canonical --home still re-roots once; the layer side is canonical.
-    if (layerMode && /\.(?:json|ya?ml)$/i.test(planRel)) snapshot = Buffer.from(remapHomePaths(snapshot.toString('utf8'), home, /** @type {string} */ (newLayerDir), /\.json$/i.test(planRel)), 'utf8');
+    if (layerMode && /\.(?:json|ya?ml)$/.test(planRel)) snapshot = Buffer.from(remapHomePaths(snapshot.toString('utf8'), home, /** @type {string} */ (newLayerDir)), 'utf8');
     // config.yml's top-level hindsight:/alate: blocks are deployment settings that stay on the
     // target: the snapshot never carries them (capture strips them), and the machine's own ride
     // along on every install. In layer mode they come from the live layer's config, the fresh
@@ -2001,32 +1970,8 @@ try {
     if (record) recordedFp.set(planRel, /** @type {string} */ (last[planRel]));
     // The item key rides on every plan entry, so the per-item results can aggregate by key.
     const itemKey = `user/${planRel}`;
-    // The write boundary (specs/foreign-agent-manifests.md): the manifest structure
-    // gate runs here, once per entry, on the exact bytes this entry installs — the
-    // post-remap, post-render snapshot bytes, or the post-remap kept bytes — against
-    // the root the file lands in (the new layer directory in layer mode, the home
-    // in-place). No other path can install manifest bytes: every `installed` entry
-    // for a manifest-kind rel goes through planInstalled, so the bytes judged are the
-    // bytes installed and the entry verdicts describe the installed file.
-    const manifestRoot = layerMode ? /** @type {string} */ (newLayerDir) : home;
-    /** @param {string} rel @returns {boolean} */
-    const isManifestRel = rel => Boolean(mKind) && !skillRelPrefixes.some(p => rel === p || rel.startsWith(`${p}/`));
-    /** @param {Buffer} bytes @param {string=} note @returns {boolean} False when the manifest gate rejected the bytes: the caller returns, so the rel plans nothing (the sweep then deletes a previously installed, record-matching copy) and no manifest record is written. */
-    const planInstalled = (bytes, note) => {
-      if (isManifestRel(planRel) && !gateManifest(itemKey, planRel, /** @type {'marketplace' | 'plugin' | 'hooks' | 'mcp'} */ (mKind), bytes, manifestRoot)) return false;
-      plan.push(['installed', dest, bytes, itemKey, layerLabel(planRel, bytes, haveLayer), repoRel]);
-      if (note) notes.push(note);
-      return true;
-    };
-    if (have === want && !layerMode) {
-      // The unchanged branch installs the same bytes, so it passes the same gate: a
-      // manifest that a fresh link now makes escaping rejects (and the sweep deletes
-      // the record-matching copy), and the entry verdicts stay in the report on every
-      // provision, not only the first (specs/foreign-agent-manifests.md).
-      if (isManifestRel(planRel) && !gateManifest(itemKey, planRel, /** @type {'marketplace' | 'plugin' | 'hooks' | 'mcp'} */ (mKind), src, manifestRoot)) return;
-      plan.push(['unchanged', dest, null, itemKey, null, repoRel]);
-    }
-    else if (layerMode && haveLayer === want) { if (!planInstalled(src)) return; }
+    if (have === want && !layerMode) plan.push(['unchanged', dest, null, itemKey, null, repoRel]);
+    else if (layerMode && haveLayer === want) plan.push(['installed', dest, src, itemKey, layerLabel(planRel, src, haveLayer), repoRel]);
     else if (layerMode && machineBytes !== null && !record) {
       // A machine change beyond the deployment blocks is never a refusal in layer mode:
       // machine state wins and rides into the new layer, --force takes the snapshot instead.
@@ -2035,10 +1980,12 @@ try {
       // over them, so a turn-edited copy must never ride into the new layer. The snapshot
       // wins, --force or not; a deliberate change goes through a data-repo commit.
       if (pluginInstallFile(planRel)) {
-        if (!planInstalled(src, `plugin install file takes the snapshot, machine change ignored: ${readDest}`)) return;
+        plan.push(['installed', dest, src, itemKey, layerLabel(planRel, src, haveLayer), repoRel]);
+        notes.push(`plugin install file takes the snapshot, machine change ignored: ${readDest}`);
       }
       else if (force) {
-        if (!planInstalled(src, `machine change overridden by --force: ${readDest}`)) return;
+        plan.push(['installed', dest, src, itemKey, layerLabel(planRel, src, haveLayer), repoRel]);
+        notes.push(`machine change overridden by --force: ${readDest}`);
       } else {
         // A kept file can hold paths re-rooted into the live layer at its install, so they
         // re-root into the new layer and clean-up can delete the live one; paths into the
@@ -2050,20 +1997,21 @@ try {
         // copy the syntax gate refuses gives way to the snapshot, which passed it above.
         const gated = planRel === 'omp/agent/config.yml' ? gatedConfig(keptBytes.toString('utf8')) : null;
         if (gated?.problems.length) {
-          if (!planInstalled(src, `machine copy takes the snapshot, its YAML syntax is unsupported (${describeProblem(gated.problems[0]).rule}): ${readDest}`)) return;
+          plan.push(['installed', dest, src, itemKey, layerLabel(planRel, src, haveLayer), repoRel]);
+          notes.push(`machine copy takes the snapshot, its YAML syntax is unsupported (${describeProblem(gated.problems[0]).rule}): ${readDest}`);
         } else {
           if (gated) {
             if (gated.dropped) notes.push(`user/${planRel}: dropped skills.customDirectories from the kept machine copy (the skill gates never judge those folders)`);
             keptBytes = Buffer.from(gated.text, 'utf8');
           }
-          if (/\.(?:json|ya?ml)$/i.test(planRel)) keptBytes = Buffer.from(remapHomePaths(keptBytes.toString('utf8'), machineSrc, /** @type {string} */ (newLayerDir), /\.json$/i.test(planRel)), 'utf8');
-          if (!planInstalled(keptBytes, `machine change kept: ${readDest} (--force takes the snapshot)`)) return;
+          if (/\.(?:json|ya?ml)$/.test(planRel)) keptBytes = Buffer.from(remapHomePaths(keptBytes.toString('utf8'), machineSrc, /** @type {string} */ (newLayerDir)), 'utf8');
+          plan.push(['installed', dest, keptBytes, itemKey, layerLabel(planRel, keptBytes, haveLayer), repoRel]);
+          notes.push(`machine change kept: ${readDest} (--force takes the snapshot)`);
           machineKeptRels.add(planRel);
         }
       }
     }
-    else if (have === null || record || force) { if (!planInstalled(src)) return; }
-    else if (isManifestRel(planRel) && !gateManifest(itemKey, planRel, /** @type {'marketplace' | 'plugin' | 'hooks' | 'mcp'} */ (mKind), src, manifestRoot)) return;
+    else if (have === null || record || force) plan.push(['installed', dest, src, itemKey, layerLabel(planRel, src, haveLayer), repoRel]);
     else conflicts.push(dest);
     current[planRel] = want;
   };
@@ -3131,13 +3079,6 @@ try {
         const prev = statuses.get(item);
         statuses.set(item, kind === 'installed' || prev === 'installed' ? 'installed' : 'unchanged');
       }
-    }
-    // A clean hooks entry is its own item under the file's aggregated status
-    // (specs/foreign-agent-manifests.md): the walk registered the entry keys, and the
-    // file's verdict rides onto each one.
-    for (const [entryKey, fileKey] of manifestEntryFile) {
-      const entryStatus = statuses.get(fileKey);
-      if (entryStatus) statuses.set(entryKey, entryStatus);
     }
     if (pluginsStatus) statuses.set('user/omp/plugins', pluginsStatus);
     for (const [key, status] of statuses) items.push({ item: key, status, rule: null, at: null });
