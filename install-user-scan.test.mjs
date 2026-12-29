@@ -760,6 +760,73 @@ try {
       },
     ]);
 
+    // Reviewed dependency-lookup gaps (ALAT-427): the pinned build's shared OSV query budget
+    // (256 packages per scan) lets one large lockfile starve the later dependency files, and
+    // the scan marks them with a `phase: "static"` `output_limit` entry. That gap is
+    // reviewable like the other scanner-internal gaps: the finding lists stay complete, so a
+    // per-file entry whose key binds the starved file's bytes lets the skill install, and an
+    // unreviewed gap still rejects with rule `incomplete dependency coverage`.
+    const OSV = (path, observed, limit) => ({ outcome: 'partial', phase: 'static', reason_code: 'output_limit', message: 'Inspection reached its configured output limit.', path, start_line: null, end_line: null, fatal: false, analyzers: ['static_patterns_supply_chain_dependencies_output_limit'], observed_records: observed, limit_records: limit });
+    const REQ = 'pydantic==2.5.3\nhttpx==0.27.0\n';
+    waves.push([
+      // osv-reviewed: the starved requirements.txt carries an entry; the skill installs and
+      // the accepted gap stays visible. Fails before the fix: the gap was not reviewable.
+      async () => {
+        const t = fixture('osv-reviewed');
+        t.put(skillDir(t, 'alpha'), 'requirements.txt', REQ);
+        t.put(t.reports, 'alpha.json', gapReport([OSV('requirements.txt', 5, 4)]));
+        putGapReviews(t, [gapEntry(t, 'alpha', 'output_limit', 'requirements.txt')]);
+        const r = await runInstall(t);
+        assert.equal(r.status, 0, r.out + r.err);
+        assert.ok(r.out.includes('Coverage gaps (1): 1 reviewed, 0 not covered'), r.out);
+        assert.ok(!r.out.includes('Unreviewed coverage gap:'), r.out);
+        assert.ok(r.out.includes('advisory lookups incomplete for requirements.txt (output_limit, covered by a review entry)'), r.out);
+        assert.ok(installed(t, 'alpha'), r.out);
+        assert.equal(passCount(t), shippedCount + 1, 'a fully reviewed lookup gap records its pass');
+      },
+      // osv-none: no entry, the run rejects with the budget rule at the starved path and
+      // prints the entry to add.
+      async () => {
+        const t = fixture('osv-none');
+        t.put(skillDir(t, 'alpha'), 'requirements.txt', REQ);
+        t.put(t.reports, 'alpha.json', gapReport([OSV('requirements.txt', 5, 4)]));
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: incomplete dependency coverage at requirements.txt'), r.out);
+        assert.ok(r.out.includes("the scanner's dependency lookups stopped at their query budget, so advisory coverage is incomplete for requirements.txt"), r.out);
+        assert.ok(r.out.includes('    Review entry: '), r.out);
+        assert.ok(!installed(t, 'alpha'), r.out);
+      },
+      // osv-stale: one changed byte in the starved file after the review re-rejects with the
+      // fresh key printed. Fails before the fix: no gap line and no entry were printed.
+      async () => {
+        const t = fixture('osv-stale');
+        t.put(skillDir(t, 'alpha'), 'requirements.txt', REQ);
+        t.put(t.reports, 'alpha.json', gapReport([OSV('requirements.txt', 5, 4)]));
+        putGapReviews(t, [gapEntry(t, 'alpha', 'output_limit', 'requirements.txt')]);
+        t.put(skillDir(t, 'alpha'), 'requirements.txt', REQ.replace('2.5.3', '2.5.4'));
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: incomplete dependency coverage at requirements.txt'), r.out);
+        assert.ok(r.out.includes(`"key":"${coverageKey('output_limit', 'requirements.txt', skillDir(t, 'alpha'))}"`), 'the printed key binds the changed bytes');
+        assert.ok(!installed(t, 'alpha'), r.out);
+      },
+      // osv-mixed (pinning: passes before and after the fix): a report that carries BOTH the
+      // reviewed static entry and a finding_output entry still rejects as `scan error` — the
+      // truncation class wins over any entry.
+      async () => {
+        const t = fixture('osv-mixed');
+        t.put(skillDir(t, 'alpha'), 'requirements.txt', REQ);
+        t.put(t.reports, 'alpha.json', gapReport([OSV('requirements.txt', 5, 4), { outcome: 'partial', phase: 'finding_output', reason_code: 'output_limit', message: 'Inspection reached its configured output limit.', path: 'a/requirements.txt', start_line: null, end_line: null, fatal: false }]));
+        putGapReviews(t, [gapEntry(t, 'alpha', 'output_limit', 'requirements.txt')]);
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: scan error'), r.out);
+        assert.ok(r.out.includes('the scanner reached its finding output limit'), r.out);
+        assert.ok(!installed(t, 'alpha'), r.out);
+      },
+    ]);
+
     // A skill folder whose bytes cannot hash is rejected unreadable before any scan; a
     // staging failure after the hash pass rejects the one skill and never stops the run.
     waves.push([

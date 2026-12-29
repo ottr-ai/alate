@@ -157,10 +157,14 @@ misses once and rescans.
   `phase: "finding_output"`. A baseline that accepts the LOW flood needs no review, so
   without this rule the HIGH finding passes unseen.
 - An `output_limit` entry in any other phase (v2.13.0: `phase: "static"`, the bounded OSV
-  dependency lookups and manifest parses; proof 2026-11-21, agent-data `shorts`) rejects
-  the skill with rule `incomplete dependency coverage` at that entry's `path`, never
-  cached: the finding lists are complete, but advisory coverage for the named files is
-  missing. It applies only when no finding and no unreviewed acceptance already rejects.
+  dependency lookups and manifest parses; proof 2026-11-21, agent-data `shorts`) is a
+  coverage gap with reason code `output_limit`, reviewable like the other scanner-internal
+  gaps (ALAT-427). Until a review entry covers it, the skill rejects with rule
+  `incomplete dependency coverage` at that entry's `path`, never cached: the finding lists
+  are complete, but advisory coverage for the named files is missing. A covered gap drops
+  out, the skill installs like a clean one, the pass caches, and the deploy log names the
+  accepted files. The key binds the starved file's bytes, so any edit to that file needs a
+  new entry. It applies only when no finding and no unreviewed acceptance already rejects.
   Decision and risks: `specs/scan-budget-and-ae1-determinism.md`.
 - A judged report with `runtime_limit` ledger entries is a degraded scan (a wall-clock
   budget busted under concurrent load; the AE1 finding set varies with it). The gate
@@ -181,6 +185,10 @@ misses once and rescans.
 - Other partial-coverage reasons (`static_parse_limit`, `reference_missing`) occur in 64
   of the 85 skills of agent-data and drop no finding, so they do not reject. On
   2026-11-15 no skill of agent-data or of `shipped/` had an `output_limit` exception.
+  Since agent-data pinned `shorts` (AGEN-294), `user/agents/skills/shorts` carries one:
+  its `remotion/package-lock.json` (~227 npm packages) consumes the shared 256-package
+  query budget before `requirements.txt` (5 pins) gets its lookups, so every install
+  rejects it until a review entry covers the gap (ALAT-427).
 - Any other ledger reason code (for example `excluded_executable_content`,
   `referenced_uninspected`, `size_limit`, or a code that this gate does not know) rejects
   the skill with rule `incomplete scan coverage` at the entry's `path`, never cached.
@@ -194,10 +202,10 @@ misses once and rescans.
   this rule the content installs unscanned. `is_complete` is not a usable signal:
   `static_parse_limit` makes it false for benign shipped skills, so `--fail-on-incomplete`
   stays off.
-- Four of these reason codes take a review entry (next section): one entry per file for
-  `obfuscated_instruction_text`, `binary_text_projection`, and `json_quote_ownership_limit`;
-  one entry per unresolved reference for `reference_unresolved`. A gap with such a code and a
-  matching entry does not reject. Every other code stays unreviewable.
+- Five of these reason codes take a review entry (next section): one entry per file for
+  `obfuscated_instruction_text`, `binary_text_projection`, `json_quote_ownership_limit`, and
+  `output_limit`; one entry per unresolved reference for `reference_unresolved`. A gap with
+  such a code and a matching entry does not reject. Every other code stays unreviewable.
 - Verdict for one skill:
   - One or more `issues`: rejected. The status line carries the first issue's rule and
     `file:line`.
@@ -339,6 +347,13 @@ same bytes before the alate change merges.
   no line keys with the `null` line fields. An entry for an unreviewable code
   (`excluded_directory`, `size_limit`) never covers it (`install-user-scan.test.mjs`, ALAT-310
   and ALAT-311 waves).
+- A skill whose report carries a `phase: "static"` `output_limit` entry on a dependency
+  file rejects with rule `incomplete dependency coverage` at that path until a review
+  entry covers the gap; with the entry it installs, caches its pass, and logs a line
+  naming the accepted files. A changed byte in the starved file needs a new entry, and a
+  report that also carries a `phase: "finding_output"` entry still rejects as
+  `scan error` even with the reviewed entry (`install-user.test.mjs` and
+  `install-user-scan.test.mjs`, ALAT-427 fixtures).
 
 ## Non-goals
 

@@ -53,9 +53,12 @@ build sets truthfully:
 - Any other `output_limit` entry (today: `phase: "static"`, the bounded dependency lookups
   and manifest parses) becomes a per-item rejection with rule
   `incomplete dependency coverage`, `at` set to the first such entry's `path`, or no
-  position when an entry names none: the flag rejects, and a missing path never promotes
-  the report to a pass. Never cached, with a report head naming the starved lookups. The
-  skill still never installs.
+  position when an entry names none: an unreviewed gap rejects, and a missing path never
+  promotes the report to a pass. Never cached, with a report head naming the starved
+  lookups. Since ALAT-427 the gap is reviewable like the other scanner-internal gaps: a
+  matching entry (rule `output_limit`, the starved file, its bytes in the key) drops it,
+  the skill installs like a clean one, and the deploy log names the accepted files. The
+  skill still never installs while the gap is unreviewed.
   Precedence is unchanged: real findings reject first (`issues`, then unreviewed baseline
   acceptances), and the coverage rule applies when nothing else rejects.
 - An unknown future `phase` keeps the strict class (fail-closed): only the exact phase
@@ -80,6 +83,16 @@ fix content-side.
 - Raise the budget at invocation time (flag or env): rejected. No such knob exists in
   v2.13.0's `OsvQueryBudget.create`, and alate would silently re-balance a scanner-internal
   cost decision per invocation.
+- Review the gap instead of raising the budget (ALAT-427, 2026-12-29): chosen. The
+  re-check against the then-current releases confirmed the blocked routes: no release
+  through v2.14.0 (2026-12-15) exposes the budget, and the upstream fix (issue #1174,
+  PR #1177, batch packing) was still open with changes requested, so no pin move could
+  fix agent-data `shorts`, whose `remotion/package-lock.json` (~227 npm packages)
+  consumes the shared 256-package budget before `requirements.txt` gets its 5 lookups.
+  The gap joins the reviewable coverage reasons: a per-file entry accepts it, byte-bound,
+  and the deploy log names the accepted files. The upstream packing fix remains the
+  end-state; when it lands and the pin moves, the entry goes unused and this spec's
+  clause retires.
 
 ### Risks
 
@@ -191,7 +204,10 @@ rescans under the new semantics.
 - A judged report with a `phase: "static"` `output_limit` entry rejects its skill with
   rule `incomplete dependency coverage` at the entry's `path`, prints the cause, never
   caches, and leaves the copy-retention behavior unchanged (test fails before the fix:
-  today it rejects as `scan error`).
+  today it rejects as `scan error`). Since ALAT-427 a matching review entry covers the
+  gap instead: the skill installs, caches its pass, and logs a line naming the accepted
+  files, and a changed byte in the starved file needs a new entry (the reviewed-pass
+  tests fail before the ALAT-427 fix).
 - A judged report with a `phase: "finding_output"` entry still rejects as `scan error`
   with the existing message, including the mixed report shape (pinning test, passes
   before and after).

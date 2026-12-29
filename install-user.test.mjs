@@ -2931,6 +2931,33 @@ exit 0
     assert.ok(budgetCallsGrown.some(c => c.includes(join(budgetData, 'user/omp/agent/skills/lookup'))), budgetCallsGrown.join('\n'));
     assert.ok(budgetCallsGrown.some(c => c.includes(join(budgetData, 'user/omp/agent/skills/opaque'))), budgetCallsGrown.join('\n'));
 
+    // Fixture 1b (ALAT-427, fails before the fix): the same static entry with a matching
+    // review entry installs. The entry's key binds the starved file's bytes: one changed
+    // byte in requirements.txt needs a new entry, and the stale run rejects with the fresh
+    // key printed. The pass logs the accepted files, and the second run serves from the cache.
+    const starvedData = join(tmp, 'starved-data');
+    const starvedHome = join(tmp, 'starved-home');
+    fixtureRepo(starvedData, ['starved']);
+    writeFileSync(join(starvedData, 'user/omp/agent/skills/starved/requirements.txt'), 'pydantic==2.5.3\n');
+    const starvedKey = () => `sha256:${createHash('sha256').update(JSON.stringify(['output_limit', 'requirements.txt', createHash('sha256').update(readFileSync(join(starvedData, 'user/omp/agent/skills/starved/requirements.txt'))).digest('hex')])).digest('hex')}`;
+    writeReviews(join(starvedData, 'skillspector-reviews.json'), [{ skill: skillItem('starved'), rule: 'output_limit', file: 'requirements.txt', key: starvedKey(), reason: 'Reviewed: the 5 PyPI pins ride a lockfile that consumes the shared query budget.' }]);
+    stubReport('starved', scanReport([], [], { analysis_completeness: { is_complete: false, ledger_exceptions: [lookupLimitedEntry] } }));
+    r = run(['--data', starvedData, '--skip-plugins'], starvedHome);
+    assert.equal(r.status, 0, `a reviewed lookup gap installs: ${r.stderr}`);
+    assert.ok(r.stdout.includes('Coverage gaps (1): 1 reviewed, 0 not covered'), r.stdout);
+    assert.ok(!r.stdout.includes('Unreviewed coverage gap:'), r.stdout);
+    assert.ok(r.stdout.includes('advisory lookups incomplete for requirements.txt (output_limit, covered by a review entry)'), r.stdout);
+    assert.equal(readFileSync(join(starvedHome, '.omp/agent/skills/starved/SKILL.md'), 'utf8'), skillText('starved'), 'the reviewed skill installs');
+    r = run(['--data', starvedData, '--skip-plugins'], starvedHome);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /Scanning 0 of \d+ skill snapshot\(s\) \(\d+ cached\)/, r.stdout);
+    // One changed byte in the starved file: the stale key no longer matches.
+    writeFileSync(join(starvedData, 'user/omp/agent/skills/starved/requirements.txt'), 'pydantic==2.5.4\n');
+    r = run(['--data', starvedData, '--skip-plugins'], starvedHome);
+    assert.equal(r.status, 1, `a stale lookup-gap key rejects: ${r.stderr}`);
+    assert.ok(r.stdout.includes(`${skillItem('starved')} — rejected: incomplete dependency coverage at requirements.txt`), r.stdout);
+    assert.ok(r.stdout.includes(`"key":"${starvedKey()}"`), r.stdout);
+
     // Fixture 2 (pinning: passes before and after the fix): a report that carries BOTH the
     // static-phase entry and a finding_output entry keeps the strict class — the findings-cap
     // entry wins, and the message stays the truncation one.

@@ -743,9 +743,11 @@ const findingLines = f => [`${oneLine(f.severity)}: ${oneLine(f.id)} - ${oneLine
 // findings past the cap are missing from both lists (`truncated`, the strict scan-error
 // class — a skill can flood an early file with LOW findings its own baseline accepts and push
 // a HIGH finding out of both lists), while the bounded dependency lookups and manifest parses
-// (`phase: "static"`) leave the lists complete with only advisory coverage missing
-// (`lookupLimited`, the softer per-item class; an unknown future phase keeps the strict
-// class, fail-closed). `degraded` marks `runtime_limit` ledger entries: the scan's verdict
+// (`phase: "static"`) leave the lists complete with only advisory coverage missing: such an
+// entry lands in `uncovered` as a coverage gap with reason code `output_limit`, reviewable
+// like the other scanner-internal gaps, and an unknown future phase keeps the strict class,
+// fail-closed (an unreviewed output_limit gap rejects with rule `incomplete dependency
+// coverage`). `degraded` marks `runtime_limit` ledger entries: the scan's verdict
 // then depends on machine load, not on the skill bytes, and the caller re-scans sequentially.
 // Other partial-coverage reasons (static_parse_limit, reference_missing) are common in benign
 // skills and drop no finding from the lists. Every other ledger reason code — known to mark
@@ -757,12 +759,13 @@ const findingLines = f => [`${oneLine(f.severity)}: ${oneLine(f.id)} - ${oneLine
 // classes stay accepted: binary_content (images and other non-text bytes) and baseline_file
 // (the shipped baseline the scanner reads as config). `is_complete` alone proves nothing:
 // static_parse_limit makes it false for benign shipped skills, and the excluded-directory
-// bypass leaves it true. Four uncovered reason codes take a review entry
-// (REVIEWABLE_COVERAGE_REASONS, ALAT-310 and ALAT-311). Three take one entry per file:
+// bypass leaves it true. Five uncovered reason codes take a review entry
+// (REVIEWABLE_COVERAGE_REASONS, ALAT-310, ALAT-311 and ALAT-427). Four take one entry per file:
 // obfuscated_instruction_text (the pinned build could not rebuild a quoted marker view, for
 // example `"delete"` in a UI guide), binary_text_projection (only the printable text of a
-// binary file, for example a .gif, was inspected) and json_quote_ownership_limit (the static
-// phase could not trace a file's JSON quote-ownership flows). reference_unresolved (a
+// binary file, for example a .gif, was inspected), json_quote_ownership_limit (the static
+// phase could not trace a file's JSON quote-ownership flows) and output_limit (the bounded
+// dependency lookups a full shared query budget starved). reference_unresolved (a
 // reference the scanner could not resolve) takes one entry per unresolved reference, and its
 // key also binds the reference's line span, so any byte change to the referencing file makes
 // a new key. The entry's key binds the reason code, the path and the file bytes
@@ -773,7 +776,7 @@ const installSkips = path => typeof path === 'string' && path.split('/').some(pa
 const BENIGN_LEDGER_REASONS = new Set(['static_parse_limit', 'reference_missing']);
 const ACCEPTED_SCOPE_REASONS = new Set(['binary_content', 'baseline_file']);
 /** @type {Set<unknown>} */
-const REVIEWABLE_COVERAGE_REASONS = new Set(['obfuscated_instruction_text', 'binary_text_projection', 'reference_unresolved', 'json_quote_ownership_limit']);
+const REVIEWABLE_COVERAGE_REASONS = new Set(['obfuscated_instruction_text', 'binary_text_projection', 'reference_unresolved', 'json_quote_ownership_limit', 'output_limit']);
 /** @typedef {{ reason: string, path: string, code: unknown, file: unknown, startLine: number | null, endLine: number | null }} CoverageGap */
 /** @param {CoverageGap} gap @param {string} dir @returns {string | null} */
 const coverageKey = (gap, dir) => {
@@ -787,7 +790,7 @@ const coverageKey = (gap, dir) => {
     : [gap.code, gap.file, content];
   return `sha256:${createHash('sha256').update(JSON.stringify(fields)).digest('hex')}`;
 };
-/** @param {string} stdout @returns {{ issues: ScanFinding[], suppressed: ScanFinding[], truncated: boolean, lookupLimited: boolean, lookupPaths: string[], degraded: boolean, uncovered: CoverageGap[] } | null} */
+/** @param {string} stdout @returns {{ issues: ScanFinding[], suppressed: ScanFinding[], truncated: boolean, degraded: boolean, uncovered: CoverageGap[] } | null} */
 const parseScanReport = stdout => {
   /** @type {unknown} */
   let doc;
@@ -805,10 +808,7 @@ const parseScanReport = stdout => {
   // report carrying both classes sets both flags — the finding_output entry wins at the
   // rejection site.
   let truncated = false;
-  let lookupLimited = false;
   let degraded = false;
-  /** @type {string[]} */
-  const lookupPaths = [];
   /** @type {CoverageGap[]} */
   const uncovered = [];
   /** @param {Record<string, unknown>} entry */
@@ -821,10 +821,8 @@ const parseScanReport = stdout => {
       const entry = /** @type {Record<string, unknown>} */ (e);
       if (entry.reason_code === 'output_limit') {
         if (entry.phase === 'finding_output') truncated = true;
-        else if (entry.phase === 'static') {
-          lookupLimited = true;
-          if (typeof entry.path === 'string' && entry.path !== '') lookupPaths.push(entry.path);
-        } else truncated = true;
+        else if (entry.phase === 'static') noteUncovered(entry);
+        else truncated = true;
       } else if (entry.reason_code === 'runtime_limit') degraded = true;
       else if (!BENIGN_LEDGER_REASONS.has(/** @type {string} */ (entry.reason_code))) noteUncovered(entry);
     }
@@ -837,7 +835,7 @@ const parseScanReport = stdout => {
       if (!ACCEPTED_SCOPE_REASONS.has(/** @type {string} */ (entry.reason_code))) noteUncovered(entry);
     }
   }
-  return { issues, suppressed, truncated, lookupLimited, lookupPaths, degraded, uncovered };
+  return { issues, suppressed, truncated, degraded, uncovered };
 };
 
 // The pinned build's verdict for these exact bytes, printed as one text block so a tail of the
@@ -845,16 +843,16 @@ const parseScanReport = stdout => {
 // the suppressed findings above MEDIUM that no entry for `skill` covers; any other result
 // resolves as a scan error — a per-skill rejection carrying the failure line and the scanner
 // output. A judged report also carries the ledger verdict: `degraded` when runtime_limit
-// entries say the verdict varies with machine load, and `lookupLimited` with `lookupPaths`
-// when bounded dependency lookups left advisory coverage incomplete (the paths are
-// diagnostics; the flag alone rejects). Only a spawn error
+// entries say the verdict varies with machine load, and `uncovered` when the scan left
+// content uninspected or advisory lookups incomplete; a reviewable gap whose entry matches
+// drops out of `uncovered`, and `starvedAccepted` names the accepted dependency files. Only a spawn error
 // rejects: the scanner cannot run at all, which the caller turns into
 // a whole-run refusal. `display` names the folder in every message: a staged scan copy reports
 // under the snapshot folder's name, so a deploy log's tail still names the skill.
 /**
  * @param {string} scanner @param {string} dir @param {number} total @param {string} display
  * @param {string} skill @param {ReviewEntry[]} entries @param {Record<string, string>} [extraEnv]
- * @returns {Promise<{ issues: ScanFinding[], unreviewed: ScanFinding[], report: string, degraded: boolean, lookupLimited: boolean, lookupPaths: string[], uncovered: CoverageGap[] } | { scanError: string, report: string }>}
+ * @returns {Promise<{ issues: ScanFinding[], unreviewed: ScanFinding[], report: string, degraded: boolean, uncovered: CoverageGap[], starvedAccepted: string[] } | { scanError: string, report: string }>}
  */
 const scanOne = (scanner, dir, total, display, skill, entries, extraEnv = {}) => new Promise((resolve, reject) => {
   const child = spawn(scanner, ['scan', dir, ...SCAN_ARGS], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...scannerEnv(), ...extraEnv } });
@@ -874,6 +872,8 @@ const scanOne = (scanner, dir, total, display, skill, entries, extraEnv = {}) =>
     const unreviewed = [];
     /** @type {CoverageGap[]} */
     const uncovered = [];
+    /** @type {string[]} */
+    const starvedAccepted = [];
     if (parsed) {
       /** @type {string[]} */
       const acceptances = [];
@@ -905,7 +905,11 @@ const scanOne = (scanner, dir, total, display, skill, entries, extraEnv = {}) =>
       for (const u of parsed.uncovered) {
         if (!REVIEWABLE_COVERAGE_REASONS.has(u.code)) { uncovered.push(u); continue; }
         const key = coverageKey(u, dir);
-        if (key !== null && entries.some(e => e.skill === skill && e.rule === u.code && e.file === u.file && e.key === key)) continue;
+        if (key !== null && entries.some(e => e.skill === skill && e.rule === u.code && e.file === u.file && e.key === key)) {
+          // A reviewed lookup gap stays visible: the pass branch logs the accepted files.
+          if (u.code === 'output_limit') starvedAccepted.push(u.path);
+          continue;
+        }
         uncovered.push(u);
         const entry = key === null
           ? `none possible (${u.path} is not a readable file inside the skill folder)`
@@ -918,7 +922,7 @@ const scanOne = (scanner, dir, total, display, skill, entries, extraEnv = {}) =>
     if (stderr) lines.push(stderr);
     const report = lines.join('\n');
     console.log(`--- SkillSpector report: ${display}${report ? `\n${report}` : ''}`);
-    if (parsed && !parsed.truncated && (code === 0 || code === 1)) resolve({ issues: parsed.issues, unreviewed, report, degraded: parsed.degraded === true, lookupLimited: parsed.lookupLimited === true, lookupPaths: parsed.lookupLimited === true ? parsed.lookupPaths : [], uncovered });
+    if (parsed && !parsed.truncated && (code === 0 || code === 1)) resolve({ issues: parsed.issues, unreviewed, report, degraded: parsed.degraded === true, uncovered, starvedAccepted });
     else {
       const why = parsed?.truncated
         ? 'the scanner reached its finding output limit, so findings past the limit are missing from the report'
@@ -1043,11 +1047,11 @@ const runScan = async (skillDirs, keyOf, reviews, trustedBaselineDir) => {
   if (!pending.length) return { rejected, inconclusive };
   // Findings and unreviewed baseline acceptances reject their own skill only; so does any other
   // scan failure (another exit, a signal kill, a report that does not parse): the skill is left
-  // out with rule `scan error` and the scan continues. Lookup-limited scans (output_limit with
-  // phase `static`) reject with rule `incomplete dependency coverage` naming the starved files:
-  // the finding lists are complete, but the advisory coverage the scan vouches for is missing.
-  // A report that leaves installable content uninspected (see parseScanReport) rejects with
-  // rule `incomplete scan coverage` naming the paths.
+  // out with rule `scan error` and the scan continues. A static output_limit gap rejects with
+  // rule `incomplete dependency coverage` naming the starved files until a review entry
+  // covers it (ALAT-427): the finding lists are complete, but the advisory coverage the scan
+  // vouches for is missing. A report that leaves installable content uninspected (see
+  // parseScanReport) rejects with rule `incomplete scan coverage` naming the paths.
   // A scan with runtime_limit ledger entries records no verdict at all in the first pass: its
   // verdict varies with machine load, so it re-scans sequentially below and only that verdict
   // can record a pass. Only a spawn error — the scanner cannot
@@ -1082,7 +1086,7 @@ const runScan = async (skillDirs, keyOf, reviews, trustedBaselineDir) => {
       // The version comes from the trusted source of the skill, never from the scanned
       // folder: in layer mode that folder can hold a turn-edited baseline kept as a machine
       // change, and a forged scanner_version must never turn a rejection into a kept copy.
-      const trusted = 'scanError' in res || res.lookupLimited === true || res.uncovered.length > 0 || (!res.issues.length && !res.unreviewed.length) ? null : trustedBaselineDir(dir);
+      const trusted = 'scanError' in res || res.uncovered.length > 0 || (!res.issues.length && !res.unreviewed.length) ? null : trustedBaselineDir(dir);
       const baseline = trusted === null ? null : baselineScannerVersion(trusted);
       if ('scanError' in res) {
         rejected.set(dir, { rule: 'scan error', report: `${res.scanError}${res.report ? `\n${res.report}` : ''}` });
@@ -1103,13 +1107,16 @@ const runScan = async (skillDirs, keyOf, reviews, trustedBaselineDir) => {
       } else if (res.unreviewed.length) {
         rejected.set(dir, { rule: 'unreviewed baseline acceptance', at: findingAt(res.unreviewed[0]), report: res.report });
         console.log(`SkillSpector rejected ${dir}: its shipped baseline accepts ${res.unreviewed.length} finding(s) above MEDIUM that no review entry covers; the skill is left out of this install.`);
-      } else if (res.lookupLimited === true) {
-        // The flag rejects, never the presence of a diagnostic path: a static output_limit
-        // entry whose path is missing or unreadable proves the same incompleteness and must
-        // not fall through to a cached pass.
-        const files = res.lookupPaths.length > 0 ? res.lookupPaths.join(', ') : 'unnamed files';
+      } else if (res.uncovered.some(u => u.code === 'output_limit')) {
+        // A starved dependency lookup rejects until a review entry covers it; scanOne already
+        // dropped the covered gaps, so whatever remains proves incompleteness and must not
+        // fall through to a cached pass. An entry whose path is missing or unreadable has no
+        // key, so no entry can cover it.
+        const starved = res.uncovered.filter(u => u.code === 'output_limit');
+        const named = starved.map(u => u.path).filter(p => p !== '?' && p !== '');
+        const files = named.length > 0 ? named.join(', ') : 'unnamed files';
         const why = `the scanner's dependency lookups stopped at their query budget, so advisory coverage is incomplete for ${files}`;
-        rejected.set(dir, { rule: 'incomplete dependency coverage', at: res.lookupPaths.length > 0 ? res.lookupPaths[0] : undefined, report: `SkillSpector scan of ${dir} is incomplete: ${why}.\n${res.report}` });
+        rejected.set(dir, { rule: 'incomplete dependency coverage', at: named[0], report: `SkillSpector scan of ${dir} is incomplete: ${why}.\n${res.report}` });
         console.log(`SkillSpector rejected ${dir}: ${why}; the skill is left out of this install.`);
       } else if (res.uncovered.length > 0) {
         // Content the scan never inspected but the install would write: the empty finding
@@ -1119,6 +1126,9 @@ const runScan = async (skillDirs, keyOf, reviews, trustedBaselineDir) => {
         rejected.set(dir, { rule: 'incomplete scan coverage', at: res.uncovered[0].path, report: `SkillSpector scan of ${dir} is incomplete: ${why}.\n${res.report}` });
         console.log(`SkillSpector rejected ${dir}: ${why}; the skill is left out of this install.`);
       } else {
+        // A reviewed lookup gap keeps its visibility on the pass too: the report block counts
+        // it as reviewed, and this line names the accepted files in the deploy log.
+        if (res.starvedAccepted.length > 0) console.log(`SkillSpector accepted a reviewed coverage gap for ${dir}: advisory lookups incomplete for ${res.starvedAccepted.join(', ')} (output_limit, covered by a review entry); the install proceeds.`);
         passes[/** @type {string} */ (keys.get(dir))] = true;
         recordPass(passes);
       }
