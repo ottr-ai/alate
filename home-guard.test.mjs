@@ -48,13 +48,9 @@ const WATCHED = ['.alate', '.agents', '.omp'];
 // layers, current, the rest of a browser profile — is checked for presence and mtime.
 // Under .alate/layers only each layer's .omp runtime tree is live state (see layerOmpLive
 // below); the layer's manifest files and token-reminders.json stay checked.
-// The flat .omp runtime predicate, reused for the layer layout below. debug/ holds
-// <pid>.ready handshake files that a live omp session creates and removes for every
-// session on the machine (the 2026-12-31 chain run lost its final check to
-// debug/160.ready from the live worker itself), so it is live state like run/.
+// The flat .omp runtime predicate, reused for the layer layout below.
 const OMP_LIVE = rel => rel === 'logs' || rel.startsWith('logs/') || rel === 'cache' || rel.startsWith('cache/')
   || rel === 'run' || rel.startsWith('run/')
-  || rel === 'debug' || rel.startsWith('debug/')
   || rel === 'context-mode' || rel.startsWith('context-mode/')
   || rel === 'agent/custom-session-files' || rel.startsWith('agent/custom-session-files/')
   || rel === 'snapcompact-savings.jsonl'
