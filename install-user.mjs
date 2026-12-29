@@ -1809,7 +1809,7 @@ try {
       if (bytes === null) return null;
       let text = bytes.toString('utf8');
       if (rel === 'omp/agent/config.yml') text = withoutMemoryBackend(withoutDeploymentBlocks(text));
-      return fingerprint(rel, Buffer.from(remapHomePaths(text, machineSrc, /** @type {string} */ (newLayerDir)), 'utf8'));
+      return fingerprint(rel, Buffer.from(remapHomePaths(text, machineSrc, /** @type {string} */ (newLayerDir), /\.json$/i.test(rel)), 'utf8'));
     }
     return machineFingerprint(rel, bytes);
   };
@@ -1933,7 +1933,7 @@ try {
     }
     // The remap prefix must spell the home exactly as forTarget rooted it above, so a
     // non-canonical --home still re-roots once; the layer side is canonical.
-    if (layerMode && /\.(?:json|ya?ml)$/.test(planRel)) snapshot = Buffer.from(remapHomePaths(snapshot.toString('utf8'), home, /** @type {string} */ (newLayerDir)), 'utf8');
+    if (layerMode && /\.(?:json|ya?ml)$/i.test(planRel)) snapshot = Buffer.from(remapHomePaths(snapshot.toString('utf8'), home, /** @type {string} */ (newLayerDir), /\.json$/i.test(planRel)), 'utf8');
     // config.yml's top-level hindsight:/alate: blocks are deployment settings that stay on the
     // target: the snapshot never carries them (capture strips them), and the machine's own ride
     // along on every install. In layer mode they come from the live layer's config, the fresh
@@ -2018,7 +2018,14 @@ try {
       if (note) notes.push(note);
       return true;
     };
-    if (have === want && !layerMode) plan.push(['unchanged', dest, null, itemKey, null, repoRel]);
+    if (have === want && !layerMode) {
+      // The unchanged branch installs the same bytes, so it passes the same gate: a
+      // manifest that a fresh link now makes escaping rejects (and the sweep deletes
+      // the record-matching copy), and the entry verdicts stay in the report on every
+      // provision, not only the first (specs/foreign-agent-manifests.md).
+      if (isManifestRel(planRel) && !gateManifest(itemKey, planRel, /** @type {'marketplace' | 'plugin' | 'hooks' | 'mcp'} */ (mKind), src, manifestRoot)) return;
+      plan.push(['unchanged', dest, null, itemKey, null, repoRel]);
+    }
     else if (layerMode && haveLayer === want) { if (!planInstalled(src)) return; }
     else if (layerMode && machineBytes !== null && !record) {
       // A machine change beyond the deployment blocks is never a refusal in layer mode:
@@ -2049,13 +2056,14 @@ try {
             if (gated.dropped) notes.push(`user/${planRel}: dropped skills.customDirectories from the kept machine copy (the skill gates never judge those folders)`);
             keptBytes = Buffer.from(gated.text, 'utf8');
           }
-          if (/\.(?:json|ya?ml)$/.test(planRel)) keptBytes = Buffer.from(remapHomePaths(keptBytes.toString('utf8'), machineSrc, /** @type {string} */ (newLayerDir)), 'utf8');
+          if (/\.(?:json|ya?ml)$/i.test(planRel)) keptBytes = Buffer.from(remapHomePaths(keptBytes.toString('utf8'), machineSrc, /** @type {string} */ (newLayerDir), /\.json$/i.test(planRel)), 'utf8');
           if (!planInstalled(keptBytes, `machine change kept: ${readDest} (--force takes the snapshot)`)) return;
           machineKeptRels.add(planRel);
         }
       }
     }
     else if (have === null || record || force) { if (!planInstalled(src)) return; }
+    else if (isManifestRel(planRel) && !gateManifest(itemKey, planRel, /** @type {'marketplace' | 'plugin' | 'hooks' | 'mcp'} */ (mKind), src, manifestRoot)) return;
     else conflicts.push(dest);
     current[planRel] = want;
   };

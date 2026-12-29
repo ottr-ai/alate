@@ -88,6 +88,17 @@ Follows specs/provision-item-by-item.md:
   no-origin manifest leaves no plan entry, no manifest record, and no
   conflict: the standard deletion path removes a previously installed,
   record-matching copy.
+- The layer remap (`remapHomePaths`) rewrites the home prefix to the layer
+  prefix in `.json`/`.yml`/`.yaml` snapshot and kept-machine bytes before
+  the gate judges them, matched without case on the extension (a
+  `.MCP.JSON` remaps like `.mcp.json`), and both spellings of the home
+  remap: the raw form (YAML plain scalars) and the JSON-escaped form (a
+  quote or a backslash in the canonical home name escapes inside a JSON
+  string, so a quote-free `--home` alias whose canonical name holds a quote
+  still re-roots), with the inserted layer path taking the spelling of the
+  occurrence it replaces. When the two spellings are identical one pass
+  runs: the layer directory lives under the home, so a second pass would
+  find the raw home again inside the just-inserted layer path.
 - Order per file: no-origin first (at the walk), then structure (at the
   write boundary). A manifest that is both uncovered and broken reports
   `no origin`.
@@ -138,16 +149,19 @@ Path form and containment, every kind:
 - Path reference: the slash-normalized value carries a separator anywhere
   (a directory prefix without a leading dot is still a path into the tree)
   or takes the drive form.
-- Containment resolves the value from its kind's base directory inside the
-  root and follows the symlinks that exist: the gate real-paths the target,
-  or the deepest existing ancestor when the leaf does not exist, and
-  compares against the real root. A reference through an in-root symlink
-  that resolves outside the root escapes. An existing component that cannot
-  be resolved at all — a dangling or looping symlink — fails closed and
+- Containment runs on one fail-closed canonical resolution used for the
+  root, the kind's base directory, and every target alike: the realpath of
+  the deepest existing ancestor with the missing tail appended by text, or
+  null on any error. Canonicalizing the root itself keeps a fresh in-place
+  home below a symlinked parent from false-escaping (the comparison runs
+  between two spellings of the same tree). An unresolvable path — a
+  dangling or looping symlink, a permission wall — fails closed and
   escapes, because a write through it could land anywhere while the text
-  stays inside; a component that does not exist resolves by text. The value
-  is judged on both readings of its bytes: the platform reading (Node
-  resolves a backslash literally on POSIX) and the slash-normalized reading
+  stays inside; a component that does not exist resolves by text. A NUL
+  byte in any judged path string gets the named rule `manifest path is
+  invalid` before any resolution. The value is judged on both readings of
+  its bytes: the platform reading (Node resolves a backslash literally on
+  POSIX) and the slash-normalized reading
   (the same bytes install on a Windows target, where the backslashes are
   separators), and the value escapes when either reading escapes. The
   boundary is segment-wise: a home child named `..assets` is relative text
@@ -208,12 +222,22 @@ Hooks manifest (`hooks.json`):
   present and not a string.
 - `hooks command is missing` — an inner entry with `type: "command"` that
   names no `command`.
-- For each path reference in the command line — quoted segments are
-  extracted whole first (single or double quotes, backslash escapes
-  honored), so a quoted path with a space is judged as one value and never
-  as fragments, then bare whitespace runs — the executable reference is
-  containment-only: `hooks command path escapes the home` when it resolves
-  outside the root. An absolute command inside the root passes.
+- For each word of the command line, parsed the way a POSIX shell splits
+  it: quotes concatenate into the running word (`./a"b c"d` is one word
+  `./ab cd`), so a quoted path with a space is judged as the whole path and
+  never as fragments; backslash rules follow the quoting context (unquoted
+  `\x` escapes x, single quotes keep every byte literal, double quotes
+  escape only `$`, a backtick, `"`, `\`, and newline); an unquoted operator
+  (`|`, `&`, `;`, `<`, `>`, and their pairs) ends the word and stands for
+  itself, so a redirection target is a word of its own. An unquoted
+  Windows-rooted spelling is a plain word on POSIX but a path on a Windows
+  target, so each word carries its raw bytes beside the POSIX reading and
+  is judged on both. A word is a path reference when any reading carries a
+  separator anywhere or takes the drive form, or when the word is a
+  redirection target (the shell opens that name in the working directory,
+  so it is a local path reference even without a separator); the reference
+  is containment-only: `hooks command path escapes the home` when it
+  resolves outside the root. An absolute command inside the root passes.
 - Entries: every inner entry is enumerated as an item, whatever its verdict
   (see Verdict completeness). A failing entry rejects its own item and the
   file item; the file never installs.
@@ -231,23 +255,34 @@ MCP config (`.mcp.json` under `agents/`):
   executable reference is containment-only: an absolute command inside the
   root passes; a bare word (`npx figma-mcp`) is a program name, not a path,
   and passes.
+- `mcp args is not an array` — `args` present, not an array.
 - `mcp arg path escapes the home` — a string `args` entry that is a path
   reference and resolves outside the root, at `mcpServers.<name>.args[<i>]`.
-  A non-string arg is not a path reference and passes.
-- `env` values stay ungated: they are arbitrary strings (flags, URLs,
-  search paths), not path references by convention; a path-looking value is
-  accepted risk, recorded here.
+  A long option carries its value inline (`--config=/etc/x` names /etc/x),
+  so the substring after the first `=` is judged like the whole token. A
+  non-string arg is not a path reference and passes.
+- `mcp env is not an object` — `env` present, not a plain object.
+- `mcp env path escapes the home` — a string `env` value that is a path
+  reference (whole, or after its first `=`) and resolves outside the root,
+  at `mcpServers.<name>.env.<KEY>`. Environment values name local files too
+  (Node reads the file named by `NODE_EXTRA_CA_CERTS`), so a path-form value
+  resolves under the same rules.
 
 ## Readers (fail-before tests per entry path)
 
 The change legalizes a new source shape under the `agents/` tree. The
 readers:
 
-1. The write boundary (planSnapshotRel in install-user.mjs): every
-   `installed` entry for a manifest-kind rel is gated once, on its final
-   bytes (the post-remap post-render snapshot bytes, or the post-remap kept
-   machine bytes), against the root the file lands in. The walk's coverage
-   check is the other half. Fail-before tests below.
+1. The write boundary (planSnapshotRel in install-user.mjs): every plan
+   branch that answers a manifest-kind rel is gated — the `installed`
+   branches on their exact final bytes (the post-remap post-render snapshot
+   bytes, or the post-remap kept machine bytes), the in-place `unchanged`
+   branch on the snapshot bytes (a manifest that a fresh link now makes
+   escaping rejects, and the entry verdicts stay in the report on every
+   provision), and the `conflict` branch on the snapshot bytes (an invalid
+   manifest rejects its item instead of reaching the conflict abort) — all
+   against the root the file lands in. The walk's coverage check is the
+   other half. Fail-before tests below.
 2. The origin gate coverage predicate (lib/data.mjs `originGate`): the new
    `covers` field. Tests pin: an upstreams.json path glob covers a manifest
    rel and it installs beside an uncovered sibling, a non-matching glob does
@@ -378,14 +413,24 @@ j. Case variants of every kind (`Agents/`, `Marketplace.JSON`,
 k. In layer mode, a machine-edited manifest kept from the live layer
    (`machine change kept`) passes the gate on its kept bytes: an escaping
    edit rejects the item and never lands in the new layer, with the kept
-   file's own hook entries reported; a clean manifest beside a live-layer
-   symlink that points outside installs, because the gate resolves against
-   the new layer; a remap that breaks the JSON (a layer path holding a
-   quote) rejects with `manifest JSON unparsable`; a dangling symlink on a
-   referenced path rejects; a POSIX backslash name that symlinks out
-   rejects on its platform reading; a quoted command path holding a space
-   escapes as one value; a drive-form marketplace source rejects as not
-   relative.
+   file's own hook entries reported; a clean manifest beside a symlink that
+   exists only outside the installed tree (in the live layer or the shared
+   home) installs, because the gate resolves against the root the file
+   lands in; a case-variant extension (`.MCP.JSON`) remaps like the
+   lowercase spelling and installs layer-canonical; a quote-free home alias
+   whose canonical name holds a double quote remaps through the
+   JSON-escaped spelling and installs valid; a dangling or looping symlink
+   on a referenced path rejects fail-closed; a POSIX single-quoted
+   backslash name that symlinks out rejects on its platform reading; a
+   quoted command path holding a space escapes as one value; a no-space
+   redirection target (`hi>/tmp/evil`) is judged as the path the shell
+   opens; a drive-form marketplace source rejects as not relative; an
+   option value after `=` and a path-form env value resolve under the same
+   containment; a NUL byte in any judged path names `manifest path is
+   invalid` instead of an uncaught throw; a fresh in-place home under a
+   symlinked parent installs (the root canonicalizes); a second provision
+   keeps the hook entry rows; an invalid snapshot manifest whose machine
+   copy differs rejects its item instead of aborting on the conflict.
 l. Interface asset paths (`logo`, `screenshots`) get the same three rules as
    the surface keys.
 m. Value secrecy: no problem why text quotes the offending value; the parse
