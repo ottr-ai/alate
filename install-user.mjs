@@ -1552,6 +1552,35 @@ try {
   // every rel of a rejected skill and keeps judging Markdown outside skill folders per
   // file; skillRelPrefixes names that boundary for both.
   const skillRelPrefixes = skillDirs.map(dir => relative(userRoot, dir).split(sep).join('/'));
+  // The manifest gate for one candidate's bytes: no origin first, then structure
+  // (specs/foreign-agent-manifests.md). False when the item and every hooks entry are
+  // rejected; true when the bytes may install, with every clean entry registered. The
+  // caller gates the bytes that will actually install — the snapshot render, or a kept
+  // machine copy in layer mode — so a machine-edited manifest never rides a layer
+  // ungated, and the entry verdicts always describe the installed file. A rejected
+  // file gives EVERY enumerated entry a verdict: its own problems, or the rejection
+  // that prevents its installation. Problem texts front the item's own label, like
+  // the existing gates.
+  /** @param {string} itemLabel @param {string} planRel @param {'marketplace' | 'plugin' | 'hooks' | 'mcp'} mKind @param {Buffer} bytes @returns {boolean} */
+  const gateManifest = (itemLabel, planRel, mKind, bytes) => {
+    if (!gate.covers(itemLabel)) {
+      failItem(itemLabel, 'no-origin', null, null, gate.hints?.[itemLabel] ?? null);
+      return false;
+    }
+    const gated = manifestProblems(mKind, itemLabel, planRel, bytes, home);
+    const failing = gated.entries.filter(e => e.problems.length);
+    const first = gated.problems[0] ?? failing[0]?.problems[0];
+    if (!first) {
+      for (const e of gated.entries) manifestEntryFile.set(`${itemLabel} "${e.id}"`, itemLabel);
+      return true;
+    }
+    for (const e of gated.entries) {
+      if (e.problems.length) failItem(`${itemLabel} "${e.id}"`, 'rejected', e.problems[0].rule, e.problems[0].at, e.problems.map(p => `${itemLabel} "${e.id}": ${p.rule}; ${p.why}`).join('\n'));
+      else failItem(`${itemLabel} "${e.id}"`, 'rejected', first.rule, first.at, `${itemLabel} "${e.id}": ${first.rule}; ${first.why}; not installed: the file is rejected`);
+    }
+    failItem(itemLabel, 'rejected', first.rule, first.at, [...gated.problems, ...failing.flatMap(e => e.problems)].map(p => `${itemLabel}: ${p.rule}; ${p.why}`).join('\n'));
+    return false;
+  };
   for (const dir of skillDirs) {
     if (rejectedSkills.has(dir)) continue;
     const key = skillKey(userRoot, dir);
@@ -1875,29 +1904,7 @@ try {
     // their own; a failing entry rejects its own item and the file too.
     const mKind = manifestKind(planRel);
     if (mKind && !skillRelPrefixes.some(p => planRel === p || planRel.startsWith(`${p}/`))) {
-      const itemLabel = `user/${planRel}`;
-      if (!gate.covers(itemLabel)) {
-        failItem(itemLabel, 'no-origin', null, null, gate.hints?.[itemLabel] ?? null);
-        return;
-      }
-      const gated = manifestProblems(mKind, itemLabel, planRel, target.bytes, home);
-      // Every problem text fronts its item's own label, like the existing gates: the
-      // file label for file problems, the file label plus the quoted entry id for entry
-      // problems, and the file label alone on the file item an entry's failure also
-      // rejects.
-      /** @param {{ rule: string, at: string | null, why: string }[]} ps */
-      const fileText = ps => ps.map(p => `${itemLabel}: ${p.rule}; ${p.why}`).join('\n');
-      if (gated.problems.length) {
-        failItem(itemLabel, 'rejected', gated.problems[0].rule, gated.problems[0].at, fileText(gated.problems));
-        return;
-      }
-      const failing = gated.entries.filter(e => e.problems.length);
-      if (failing.length) {
-        for (const e of failing) failItem(`${itemLabel} "${e.id}"`, 'rejected', e.problems[0].rule, e.problems[0].at, e.problems.map(p => `${itemLabel} "${e.id}": ${p.rule}; ${p.why}`).join('\n'));
-        failItem(itemLabel, 'rejected', failing[0].problems[0].rule, failing[0].problems[0].at, fileText(failing.flatMap(e => e.problems)));
-        return;
-      }
-      for (const e of gated.entries) manifestEntryFile.set(`${itemLabel} "${e.id}"`, itemLabel);
+      if (!gateManifest(`user/${planRel}`, planRel, mKind, target.bytes)) return;
     }
     // Captured config can point at absolute paths in the capture home; a layer re-roots them
     // so a turn pinned to the layer resolves files under its own path.
@@ -2023,6 +2030,10 @@ try {
             keptBytes = Buffer.from(gated.text, 'utf8');
           }
           if (/\.(?:json|ya?ml)$/.test(planRel)) keptBytes = Buffer.from(remapHomePaths(keptBytes.toString('utf8'), machineSrc, /** @type {string} */ (newLayerDir)), 'utf8');
+          // The kept bytes are the bytes that install, so they pass the same manifest
+          // gate as the snapshot: a machine-edited manifest never rides a layer past
+          // its structure gate (specs/foreign-agent-manifests.md).
+          if (mKind && !skillRelPrefixes.some(p => planRel === p || planRel.startsWith(`${p}/`)) && !gateManifest(itemKey, planRel, mKind, keptBytes)) return;
           plan.push(['installed', dest, keptBytes, itemKey, layerLabel(planRel, keptBytes, haveLayer), repoRel]);
           notes.push(`machine change kept: ${readDest} (--force takes the snapshot)`);
           machineKeptRels.add(planRel);

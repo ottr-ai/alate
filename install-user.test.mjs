@@ -11,7 +11,7 @@ import { tmpdir, homedir, availableParallelism } from 'node:os';
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CAPTURE_ROOTS, dirIdentity, fingerprint, forAll, forTarget, keepTemp, makeDirInside, nextLayerCounter, readMachineFile, remapHomePaths, sameContent, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, writeFileInside } from './lib/data.mjs';
+import { CAPTURE_ROOTS, dirIdentity, fingerprint, forAll, forTarget, keepTemp, makeDirInside, manifestKind, manifestProblems, nextLayerCounter, readMachineFile, remapHomePaths, sameContent, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, writeFileInside } from './lib/data.mjs';
 import { BREAK_UI_BASELINE, BREAK_UI_P1_KEY, BREAK_UI_SKILL_MD } from './install-user.fixtures.mjs';
 
 const tmp = mkdtempSync(join(tmpdir(), 'alate-install-'));
@@ -31,6 +31,67 @@ mkdirSync(childHome);
 // default env for the rest. The real-scanner sections discover a pinned build through
 // SKILLSPECTOR_VENV or PATH instead.
 delete process.env.SKILLSPECTOR_BIN;
+// Platform-independent unit coverage for the manifest gate (specs/foreign-agent-manifests.md):
+// the provision-level block further down needs the POSIX scanner stub and skips Windows (the
+// scan gate refuses without a trusted scanner — the shipped skills are scanned on every run),
+// so the kind match and the structure rules are pinned here on every platform: no spawn, no
+// scanner, no filesystem beyond a fake home the gate only realpaths (nonexistent ancestors
+// fall back to text resolution, so nothing is created).
+const unitHome = join(tmp, 'unit-home');
+const unitGate = (kind, rel, json) => manifestProblems(kind, `user/${rel}`, rel, Buffer.from(json), unitHome);
+// Kind match by file name at any depth under agents/, case-insensitive, plugin.json only as
+// .codex-plugin/plugin.json; exemption only for files inside a skill dir, never for a file
+// directly inside the skills root (blockers 9-14).
+assert.equal(manifestKind('Agents/Plugins/Marketplace.JSON'), 'marketplace', 'the marketplace kind match is case-insensitive');
+assert.equal(manifestKind('agents/plugins/x/.Codex-Plugin/Plugin.JSON'), 'plugin', 'the plugin kind match is case-insensitive');
+assert.equal(manifestKind('agents/plugins/HOOKS.json'), 'hooks', 'the hooks kind match is case-insensitive');
+assert.equal(manifestKind('agents/plugins/.MCP.json'), 'mcp', 'the mcp kind match is case-insensitive');
+assert.equal(manifestKind('agents/skills/hooks.json'), 'hooks', 'a manifest directly inside the skills root is not exempt');
+assert.equal(manifestKind('agents/skills/demo/hooks.json'), null, 'a manifest inside a skill dir stays exempt');
+assert.equal(manifestKind('agents/skills/demo/SKILL.md'), null);
+assert.equal(manifestKind('omp/agent/config.yml'), null);
+assert.equal(manifestKind('agents/plugins/foo/other.json'), null, 'a non-manifest file name never matches');
+// MCP command values get the same path rules as every other manifest path (blocker 4); the
+// fixtures sit at agents/plugins/, so three ".." reach the home and four leave it.
+const mcpAbsolute = unitGate('mcp', 'agents/plugins/.mcp.json', '{"mcpServers":{"f":{"command":"/usr/bin/f"}}}');
+assert.equal(mcpAbsolute.problems[0].rule, 'mcp command path is not relative', 'an absolute mcp command is not relative');
+const mcpEscape = unitGate('mcp', 'agents/plugins/.mcp.json', '{"mcpServers":{"f":{"command":"../../../../f.sh"}}}');
+assert.equal(mcpEscape.problems[0].rule, 'mcp command path escapes the home');
+const mcpShapes = unitGate('mcp', 'agents/plugins/.mcp.json', '{"mcpServers":{"a":"npx f","b":["x"],"c":null}}');
+assert.equal(mcpShapes.problems.length, 3, 'a string, an array, and null server value each reject');
+for (const name of ['a', 'b', 'c'])
+  assert.ok(mcpShapes.problems.some(p => p.rule === 'mcp server is not an object' && p.at === `mcpServers.${name}`), `the server value at mcpServers.${name} is not an object`);
+// Plugin interface asset paths are gated like every surface key; composerIcon stays clean.
+const iface = unitGate('plugin', 'agents/plugins/unit/.codex-plugin/plugin.json', '{"interface":{"logo":"/tmp/evil.png","composerIcon":"./ok.png","screenshots":["/tmp/s.png"]}}');
+assert.ok(iface.problems.some(p => p.rule === 'plugin interface logo path is not relative'), 'an absolute interface logo rejects');
+assert.ok(iface.problems.some(p => p.rule === 'plugin interface screenshots path is not relative'), 'an absolute interface screenshots entry rejects');
+assert.ok(iface.problems.every(p => !JSON.stringify(p).includes('composerIcon')), 'the in-home composerIcon path produces no problem');
+assert.ok(!JSON.stringify(iface).includes('/tmp/evil.png'), 'the why never quotes the raw value');
+// Hooks command tokens, quoted forms, and Windows backslash forms are path references too
+// (blockers 6-8); every inner entry is enumerated as its own item.
+const hookToken = unitGate('hooks', 'agents/plugins/hooks.json', JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: 'sh ../../../../evil.sh' }] }] } }));
+assert.equal(hookToken.entries[0].problems[0].rule, 'hooks command path escapes the home', 'a tokenized command still names its path');
+assert.ok(!JSON.stringify(hookToken).includes('evil.sh'), 'the why never quotes the raw command');
+const hookQuoted = unitGate('hooks', 'agents/plugins/hooks.json', JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: '"../../../../evil2.sh"' }] }] } }));
+assert.equal(hookQuoted.entries[0].problems[0].rule, 'hooks command path escapes the home', 'a quoted command still names its path');
+const hookBackslash = unitGate('hooks', 'agents/plugins/hooks.json', JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: '..\\..\\..\\..\\evil.sh' }] }] } }));
+assert.equal(hookBackslash.entries[0].problems[0].rule, 'hooks command path escapes the home', 'a Windows backslash command still names its path');
+assert.ok(!JSON.stringify(hookBackslash).includes('evil.sh'), 'the why never quotes the raw command');
+const backslashRoot = unitGate('marketplace', 'agents/plugins/marketplace.json', JSON.stringify({ plugins: [{ name: 'x', source: { source: 'local', path: '\\usr\\share\\evil' } }] }));
+assert.equal(backslashRoot.problems[0].rule, 'marketplace source path is not relative', 'a Windows-rooted source path is not relative');
+const dotdotAssets = unitGate('marketplace', 'agents/plugins/marketplace.json', JSON.stringify({ plugins: [{ name: 'x', source: { source: 'local', path: '../../..assets' } }] }));
+assert.equal(dotdotAssets.problems.length, 0, 'a home child named ..assets is not an escape');
+const hooksMissing = unitGate('hooks', 'agents/plugins/hooks.json', '{"hooks":{"PostToolUse":[{"matcher":"Bash"}]}}');
+assert.equal(hooksMissing.problems[0].rule, 'hooks entry hooks is missing');
+assert.equal(hooksMissing.problems[0].at, 'hooks.PostToolUse[0]');
+assert.equal(hooksMissing.entries.length, 0, 'an entry without an inner hooks array enumerates no entries');
+const hooksNotArray = unitGate('hooks', 'agents/plugins/hooks.json', '{"hooks":{"PreToolUse":[{"hooks":"x"}]}}');
+assert.equal(hooksNotArray.problems[0].rule, 'hooks entry hooks is not an array');
+assert.equal(hooksNotArray.entries.length, 0);
+const commandMissing = unitGate('hooks', 'agents/plugins/hooks.json', JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: 'command' }] }] } }));
+assert.equal(commandMissing.entries[0].problems[0].rule, 'hooks command is missing');
+const unparsable = unitGate('hooks', 'agents/plugins/hooks.json', '{"hooks":');
+assert.equal(unparsable.problems[0].why, 'the bytes do not parse as JSON', 'the why carries no raw parser message');
 const sandbox = (env = process.env) => {
   // A caller HOME that differs from this process's own home is an explicit fixture
   // decision (the scanner tests couple the venv location to it); every other child, and
@@ -4827,7 +4888,10 @@ exit 0
   // item, each hooks command entry one more (the quoted MCP-server suffix form), structure
   // problems are named rules with a JSON position, a manifest the upstreams gate does not
   // cover is `no origin`, and a hooks.json inside a skill dir stays with its skill item —
-  // never manifest-gated.
+  // never manifest-gated. This provision-level block stays under the scanned guard because
+  // the scan gate refuses without a trusted scanner even for a zero-skill snapshot (the
+  // shipped skills are scanned on every run) and the POSIX stub cannot run on Windows; the
+  // unit block at the top of the file pins the platform-independent behavior.
   if (scanned) {
     const fmData = join(tmp, 'data-manifests');
     const fmHome = join(tmp, 'home-manifests');
@@ -4891,6 +4955,7 @@ exit 0
     assert.ok(dRun.r.stdout.includes('user/agents/plugins/marketplace.json — rejected: marketplace source path is not relative at plugins[0].source.path'), dRun.r.stdout);
     assert.ok(!existsSync(join(fmHome, '.agents/plugins/marketplace.json')), 'the rejected marketplace never lands');
     assert.equal(fmItem(dRun, 'user/agents/plugins/marketplace.json').at, 'plugins[0].source.path');
+    assert.ok(!JSON.stringify(dRun.items).includes('/usr/share/evil'), 'the results never quote the rejected value');
     // (spec e) A relative source path that resolves outside the home escapes; the relative
     // in-home ./installed/figma path beside it, and alone, installs.
     putF('agents/plugins/marketplace.json', escapeMarketplace);
@@ -4898,6 +4963,7 @@ exit 0
     assert.equal(eRun.r.status, 1);
     assert.ok(eRun.r.stdout.includes('user/agents/plugins/marketplace.json — rejected: marketplace source path escapes the home at plugins[0].source.path'), eRun.r.stdout);
     assert.ok(!existsSync(join(fmHome, '.agents/plugins/marketplace.json')), 'the escaping marketplace never lands');
+    assert.ok(!JSON.stringify(eRun.items).includes('../../../evil'), 'the results never quote the rejected value');
     putF('agents/plugins/marketplace.json', cleanMarketplace);
     const e2Run = runFm();
     assert.equal(e2Run.r.status, 0, e2Run.r.stderr);
@@ -4918,6 +4984,7 @@ exit 0
     assert.equal(fmItem(fRun, 'user/agents/plugins/foo/hooks.json').rule, 'hooks command path escapes the home');
     assert.equal(fmItem(fRun, 'user/agents/plugins/foo/hooks.json').at, 'hooks.PostToolUse[0].hooks[0].command');
     assert.ok(fmItem(fRun, 'user/agents/plugins/foo/hooks.json').report.startsWith('user/agents/plugins/foo/hooks.json: hooks command path escapes the home; '), 'the file report carries the entry problem texts');
+    assert.ok(!JSON.stringify(fRun.items).includes('../../../../evil.sh'), 'the results never quote the rejected value');
     putF('agents/plugins/foo/hooks.json', cleanHooks);
     const f2Run = runFm();
     assert.equal(f2Run.r.status, 0, f2Run.r.stderr);
@@ -4936,8 +5003,8 @@ exit 0
     assert.equal(fmItem(gRun, 'user/agents/plugins/gparse/hooks.json').at, null, 'an unparsable manifest has no JSON position');
     rmSync(join(fmData, 'user/agents/plugins/gparse'), { recursive: true });
     rmSync(join(fmData, 'user/agents/plugins/garr'), { recursive: true });
-    // (spec i) MCP config: mcpServers must be an object, command values must be strings, and
-    // an absolute command is a legitimate executable reference that passes.
+    // (spec i) MCP config: mcpServers must be an object and command values must be strings;
+    // command paths get the same relative/containment rules as every manifest path (blocker 4).
     putF('agents/plugins/baz/.mcp.json', JSON.stringify({ mcpServers: [] }));
     const i1Run = runFm();
     assert.equal(i1Run.r.status, 1);
@@ -4947,10 +5014,121 @@ exit 0
     const i2Run = runFm();
     assert.equal(i2Run.r.status, 1);
     assert.ok(i2Run.r.stdout.includes('user/agents/plugins/baz/.mcp.json — rejected: mcp command is not a string at mcpServers.figma.command'), i2Run.r.stdout);
+    // (blocker 4) An absolute mcp command is a path reference now: it rejects like any other
+    // absolute manifest path (this replaces the pre-card pass assertion).
     putF('agents/plugins/baz/.mcp.json', JSON.stringify({ mcpServers: { figma: { command: '/usr/local/bin/figma-mcp', args: ['serve'] } } }));
     const i3Run = runFm();
-    assert.equal(i3Run.r.status, 0, i3Run.r.stderr);
-    assert.ok(existsSync(join(fmHome, '.agents/plugins/baz/.mcp.json')), 'an absolute command passes: an executable reference gets no path rules');
+    assert.equal(i3Run.r.status, 1);
+    assert.ok(i3Run.r.stdout.includes('user/agents/plugins/baz/.mcp.json — rejected: mcp command path is not relative at mcpServers.figma.command'), i3Run.r.stdout);
+    assert.ok(!existsSync(join(fmHome, '.agents/plugins/baz/.mcp.json')), 'the absolute-command mcp config never lands');
+    assert.equal(fmItem(i3Run, 'user/agents/plugins/baz/.mcp.json').rule, 'mcp command path is not relative');
+    rmSync(join(fmData, 'user/agents/plugins/baz'), { recursive: true });
+    // (blocker 2) Containment is checked on the real path, not the text: a symlinked name
+    // inside the plugins dir that points outside the home makes a textually in-home source
+    // path escape.
+    mkdirSync(join(fmHome, '.agents/plugins'), { recursive: true });
+    rmSync(join(fmHome, '.agents/plugins/out'), { recursive: true, force: true });
+    try { symlinkSync('/tmp', join(fmHome, '.agents/plugins/out'), 'dir'); } catch { /* a filesystem without dir symlinks keeps the text boundary */ }
+    putF('agents/plugins/marketplace.json', JSON.stringify({ name: 'symlink', plugins: [{ name: 'out', source: { source: 'local', path: './out/evil' } }] }));
+    const b2Run = runFm();
+    assert.equal(b2Run.r.status, 1, 'a symlinked source path is contained on its real path');
+    assert.ok(b2Run.r.stdout.includes('user/agents/plugins/marketplace.json — rejected: marketplace source path escapes the home at plugins[0].source.path'), b2Run.r.stdout);
+    assert.ok(!existsSync(join(fmHome, '.agents/plugins/marketplace.json')), 'the symlink-escaping marketplace never lands');
+    rmSync(join(fmHome, '.agents/plugins/out'), { recursive: true, force: true });
+    // (blocker 3) The containment boundary is the home: a relative path to a home child
+    // literally named "..assets" passes and installs, where the old starts-with-".." check
+    // rejected it.
+    putF('agents/plugins/marketplace.json', JSON.stringify({ name: 'assets', plugins: [{ name: 'assets', source: { source: 'local', path: '../../..assets' } }] }));
+    const b3Run = runFm();
+    assert.equal(b3Run.r.status, 0, b3Run.r.stderr);
+    assert.ok(existsSync(join(fmHome, '.agents/plugins/marketplace.json')), 'the ..assets home child installs');
+    // (blockers 15-17) Missing and non-array inner hooks tables, a missing command, and
+    // non-object mcpServers values each reject under their own rule.
+    putF('agents/plugins/hmis/hooks.json', '{"hooks":{"PostToolUse":[{"matcher":"Bash"}]}}');
+    putF('agents/plugins/harr/hooks.json', '{"hooks":{"PreToolUse":[{"hooks":"x"}]}}');
+    putF('agents/plugins/hnoc/hooks.json', JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: 'command' }] }] } }));
+    putF('agents/plugins/mstr/.mcp.json', '{"mcpServers":{"f":"npx f","g":["x"],"h":null}}');
+    const b5Run = runFm();
+    assert.equal(b5Run.r.status, 1);
+    assert.ok(b5Run.r.stdout.includes('user/agents/plugins/hmis/hooks.json — rejected: hooks entry hooks is missing at hooks.PostToolUse[0]'), b5Run.r.stdout);
+    assert.ok(b5Run.r.stdout.includes('user/agents/plugins/harr/hooks.json — rejected: hooks entry hooks is not an array at hooks.PreToolUse[0]'), b5Run.r.stdout);
+    assert.ok(b5Run.r.stdout.includes('user/agents/plugins/hnoc/hooks.json "PostToolUse[0]/0" — rejected: hooks command is missing'), b5Run.r.stdout);
+    assert.ok(b5Run.r.stdout.includes('user/agents/plugins/mstr/.mcp.json — rejected: mcp server is not an object at mcpServers.f'), b5Run.r.stdout);
+    for (const p of ['plugins/hmis/hooks.json', 'plugins/harr/hooks.json', 'plugins/hnoc/hooks.json', 'plugins/mstr/.mcp.json'])
+      assert.ok(!existsSync(join(fmHome, '.agents', p)), `${p} never lands`);
+    assert.ok(!JSON.stringify(b5Run.items).includes('npx f'), 'the results never quote the rejected value');
+    for (const name of ['hmis', 'harr', 'hnoc', 'mstr']) rmSync(join(fmData, 'user/agents/plugins', name), { recursive: true });
+    // (blocker 18) A file-level problem (a non-array event list) still enumerates the clean
+    // entry under the file's rejection: the entry item carries the file verdict.
+    putF('agents/plugins/hev/hooks.json', JSON.stringify({ hooks: { Bad: 'x', Good: [{ hooks: [{ type: 'command', command: './ok.sh' }] }] } }));
+    const b6Run = runFm();
+    assert.equal(b6Run.r.status, 1);
+    assert.ok(b6Run.r.stdout.includes('user/agents/plugins/hev/hooks.json — rejected: hooks event list is not an array at hooks.Bad'), b6Run.r.stdout);
+    const b6Entry = fmItem(b6Run, 'user/agents/plugins/hev/hooks.json "Good[0]/0"');
+    assert.ok(b6Entry, 'the clean entry of a rejected file is still an item');
+    assert.equal(b6Entry.status, 'rejected');
+    assert.equal(b6Entry.rule, 'hooks event list is not an array');
+    rmSync(join(fmData, 'user/agents/plugins/hev'), { recursive: true });
+    // (blocker 19) A clean sibling entry of a failing one is enumerated too, under the file
+    // rejection with a why that says it did not install.
+    putF('agents/plugins/hpar/hooks.json', JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: '../../../../evil.sh' }] }, { hooks: [{ type: 'command', command: './ok.sh' }] }] } }));
+    const b7Run = runFm();
+    assert.equal(b7Run.r.status, 1);
+    assert.ok(b7Run.r.stdout.includes('user/agents/plugins/hpar/hooks.json — rejected: hooks command path escapes the home at hooks.PostToolUse[0].hooks[0].command'), b7Run.r.stdout);
+    const b7Bad = fmItem(b7Run, 'user/agents/plugins/hpar/hooks.json "PostToolUse[0]/0"');
+    assert.ok(b7Bad && b7Bad.status === 'rejected' && b7Bad.rule === 'hooks command path escapes the home', 'the failing entry is an item of its own');
+    const b7Ok = fmItem(b7Run, 'user/agents/plugins/hpar/hooks.json "PostToolUse[1]/0"');
+    assert.ok(b7Ok, 'the clean sibling entry is enumerated beside the failing one');
+    assert.equal(b7Ok.status, 'rejected');
+    assert.equal(b7Ok.rule, 'hooks command path escapes the home');
+    assert.match(b7Ok.report, /not installed/);
+    rmSync(join(fmData, 'user/agents/plugins/hpar'), { recursive: true });
+    // (blockers 21-26) Gated whys never quote the raw value anywhere: an interface asset
+    // escape rejects without naming the path on stdout or in the results.
+    putF('agents/plugins/ilogo/.codex-plugin/plugin.json', JSON.stringify({ name: 'ilogo', interface: { logo: '/tmp/evil-logo.png' } }));
+    const b8Run = runFm();
+    assert.equal(b8Run.r.status, 1);
+    assert.ok(b8Run.r.stdout.includes('user/agents/plugins/ilogo/.codex-plugin/plugin.json — rejected: plugin interface logo path is not relative'), b8Run.r.stdout);
+    assert.ok(!b8Run.r.stdout.includes('/tmp/evil-logo.png'), 'stdout never quotes the rejected path');
+    assert.ok(!JSON.stringify(b8Run.items).includes('/tmp/evil-logo.png'), 'the results never quote the rejected path');
+    rmSync(join(fmData, 'user/agents/plugins/ilogo'), { recursive: true });
+    // (blockers 9-13) Every kind matches case-insensitively at any depth: each case-variant
+    // name gates like its canonical spelling.
+    putF('agents/plugins/cv1/Marketplace.JSON', absoluteMarketplace);
+    putF('agents/plugins/cv2/.Codex-Plugin/Plugin.JSON', evilPlugin);
+    putF('agents/plugins/cv3/Hooks.JSON', escapeHooks);
+    putF('agents/plugins/cv4/.MCP.JSON', JSON.stringify({ mcpServers: [] }));
+    putF('Agents/plugins/cv5/marketplace.json', absoluteMarketplace);
+    const b9Run = runFm();
+    assert.equal(b9Run.r.status, 1, 'every case-variant manifest name gates like its canonical spelling');
+    assert.ok(b9Run.r.stdout.includes('user/agents/plugins/cv1/Marketplace.JSON — rejected: marketplace source path is not relative at plugins[0].source.path'), b9Run.r.stdout);
+    assert.ok(b9Run.r.stdout.includes('user/agents/plugins/cv2/.Codex-Plugin/Plugin.JSON — rejected: plugin hooks path escapes the home at hooks'), b9Run.r.stdout);
+    assert.ok(b9Run.r.stdout.includes('user/agents/plugins/cv3/Hooks.JSON — rejected: hooks command path escapes the home at hooks.PostToolUse[0].hooks[0].command'), b9Run.r.stdout);
+    assert.ok(b9Run.r.stdout.includes('user/agents/plugins/cv4/.MCP.JSON — rejected: mcp servers is not an object at mcpServers'), b9Run.r.stdout);
+    assert.ok(b9Run.r.stdout.includes('user/Agents/plugins/cv5/marketplace.json — rejected: marketplace source path is not relative at plugins[0].source.path'), b9Run.r.stdout);
+    for (const dir of ['agents/plugins/cv1', 'agents/plugins/cv2', 'agents/plugins/cv3', 'agents/plugins/cv4', 'Agents/plugins/cv5'])
+      rmSync(join(fmData, 'user', dir), { recursive: true });
+    // (blocker 1) The gate runs on kept machine bytes too: a plugin manifest and hooks.json
+    // that a turn edited inside the live layer gate like snapshot bytes, and the fresh layer
+    // carries neither.
+    const lmData = join(tmp, 'data-manifest-layer');
+    const lmHome = join(tmp, 'home-manifest-layer');
+    const putL = (rel, text) => { mkdirSync(dirname(join(lmData, 'user', rel)), { recursive: true }); writeFileSync(join(lmData, 'user', rel), text); };
+    putL('omp/agent/config.yml', 'modelRoles:\n  default: zai/glm\n');
+    putL('agents/plugins/foo/.codex-plugin/plugin.json', cleanPlugin);
+    putL('agents/plugins/foo/hooks.json', cleanHooks);
+    const lmEnv = { ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv') };
+    writeStub(0);
+    r = run(['--data', lmData, '--skip-plugins', '--layer'], lmHome, lmEnv);
+    assert.equal(r.status, 0, r.stderr);
+    const lmLayer1 = realpathSync(join(lmHome, '.alate', 'current'));
+    writeFileSync(join(lmLayer1, '.agents/plugins/foo/.codex-plugin/plugin.json'), evilPlugin);
+    writeFileSync(join(lmLayer1, '.agents/plugins/foo/hooks.json'), escapeHooks);
+    r = run(['--data', lmData, '--skip-plugins', '--layer'], lmHome, lmEnv);
+    assert.equal(r.status, 1, 'kept machine bytes gate like snapshot bytes');
+    assert.ok(r.stdout.includes('user/agents/plugins/foo/.codex-plugin/plugin.json — rejected: plugin hooks path escapes the home'), r.stdout);
+    assert.ok(r.stdout.includes('user/agents/plugins/foo/hooks.json "PostToolUse[0]/0" — rejected: hooks command path escapes the home'), r.stdout);
+    assert.ok(!existsSync(join(realpathSync(join(lmHome, '.alate', 'current')), '.agents/plugins/foo')), 'the fresh layer does not carry the rejected kept manifests');
     // (spec c) A manifest rel the upstreams gate does not cover is `no origin`: the file never
     // lands and a previously installed, record-matching copy is deleted by the next run;
     // without an upstreams.json at all the same manifest passes on structure alone.
@@ -4978,21 +5156,37 @@ exit 0
     assert.equal(cmItem.rule, null);
     assert.equal(cmItem.at, null);
     assert.ok(cmItem.report == null, 'no origin hints exist here, so the item carries no report');
+    // (blocker 28, coverage pin — passes before and after) A path glob covers the manifest
+    // rels it names: the covered manifest installs while an uncovered one beside it stays
+    // `no origin`, so a blanket no-origin implementation cannot pass this run.
+    writeFileSync(join(cmData, 'upstreams.json'), `${JSON.stringify({ items: [{ name: 'manifests', kind: 'plugin', origin: 'https://github.com/example/repo', paths: ['user/agents/plugins/**'] }], own: [] }, null, 2)}\n`);
+    putM('agents/isolated/marketplace.json', JSON.stringify({ name: 'iso', plugins: [{ name: 'ok', source: { source: 'local', path: './ok' } }] }));
+    const cmResults3 = join(tmp, 'manifest-origin-3.json');
+    r = run(['--data', cmData, '--skip-plugins'], cmHome, { ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), ALATE_PROVISION_RESULTS: cmResults3 });
+    assert.equal(r.status, 1, 'the uncovered isolated manifest fails the run but not the install');
+    assert.ok(existsSync(join(cmHome, '.agents/plugins/cm/marketplace.json')), 'the glob-covered manifest installs');
+    assert.equal(JSON.parse(readFileSync(cmResults3, 'utf8')).items.find(i => i.item === 'user/agents/plugins/cm/marketplace.json').status, 'installed');
+    assert.ok(r.stdout.includes('user/agents/isolated/marketplace.json — no origin'), r.stdout);
+    assert.ok(!existsSync(join(cmHome, '.agents/isolated')), 'the uncovered isolated manifest never lands');
+    assert.equal(JSON.parse(readFileSync(cmResults3, 'utf8')).items.find(i => i.item === 'user/agents/isolated/marketplace.json').status, 'no-origin');
     // (spec h) A hooks.json inside a snapshot skill dir is the skill item's file: the skill
     // flow judges it and the manifest gate never reports for it, even for bytes that would
-    // reject at the plugin layer — while a plugin-layer manifest beside it is still gated.
+    // reject at the plugin layer — while a plugin-layer manifest beside it and a hooks.json
+    // directly inside the skills root are still gated (blocker 14).
     const skData = join(tmp, 'data-manifest-skill');
     const skHome = join(tmp, 'home-manifest-skill');
     const putS = (rel, text) => { mkdirSync(dirname(join(skData, 'user', rel)), { recursive: true }); writeFileSync(join(skData, 'user', rel), text); };
     putS('omp/agent/config.yml', 'modelRoles:\n  default: zai/glm\n');
     putS('agents/skills/demo/SKILL.md', skillText('demo'));
     putS('agents/skills/demo/hooks.json', escapeHooks);
+    putS('agents/skills/hooks.json', escapeHooks);
     putS('agents/plugins/side/.codex-plugin/plugin.json', evilPlugin);
     writeStub(0);
     const skResults = join(tmp, 'manifest-skill-results.json');
     r = run(['--data', skData, '--skip-plugins'], skHome, { ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv'), ALATE_PROVISION_RESULTS: skResults });
     assert.equal(r.status, 1, 'the plugin-layer manifest is gated while the skill-dir one is not');
     assert.ok(r.stdout.includes('user/agents/plugins/side/.codex-plugin/plugin.json — rejected: plugin hooks path escapes the home at hooks'), r.stdout);
+    assert.ok(r.stdout.includes('user/agents/skills/hooks.json — rejected: hooks command path escapes the home'), r.stdout);
     assert.ok(!r.stdout.includes('user/agents/skills/demo/hooks.json'), 'the skill-dir hooks.json is never manifest-gated');
     assert.ok(existsSync(join(skHome, '.agents/skills/demo/hooks.json')), 'the skill-dir hooks.json lands with its skill');
     assert.ok(existsSync(join(skHome, '.agents/skills/demo/SKILL.md')), 'the skill installs');
@@ -5000,6 +5194,10 @@ exit 0
     const skItems = JSON.parse(readFileSync(skResults, 'utf8'));
     assert.equal(skItems.fatal, false);
     assert.equal(skItems.items.find(i => i.item === 'user/agents/skills/demo/hooks.json'), undefined, 'no manifest item for a file inside a skill root');
+    const skStray = skItems.items.find(i => i.item === 'user/agents/skills/hooks.json "PostToolUse[0]/0"');
+    assert.ok(skStray, 'a hooks.json directly inside the skills root is gated');
+    assert.equal(skStray.status, 'rejected');
+    assert.equal(skStray.rule, 'hooks command path escapes the home');
     assert.equal(skItems.items.find(i => i.item === 'user/agents/skills/demo').status, 'installed', 'the skill item flow is unaffected');
   }
 
