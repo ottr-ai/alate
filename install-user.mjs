@@ -1885,6 +1885,7 @@ try {
       // file label for file problems, the file label plus the quoted entry id for entry
       // problems, and the file label alone on the file item an entry's failure also
       // rejects.
+      /** @param {{ rule: string, at: string | null, why: string }[]} ps */
       const fileText = ps => ps.map(p => `${itemLabel}: ${p.rule}; ${p.why}`).join('\n');
       if (gated.problems.length) {
         failItem(itemLabel, 'rejected', gated.problems[0].rule, gated.problems[0].at, fileText(gated.problems));
