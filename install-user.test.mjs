@@ -51,10 +51,11 @@ assert.equal(manifestKind('agents/skills/demo/hooks.json'), null, 'a manifest in
 assert.equal(manifestKind('agents/skills/demo/SKILL.md'), null);
 assert.equal(manifestKind('omp/agent/config.yml'), null);
 assert.equal(manifestKind('agents/plugins/foo/other.json'), null, 'a non-manifest file name never matches');
-// MCP command values get the same path rules as every other manifest path (blocker 4); the
-// fixtures sit at agents/plugins/, so three ".." reach the home and four leave it.
+// MCP command path references are containment-only (blockers 39/40): a value is judged by
+// where it resolves, never by its form; the fixtures sit at agents/plugins/, so three ".."
+// reach the home and four leave it.
 const mcpAbsolute = unitGate('mcp', 'agents/plugins/.mcp.json', '{"mcpServers":{"f":{"command":"/usr/bin/f"}}}');
-assert.equal(mcpAbsolute.problems[0].rule, 'mcp command path is not relative', 'an absolute mcp command is not relative');
+assert.equal(mcpAbsolute.problems[0].rule, 'mcp command path escapes the home', 'an absolute mcp command outside the home escapes');
 const mcpEscape = unitGate('mcp', 'agents/plugins/.mcp.json', '{"mcpServers":{"f":{"command":"../../../../f.sh"}}}');
 assert.equal(mcpEscape.problems[0].rule, 'mcp command path escapes the home');
 const mcpShapes = unitGate('mcp', 'agents/plugins/.mcp.json', '{"mcpServers":{"a":"npx f","b":["x"],"c":null}}');
@@ -92,6 +93,41 @@ const commandMissing = unitGate('hooks', 'agents/plugins/hooks.json', JSON.strin
 assert.equal(commandMissing.entries[0].problems[0].rule, 'hooks command is missing');
 const unparsable = unitGate('hooks', 'agents/plugins/hooks.json', '{"hooks":');
 assert.equal(unparsable.problems[0].why, 'the bytes do not parse as JSON', 'the why carries no raw parser message');
+// (blocker 36) A bare slash anywhere makes the value a path reference; only a resolution
+// outside the home escapes, so the same-shaped in-home reference stays clean.
+const mcpLinkEscape = unitGate('mcp', 'agents/plugins/.mcp.json', '{"mcpServers":{"f":{"command":"link/../../../../evil.sh"}}}');
+assert.equal(mcpLinkEscape.problems[0].rule, 'mcp command path escapes the home', 'an any-slash mcp command reference is containment-checked');
+const mcpLinkInHome = unitGate('mcp', 'agents/plugins/.mcp.json', '{"mcpServers":{"f":{"command":"link/evil.sh"}}}');
+assert.equal(mcpLinkInHome.problems.length, 0, 'an any-slash reference that resolves in-home stays clean (coverage pin)');
+// (blocker 38) A drive-qualified value is absolute form, never a relative path.
+const marketplaceDrive = unitGate('marketplace', 'agents/plugins/marketplace.json', JSON.stringify({ plugins: [{ name: 'x', source: { source: 'local', path: 'C:evil' } }] }));
+assert.equal(marketplaceDrive.problems[0].rule, 'marketplace source path is not relative', 'a drive-qualified path is absolute form');
+// (blockers 39/40) Absolute paths inside the containment root are clean for commands.
+const mcpInHome = unitGate('mcp', 'agents/plugins/.mcp.json', JSON.stringify({ mcpServers: { f: { command: join(unitHome, 'bin', 'tool') } } }));
+assert.equal(mcpInHome.problems.length, 0, 'an absolute mcp command inside the home passes');
+const hooksInHome = unitGate('hooks', 'agents/plugins/hooks.json', JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: join(unitHome, 'scripts', 'ok.sh') }] }] } }));
+assert.equal(hooksInHome.entries[0].problems.length, 0, 'an absolute hooks command inside the home passes');
+// (blocker 41) Interface asset positions name the interface object and the key, array
+// entries included.
+const ifaceAts = unitGate('plugin', 'agents/plugins/unit/.codex-plugin/plugin.json', '{"interface":{"logo":"/tmp/x.png","composerIcon":"/tmp/c.png","screenshots":["/tmp/s.png"]}}');
+assert.ok(ifaceAts.problems.some(p => p.rule === 'plugin interface logo path is not relative' && p.at === 'interface.logo'), 'the logo position is interface.logo');
+assert.ok(ifaceAts.problems.some(p => p.rule === 'plugin interface composerIcon path is not relative' && p.at === 'interface.composerIcon'), 'the composerIcon position is interface.composerIcon');
+assert.ok(ifaceAts.problems.some(p => p.rule === 'plugin interface screenshots path is not relative' && p.at === 'interface.screenshots[0]'), 'the screenshots position is interface.screenshots[0]');
+// (blocker 43, coverage pins) The interface rules exist at HEAD; these pin removal safety.
+const composerIconAbs = unitGate('plugin', 'agents/plugins/unit/.codex-plugin/plugin.json', '{"interface":{"composerIcon":"/tmp/c.png"}}');
+assert.ok(composerIconAbs.problems.some(p => p.rule === 'plugin interface composerIcon path is not relative'), 'an absolute composerIcon rejects (coverage pin)');
+const logoDarkAbs = unitGate('plugin', 'agents/plugins/unit/.codex-plugin/plugin.json', '{"interface":{"logoDark":"/tmp/d.png"}}');
+assert.ok(logoDarkAbs.problems.some(p => p.rule === 'plugin interface logoDark path is not relative'), 'an absolute logoDark rejects (coverage pin)');
+const logoEscape = unitGate('plugin', 'agents/plugins/unit/.codex-plugin/plugin.json', JSON.stringify({ interface: { logo: '../../../../evil.png' } }));
+assert.ok(logoEscape.problems.some(p => p.rule === 'plugin interface logo path escapes the home'), 'an escaping logo rejects (coverage pin)');
+const logoNonString = unitGate('plugin', 'agents/plugins/unit/.codex-plugin/plugin.json', '{"interface":{"logo":5}}');
+assert.ok(logoNonString.problems.some(p => p.rule === 'plugin interface logo path is not a string'), 'a non-string logo rejects (coverage pin)');
+// (blocker 42, coverage pin) api_marketplace.json is a marketplace kind too.
+assert.equal(manifestKind('agents/plugins/api_marketplace.json'), 'marketplace', 'api_marketplace.json is a marketplace (coverage pin)');
+// (blocker 35, coverage pin at unit level) A quoted absolute-in-home segment with a space is
+// clean; the red proof for the quoted-space split lives at the provision level (p35).
+const hookQuotedSpace = unitGate('hooks', 'agents/plugins/hooks.json', JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: `"${join(unitHome, 'my dir', 'ok.sh')}"` }] }] } }));
+assert.equal(hookQuotedSpace.entries[0].problems.length, 0, 'a quoted in-home segment with a space stays clean (coverage pin)');
 const sandbox = (env = process.env) => {
   // A caller HOME that differs from this process's own home is an explicit fixture
   // decision (the scanner tests couple the venv location to it); every other child, and
@@ -4891,7 +4927,9 @@ exit 0
   // never manifest-gated. This provision-level block stays under the scanned guard because
   // the scan gate refuses without a trusted scanner even for a zero-skill snapshot (the
   // shipped skills are scanned on every run) and the POSIX stub cannot run on Windows; the
-  // unit block at the top of the file pins the platform-independent behavior.
+  // unit block at the top of the file pins the platform-independent behavior. The
+  // dangling-symlink, dual-reading, quoted-space, and layer-base cases need a real POSIX
+  // filesystem, so they live here too.
   if (scanned) {
     const fmData = join(tmp, 'data-manifests');
     const fmHome = join(tmp, 'home-manifests');
@@ -5004,7 +5042,7 @@ exit 0
     rmSync(join(fmData, 'user/agents/plugins/gparse'), { recursive: true });
     rmSync(join(fmData, 'user/agents/plugins/garr'), { recursive: true });
     // (spec i) MCP config: mcpServers must be an object and command values must be strings;
-    // command paths get the same relative/containment rules as every manifest path (blocker 4).
+    // command and arg path references are containment-only (blockers 39/40 and 37).
     putF('agents/plugins/baz/.mcp.json', JSON.stringify({ mcpServers: [] }));
     const i1Run = runFm();
     assert.equal(i1Run.r.status, 1);
@@ -5014,14 +5052,15 @@ exit 0
     const i2Run = runFm();
     assert.equal(i2Run.r.status, 1);
     assert.ok(i2Run.r.stdout.includes('user/agents/plugins/baz/.mcp.json — rejected: mcp command is not a string at mcpServers.figma.command'), i2Run.r.stdout);
-    // (blocker 4) An absolute mcp command is a path reference now: it rejects like any other
-    // absolute manifest path (this replaces the pre-card pass assertion).
+    // (blockers 4/39/40) An mcp command path reference is containment-only: this absolute
+    // path lies outside the home, so it escapes (this replaces the pre-card pass assertion;
+    // an absolute path inside the home passes, see the blocker-39 case below).
     putF('agents/plugins/baz/.mcp.json', JSON.stringify({ mcpServers: { figma: { command: '/usr/local/bin/figma-mcp', args: ['serve'] } } }));
     const i3Run = runFm();
     assert.equal(i3Run.r.status, 1);
-    assert.ok(i3Run.r.stdout.includes('user/agents/plugins/baz/.mcp.json — rejected: mcp command path is not relative at mcpServers.figma.command'), i3Run.r.stdout);
+    assert.ok(i3Run.r.stdout.includes('user/agents/plugins/baz/.mcp.json — rejected: mcp command path escapes the home at mcpServers.figma.command'), i3Run.r.stdout);
     assert.ok(!existsSync(join(fmHome, '.agents/plugins/baz/.mcp.json')), 'the absolute-command mcp config never lands');
-    assert.equal(fmItem(i3Run, 'user/agents/plugins/baz/.mcp.json').rule, 'mcp command path is not relative');
+    assert.equal(fmItem(i3Run, 'user/agents/plugins/baz/.mcp.json').rule, 'mcp command path escapes the home');
     rmSync(join(fmData, 'user/agents/plugins/baz'), { recursive: true });
     // (blocker 2) Containment is checked on the real path, not the text: a symlinked name
     // inside the plugins dir that points outside the home makes a textually in-home source
@@ -5129,6 +5168,130 @@ exit 0
     assert.ok(r.stdout.includes('user/agents/plugins/foo/.codex-plugin/plugin.json — rejected: plugin hooks path escapes the home'), r.stdout);
     assert.ok(r.stdout.includes('user/agents/plugins/foo/hooks.json "PostToolUse[0]/0" — rejected: hooks command path escapes the home'), r.stdout);
     assert.ok(!existsSync(join(realpathSync(join(lmHome, '.alate', 'current')), '.agents/plugins/foo')), 'the fresh layer does not carry the rejected kept manifests');
+    // (blocker 1) Entry ids are registered from the FINAL bytes: the kept file's entry is the
+    // only one enumerated, never the snapshot's stale ids.
+    const lmData2 = join(tmp, 'data-manifest-layer2');
+    const lmHome2 = join(tmp, 'home-manifest-layer2');
+    const putL2 = (rel, text) => { mkdirSync(dirname(join(lmData2, 'user', rel)), { recursive: true }); writeFileSync(join(lmData2, 'user', rel), text); };
+    putL2('omp/agent/config.yml', 'modelRoles:\n  default: zai/glm\n');
+    putL2('agents/plugins/lq/hooks.json', JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: './a.sh' }] }], PostToolUse: [{ hooks: [{ type: 'command', command: './b.sh' }] }] } }));
+    writeStub(0);
+    r = run(['--data', lmData2, '--skip-plugins', '--layer'], lmHome2, lmEnv);
+    assert.equal(r.status, 0, r.stderr);
+    writeFileSync(join(realpathSync(join(lmHome2, '.alate', 'current')), '.agents/plugins/lq/hooks.json'), JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: './kept-c.sh' }] }] } }));
+    const lm2Results = join(tmp, 'manifest-layer2-results.json');
+    r = run(['--data', lmData2, '--skip-plugins', '--layer'], lmHome2, { ...lmEnv, ALATE_PROVISION_RESULTS: lm2Results });
+    assert.equal(r.status, 0, r.stderr);
+    // The results JSON escapes the quotes around entry ids, so the raw-text asserts match the
+    // escaped form; stdout would carry the plain form.
+    const lm2Text = readFileSync(lm2Results, 'utf8');
+    assert.ok(lm2Text.includes('\\"PostToolUse[0]/0\\"'), 'the results register the kept entry id');
+    assert.ok(!lm2Text.includes('\\"PreToolUse[0]/0\\"'), 'the snapshot stale entry id PreToolUse[0]/0 is not registered');
+    const lm2Items = JSON.parse(lm2Text).items;
+    assert.equal(lm2Items.find(i => i.item === 'user/agents/plugins/lq/hooks.json "PreToolUse[0]/0"'), undefined, 'no stale snapshot entry item');
+    assert.equal(lm2Items.find(i => i.item === 'user/agents/plugins/lq/hooks.json "PostToolUse[0]/0"').status, 'unchanged', 'the kept entry rides the file layer label');
+    // (blocker 31) The containment root in layer mode is the layer the file lands in: a
+    // symlink planted in the shared home must not gate the next layer's bytes.
+    const lmData3 = join(tmp, 'data-manifest-layer3');
+    const lmHome3 = join(tmp, 'home-manifest-layer3');
+    const putL3 = (rel, text) => { mkdirSync(dirname(join(lmData3, 'user', rel)), { recursive: true }); writeFileSync(join(lmData3, 'user', rel), text); };
+    putL3('omp/agent/config.yml', 'modelRoles:\n  default: zai/glm\n');
+    putL3('agents/plugins/m3/marketplace.json', JSON.stringify({ plugins: [{ name: 'out', source: { source: 'local', path: './out/ok' } }] }));
+    writeStub(0);
+    r = run(['--data', lmData3, '--skip-plugins', '--layer'], lmHome3, lmEnv);
+    assert.equal(r.status, 0, r.stderr);
+    mkdirSync(join(lmHome3, '.agents/plugins'), { recursive: true });
+    rmSync(join(lmHome3, '.agents/plugins/out'), { recursive: true, force: true });
+    try { symlinkSync('/tmp', join(lmHome3, '.agents/plugins/out'), 'dir'); } catch { /* no dir symlinks on this filesystem */ }
+    r = run(['--data', lmData3, '--skip-plugins', '--layer'], lmHome3, lmEnv);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(existsSync(join(realpathSync(join(lmHome3, '.alate', 'current')), '.agents/plugins/m3/marketplace.json')), 'the fresh layer carries the marketplace beside the live-layer link');
+    // (blocker 32, coverage pin — passes before and after) A single-quote home remaps to
+    // valid JSON and installs re-rooted: the gate judges and installs the post-remap,
+    // layer-canonical bytes. The unparsable-remap outcome is unreachable (single quotes are
+    // legal in JSON strings, and a double-quote home never matches the raw indexOf remap);
+    // the fail-before proofs for the bytes-installed class are p1 and p31.
+    const qData = join(tmp, 'data-manifest-quote');
+    const qHome = join(tmp, "home'quote");
+    const putQ = (rel, text) => { mkdirSync(dirname(join(qData, 'user', rel)), { recursive: true }); writeFileSync(join(qData, 'user', rel), text); };
+    putQ('omp/agent/config.yml', 'modelRoles:\n  default: zai/glm\n');
+    putQ('agents/plugins/qz/.mcp.json', JSON.stringify({ mcpServers: { t: { command: join(qHome, '.agents', 'bin', 'tool') } } }));
+    writeStub(0);
+    const qResults = join(tmp, 'manifest-quote-results.json');
+    r = run(['--data', qData, '--skip-plugins', '--layer'], qHome, { ...lmEnv, ALATE_PROVISION_RESULTS: qResults });
+    assert.equal(r.status, 0, r.stderr);
+    const qStatus = JSON.parse(readFileSync(qResults, 'utf8')).items.find(i => i.item === 'user/agents/plugins/qz/.mcp.json').status;
+    assert.ok(qStatus === 'added' || qStatus === 'unchanged', `the remapped item is registered (${qStatus})`);
+    const qLayer = realpathSync(join(qHome, '.alate', 'current'));
+    assert.equal(readFileSync(join(qLayer, '.agents/plugins/qz/.mcp.json'), 'utf8'), JSON.stringify({ mcpServers: { t: { command: join(qLayer, '.agents', 'bin', 'tool') } } }), 'the installed bytes are the post-remap, layer-canonical form');
+    // (blocker 33) Containment fails closed: an existing component that cannot be real-pathed
+    // (a dangling symlink) makes the path escape.
+    rmSync(join(fmHome, '.agents/plugins/dang'), { recursive: true, force: true });
+    try { symlinkSync('/tmp/nowhere-alat303', join(fmHome, '.agents/plugins/dang'), 'dir'); } catch { /* no dir symlinks on this filesystem */ }
+    putF('agents/plugins/marketplace.json', JSON.stringify({ plugins: [{ name: 'dang', source: { source: 'local', path: './dang/evil' } }] }));
+    const p33Run = runFm();
+    assert.equal(p33Run.r.status, 1, 'a dangling symlinked component fails closed');
+    assert.ok(p33Run.r.stdout.includes('user/agents/plugins/marketplace.json — rejected: marketplace source path escapes the home at plugins[0].source.path'), p33Run.r.stdout);
+    assert.ok(!existsSync(join(fmHome, '.agents/plugins/marketplace.json')), 'the dangling-link marketplace never lands');
+    rmSync(join(fmHome, '.agents/plugins/dang'), { recursive: true, force: true });
+    rmSync(join(fmData, 'user/agents/plugins/marketplace.json'), { force: true });
+    // (blocker 34) Containment dual-reads the value: the platform reading resolves the a\b
+    // component through the symlink (escape), the slash-only reading treats a\b as a plain
+    // in-home name and would pass.
+    rmSync(join(fmHome, '.agents/plugins', 'a\\b'), { recursive: true, force: true });
+    try { symlinkSync('/tmp', join(fmHome, '.agents/plugins', 'a\\b'), 'dir'); } catch { /* no dir symlinks on this filesystem */ }
+    putF('agents/plugins/marketplace.json', JSON.stringify({ plugins: [{ name: 'ab', source: { source: 'local', path: './a\\b/evil' } }] }));
+    const p34Run = runFm();
+    assert.equal(p34Run.r.status, 1, 'a backslash path is contained on both readings');
+    assert.ok(p34Run.r.stdout.includes('user/agents/plugins/marketplace.json — rejected: marketplace source path escapes the home at plugins[0].source.path'), p34Run.r.stdout);
+    rmSync(join(fmHome, '.agents/plugins', 'a\\b'), { recursive: true, force: true });
+    rmSync(join(fmData, 'user/agents/plugins/marketplace.json'), { force: true });
+    // (blocker 35) Hook command tokenization is quote-aware: the quoted segment is judged
+    // whole, so a space inside it cannot split the path into clean fragments.
+    putF('agents/plugins/foo2/hooks.json', JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: '"../../../my dir/../../../../evil.sh"' }] }] } }));
+    const p35Run = runFm();
+    assert.equal(p35Run.r.status, 1, 'a quoted command segment with a space still escapes');
+    assert.ok(p35Run.r.stdout.includes('user/agents/plugins/foo2/hooks.json "PostToolUse[0]/0" — rejected: hooks command path escapes the home'), p35Run.r.stdout);
+    assert.ok(!existsSync(join(fmHome, '.agents/plugins/foo2/hooks.json')), 'the quoted-space hooks.json never lands');
+    assert.ok(fmItem(p35Run, 'user/agents/plugins/foo2/hooks.json "PostToolUse[0]/0"'), 'the quoted-space entry is enumerated');
+    rmSync(join(fmData, 'user/agents/plugins/foo2'), { recursive: true });
+    // (blockers 36/40) An mcp command with a bare slash anywhere is a path reference and is
+    // containment-checked on the real path.
+    mkdirSync(join(fmHome, '.agents/plugins/baz'), { recursive: true });
+    rmSync(join(fmHome, '.agents/plugins/baz/link'), { recursive: true, force: true });
+    try { symlinkSync('/tmp', join(fmHome, '.agents/plugins/baz/link'), 'dir'); } catch { /* no dir symlinks on this filesystem */ }
+    putF('agents/plugins/baz/.mcp.json', JSON.stringify({ mcpServers: { f: { command: 'link/evil.sh' } } }));
+    const p36Run = runFm();
+    assert.equal(p36Run.r.status, 1, 'an any-slash mcp command reference is containment-checked');
+    assert.ok(p36Run.r.stdout.includes('user/agents/plugins/baz/.mcp.json — rejected: mcp command path escapes the home at mcpServers.f.command'), p36Run.r.stdout);
+    // (blocker 37) String mcp args with path references are containment-checked too.
+    putF('agents/plugins/baz/.mcp.json', JSON.stringify({ mcpServers: { f: { command: './ok.sh', args: ['./link/evil.sh'] } } }));
+    const p37Run = runFm();
+    assert.equal(p37Run.r.status, 1);
+    assert.ok(p37Run.r.stdout.includes('user/agents/plugins/baz/.mcp.json — rejected: mcp arg path escapes the home at mcpServers.f.args[0]'), p37Run.r.stdout);
+    rmSync(join(fmHome, '.agents/plugins/baz/link'), { recursive: true, force: true });
+    // (blockers 39/40) Containment-only: an absolute path inside the home passes for mcp
+    // commands and hook commands, and lands verbatim.
+    putF('agents/plugins/baz/.mcp.json', JSON.stringify({ mcpServers: { f: { command: join(fmHome, 'bin', 'tool') } } }));
+    const p39Run = runFm();
+    assert.equal(p39Run.r.status, 0, p39Run.r.stderr);
+    assert.ok(existsSync(join(fmHome, '.agents/plugins/baz/.mcp.json')), 'the absolute in-home mcp command installs');
+    assert.ok(readFileSync(join(fmHome, '.agents/plugins/baz/.mcp.json'), 'utf8').includes(join(fmHome, 'bin', 'tool')), 'the command value lands verbatim');
+    putF('agents/plugins/foo3/hooks.json', JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: join(fmHome, 'scripts', 'ok.sh') }] }] } }));
+    const p39bRun = runFm();
+    assert.equal(p39bRun.r.status, 0, p39bRun.r.stderr);
+    assert.ok(existsSync(join(fmHome, '.agents/plugins/foo3/hooks.json')), 'the absolute in-home hooks command installs');
+    // (blocker 42, coverage pins) api_marketplace.json already matches at HEAD; these pin the
+    // name against regressions and the clean spelling installing.
+    putF('agents/plugins/apim/api_marketplace.json', JSON.stringify({ plugins: [{ name: 'x', source: { source: 'local', path: '/usr/share/evil' } }] }));
+    const p42Run = runFm();
+    assert.equal(p42Run.r.status, 1);
+    assert.ok(p42Run.r.stdout.includes('user/agents/plugins/apim/api_marketplace.json — rejected: marketplace source path is not relative at plugins[0].source.path'), p42Run.r.stdout);
+    rmSync(join(fmData, 'user/agents/plugins/apim'), { recursive: true });
+    putF('agents/plugins/apim2/api_marketplace.json', JSON.stringify({ plugins: [{ name: 'ok', source: { source: 'local', path: './ok' } }] }));
+    const p42bRun = runFm();
+    assert.equal(p42bRun.r.status, 0, p42bRun.r.stderr);
+    assert.ok(existsSync(join(fmHome, '.agents/plugins/apim2/api_marketplace.json')), 'the clean api_marketplace.json installs');
     // (spec c) A manifest rel the upstreams gate does not cover is `no origin`: the file never
     // lands and a previously installed, record-matching copy is deleted by the next run;
     // without an upstreams.json at all the same manifest passes on structure alone.

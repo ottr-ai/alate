@@ -1561,13 +1561,13 @@ try {
   // file gives EVERY enumerated entry a verdict: its own problems, or the rejection
   // that prevents its installation. Problem texts front the item's own label, like
   // the existing gates.
-  /** @param {string} itemLabel @param {string} planRel @param {'marketplace' | 'plugin' | 'hooks' | 'mcp'} mKind @param {Buffer} bytes @returns {boolean} */
-  const gateManifest = (itemLabel, planRel, mKind, bytes) => {
+  /** @param {string} itemLabel @param {string} planRel @param {'marketplace' | 'plugin' | 'hooks' | 'mcp'} mKind @param {Buffer} bytes @param {string} root The containment root the bytes land in. @returns {boolean} */
+  const gateManifest = (itemLabel, planRel, mKind, bytes, root) => {
     if (!gate.covers(itemLabel)) {
       failItem(itemLabel, 'no-origin', null, null, gate.hints?.[itemLabel] ?? null);
       return false;
     }
-    const gated = manifestProblems(mKind, itemLabel, planRel, bytes, home);
+    const gated = manifestProblems(mKind, itemLabel, planRel, bytes, root);
     const failing = gated.entries.filter(e => e.problems.length);
     const first = gated.problems[0] ?? failing[0]?.problems[0];
     if (!first) {
@@ -1903,8 +1903,14 @@ try {
     // a previously installed, record-matching copy. Hooks command entries are items of
     // their own; a failing entry rejects its own item and the file too.
     const mKind = manifestKind(planRel);
-    if (mKind && !skillRelPrefixes.some(p => planRel === p || planRel.startsWith(`${p}/`))) {
-      if (!gateManifest(`user/${planRel}`, planRel, mKind, target.bytes)) return;
+    const itemLabel = `user/${planRel}`;
+    // The walk decides origin coverage only: the structure gate runs at the write
+    // boundary below, on the exact bytes the entry installs (a no-origin or rejected
+    // manifest plans nothing, so a previously installed, record-matching copy is
+    // deleted like any path the snapshot dropped).
+    if (mKind && !skillRelPrefixes.some(p => planRel === p || planRel.startsWith(`${p}/`)) && !gate.covers(itemLabel)) {
+      failItem(itemLabel, 'no-origin', null, null, gate.hints?.[itemLabel] ?? null);
+      return;
     }
     // Captured config can point at absolute paths in the capture home; a layer re-roots them
     // so a turn pinned to the layer resolves files under its own path.
@@ -1995,8 +2001,25 @@ try {
     if (record) recordedFp.set(planRel, /** @type {string} */ (last[planRel]));
     // The item key rides on every plan entry, so the per-item results can aggregate by key.
     const itemKey = `user/${planRel}`;
+    // The write boundary (specs/foreign-agent-manifests.md): the manifest structure
+    // gate runs here, once per entry, on the exact bytes this entry installs — the
+    // post-remap, post-render snapshot bytes, or the post-remap kept bytes — against
+    // the root the file lands in (the new layer directory in layer mode, the home
+    // in-place). No other path can install manifest bytes: every `installed` entry
+    // for a manifest-kind rel goes through planInstalled, so the bytes judged are the
+    // bytes installed and the entry verdicts describe the installed file.
+    const manifestRoot = layerMode ? /** @type {string} */ (newLayerDir) : home;
+    /** @param {string} rel @returns {boolean} */
+    const isManifestRel = rel => Boolean(mKind) && !skillRelPrefixes.some(p => rel === p || rel.startsWith(`${p}/`));
+    /** @param {Buffer} bytes @param {string=} note @returns {boolean} False when the manifest gate rejected the bytes: the caller returns, so the rel plans nothing (the sweep then deletes a previously installed, record-matching copy) and no manifest record is written. */
+    const planInstalled = (bytes, note) => {
+      if (isManifestRel(planRel) && !gateManifest(itemKey, planRel, /** @type {'marketplace' | 'plugin' | 'hooks' | 'mcp'} */ (mKind), bytes, manifestRoot)) return false;
+      plan.push(['installed', dest, bytes, itemKey, layerLabel(planRel, bytes, haveLayer), repoRel]);
+      if (note) notes.push(note);
+      return true;
+    };
     if (have === want && !layerMode) plan.push(['unchanged', dest, null, itemKey, null, repoRel]);
-    else if (layerMode && haveLayer === want) plan.push(['installed', dest, src, itemKey, layerLabel(planRel, src, haveLayer), repoRel]);
+    else if (layerMode && haveLayer === want) { if (!planInstalled(src)) return; }
     else if (layerMode && machineBytes !== null && !record) {
       // A machine change beyond the deployment blocks is never a refusal in layer mode:
       // machine state wins and rides into the new layer, --force takes the snapshot instead.
@@ -2005,12 +2028,10 @@ try {
       // over them, so a turn-edited copy must never ride into the new layer. The snapshot
       // wins, --force or not; a deliberate change goes through a data-repo commit.
       if (pluginInstallFile(planRel)) {
-        plan.push(['installed', dest, src, itemKey, layerLabel(planRel, src, haveLayer), repoRel]);
-        notes.push(`plugin install file takes the snapshot, machine change ignored: ${readDest}`);
+        if (!planInstalled(src, `plugin install file takes the snapshot, machine change ignored: ${readDest}`)) return;
       }
       else if (force) {
-        plan.push(['installed', dest, src, itemKey, layerLabel(planRel, src, haveLayer), repoRel]);
-        notes.push(`machine change overridden by --force: ${readDest}`);
+        if (!planInstalled(src, `machine change overridden by --force: ${readDest}`)) return;
       } else {
         // A kept file can hold paths re-rooted into the live layer at its install, so they
         // re-root into the new layer and clean-up can delete the live one; paths into the
@@ -2022,25 +2043,19 @@ try {
         // copy the syntax gate refuses gives way to the snapshot, which passed it above.
         const gated = planRel === 'omp/agent/config.yml' ? gatedConfig(keptBytes.toString('utf8')) : null;
         if (gated?.problems.length) {
-          plan.push(['installed', dest, src, itemKey, layerLabel(planRel, src, haveLayer), repoRel]);
-          notes.push(`machine copy takes the snapshot, its YAML syntax is unsupported (${describeProblem(gated.problems[0]).rule}): ${readDest}`);
+          if (!planInstalled(src, `machine copy takes the snapshot, its YAML syntax is unsupported (${describeProblem(gated.problems[0]).rule}): ${readDest}`)) return;
         } else {
           if (gated) {
             if (gated.dropped) notes.push(`user/${planRel}: dropped skills.customDirectories from the kept machine copy (the skill gates never judge those folders)`);
             keptBytes = Buffer.from(gated.text, 'utf8');
           }
           if (/\.(?:json|ya?ml)$/.test(planRel)) keptBytes = Buffer.from(remapHomePaths(keptBytes.toString('utf8'), machineSrc, /** @type {string} */ (newLayerDir)), 'utf8');
-          // The kept bytes are the bytes that install, so they pass the same manifest
-          // gate as the snapshot: a machine-edited manifest never rides a layer past
-          // its structure gate (specs/foreign-agent-manifests.md).
-          if (mKind && !skillRelPrefixes.some(p => planRel === p || planRel.startsWith(`${p}/`)) && !gateManifest(itemKey, planRel, mKind, keptBytes)) return;
-          plan.push(['installed', dest, keptBytes, itemKey, layerLabel(planRel, keptBytes, haveLayer), repoRel]);
-          notes.push(`machine change kept: ${readDest} (--force takes the snapshot)`);
+          if (!planInstalled(keptBytes, `machine change kept: ${readDest} (--force takes the snapshot)`)) return;
           machineKeptRels.add(planRel);
         }
       }
     }
-    else if (have === null || record || force) plan.push(['installed', dest, src, itemKey, layerLabel(planRel, src, haveLayer), repoRel]);
+    else if (have === null || record || force) { if (!planInstalled(src)) return; }
     else conflicts.push(dest);
     current[planRel] = want;
   };
