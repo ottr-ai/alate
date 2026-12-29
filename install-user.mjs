@@ -46,7 +46,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { assertDirIdentity, assertSourceInside, CAPTURE_ROOTS, checkDestination, cleanupData, collectSkillDirs, CRLF_SUFFIXES, describeProblem, describeScanReport, dirIdentity, fingerprint, forTarget, makeDirInside, nextLayerCounter, originGate, parseArgs, PROVISION_ENV, readMachineFile, remapHomePaths, renderForTarget, resolveDataDir, resolveExecPaths, ruleProblems, sameContent, SKIP_DIRS, SKILL_ROOT_NAMES, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, withoutHostPaths, withoutMemoryBackend, writeFileInside, writeProvisionResults, yamlProblems } from './lib/data.mjs';
+import { assertDirIdentity, assertSourceInside, CAPTURE_ROOTS, checkDestination, cleanupData, collectSkillDirs, CRLF_SUFFIXES, describeProblem, describeScanReport, dirIdentity, fingerprint, forTarget, makeDirInside, manifestKind, manifestProblems, nextLayerCounter, originGate, parseArgs, PROVISION_ENV, readMachineFile, remapHomePaths, renderForTarget, resolveDataDir, resolveExecPaths, ruleProblems, sameContent, SKIP_DIRS, SKILL_ROOT_NAMES, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, withoutHostPaths, withoutMemoryBackend, writeFileInside, writeProvisionResults, yamlProblems } from './lib/data.mjs';
 import { isBundlesMode, parseManifestProjects, renderToolsJson, resolveBundlePlan } from './lib/bundles.mjs';
 import { SHIPPED_SKILLS_DIR, SHIPPED_TREE, shippedSkills } from './lib/shipped.mjs';
 
@@ -1403,6 +1403,12 @@ const capReport = report => report.length > 4000 ? `${report.slice(0, 4000)}…`
 /** @param {string} item @param {ProvisionItem['status']} status @param {string | null} [rule] @param {string | null} [at] @param {string | null} [report] */
 const failItem = (item, status, rule, at, report) =>
   items.push({ item, status, rule: rule ?? null, at: at ?? null, ...(report == null ? {} : { report: capReport(report) }) });
+// Clean hooks command entries are items of their own with their file's verdict
+// (specs/foreign-agent-manifests.md): the manifest gate registers every entry key of a
+// clean file here during the walk, and the per-item aggregation copies the file's
+// aggregated status onto it. Rejected entries ride the normal failItem path instead.
+/** @type {Map<string, string>} */
+const manifestEntryFile = new Map();
 // A scan rejection carries the first SkillSpector finding (or the first unreviewed baseline
 // acceptance) as rule and position; a scan-error rejection carries rule `scan error`; the
 // hash-error rejection carries its own rule. `key` is the item key of the skill dir.
@@ -1465,8 +1471,10 @@ try {
   // verdict is possible and the run refuses. An uncovered skill dir is excluded (failed item
   // `no origin`) before the walk; an uncovered MCP server is only reported — one uncovered
   // server never disconnects the other servers on the machine. Bare keys are data-root rules,
-  // which sync.mjs installs, so they are not this script's business.
-  const gate = /** @type {{ fatal: string[], uncovered: string[], hints: Record<string, string> }} */ (originGate(data.dir));
+  // which sync.mjs installs, so they are not this script's business. The covers predicate
+  // extends the same coverage question to foreign manifest rels, whose verdict the walk
+  // itself carries.
+  const gate = /** @type {{ fatal: string[], uncovered: string[], hints: Record<string, string>, covers: (rel: string) => boolean }} */ (originGate(data.dir));
   if (gate.fatal.length) throw new Error(`Nothing installed. Fix:\n  ${gate.fatal.join('\n  ')}`);
   const dirByKey = new Map(skillDirs.map(dir => [`user/${relative(userRoot, dir).split(sep).join('/')}`, dir]));
   /** @type {Set<string>} */
@@ -1857,6 +1865,39 @@ try {
     // below alone moves it into the layer — writeRoot here would put the layer prefix in twice.
     const target = forTarget(planRel, readFileSync(srcPath), { home, platform: process.platform, roots });
     notes.push(...target.notes);
+    // Foreign agent-layer manifests (specs/foreign-agent-manifests.md): a Codex manifest
+    // under agents/ never meets the origin gate's universe, so it carries its own per-item
+    // structure gate here, before any write. Order per file: no origin first, then
+    // structure. The gate reads the post-forTarget bytes, so a stored absolute capture
+    // form has already re-rooted and rejects as `is not relative`. A rejection leaves no
+    // plan entry, no manifest record, and no conflict: the standard deletion path removes
+    // a previously installed, record-matching copy. Hooks command entries are items of
+    // their own; a failing entry rejects its own item and the file too.
+    const mKind = manifestKind(planRel);
+    if (mKind && !skillRelPrefixes.some(p => planRel === p || planRel.startsWith(`${p}/`))) {
+      const itemLabel = `user/${planRel}`;
+      if (!gate.covers(itemLabel)) {
+        failItem(itemLabel, 'no-origin', null, null, gate.hints?.[itemLabel] ?? null);
+        return;
+      }
+      const gated = manifestProblems(mKind, itemLabel, planRel, target.bytes, home);
+      // Every problem text fronts its item's own label, like the existing gates: the
+      // file label for file problems, the file label plus the quoted entry id for entry
+      // problems, and the file label alone on the file item an entry's failure also
+      // rejects.
+      const fileText = ps => ps.map(p => `${itemLabel}: ${p.rule}; ${p.why}`).join('\n');
+      if (gated.problems.length) {
+        failItem(itemLabel, 'rejected', gated.problems[0].rule, gated.problems[0].at, fileText(gated.problems));
+        return;
+      }
+      const failing = gated.entries.filter(e => e.problems.length);
+      if (failing.length) {
+        for (const e of failing) failItem(`${itemLabel} "${e.id}"`, 'rejected', e.problems[0].rule, e.problems[0].at, e.problems.map(p => `${itemLabel} "${e.id}": ${p.rule}; ${p.why}`).join('\n'));
+        failItem(itemLabel, 'rejected', failing[0].problems[0].rule, failing[0].problems[0].at, fileText(failing.flatMap(e => e.problems)));
+        return;
+      }
+      for (const e of gated.entries) manifestEntryFile.set(`${itemLabel} "${e.id}"`, itemLabel);
+    }
     // Captured config can point at absolute paths in the capture home; a layer re-roots them
     // so a turn pinned to the layer resolves files under its own path.
     let snapshot = target.bytes;
@@ -3055,6 +3096,13 @@ try {
         const prev = statuses.get(item);
         statuses.set(item, kind === 'installed' || prev === 'installed' ? 'installed' : 'unchanged');
       }
+    }
+    // A clean hooks entry is its own item under the file's aggregated status
+    // (specs/foreign-agent-manifests.md): the walk registered the entry keys, and the
+    // file's verdict rides onto each one.
+    for (const [entryKey, fileKey] of manifestEntryFile) {
+      const entryStatus = statuses.get(fileKey);
+      if (entryStatus) statuses.set(entryKey, entryStatus);
     }
     if (pluginsStatus) statuses.set('user/omp/plugins', pluginsStatus);
     for (const [key, status] of statuses) items.push({ item: key, status, rule: null, at: null });
