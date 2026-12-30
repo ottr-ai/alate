@@ -15,8 +15,12 @@ files.
 Alate refuses every foreign agent-layer manifest below the snapshot's
 `agents/` root. The refusal:
 
-- keys on the file name and its location, compared without case
-  (`MARKETPLACE.JSON`, `Plugin.json`, an `AGENTS` root spelled in any case);
+- keys on the file name and its location, compared under the
+  name-equivalence classes a case-insensitive filesystem applies when it
+  resolves a path: case (`MARKETPLACE.JSON`, `Plugin.json`, an `AGENTS`
+  root spelled in any case), the NTFS upcase equations of the long s and
+  the dotless i, the ignorable format characters, and the trailing dots
+  and spaces Win32 strips from every component;
 - applies to the four manifest kinds:
   - `marketplace.json` and `api_marketplace.json`, at any depth below
     `agents/`;

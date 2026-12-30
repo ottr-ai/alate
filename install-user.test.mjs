@@ -121,6 +121,12 @@ const skillText = (name, body = `# ${name}\n`) => `---\nname: ${name}\ndescripti
   assert.equal(foreignManifestRel('agents/plugins/market\u200Bplace.json'), true, 'an ignorable format character folds away');
   assert.equal(foreignManifestRel('agents/plugins/marketpla\u00E7e.json'), false, 'a letter with no case equation is no fold');
   assert.equal(foreignManifestRel('agents/skills/deep/hooks.json'), true, 'the matcher matches in-skill; skillRelPrefixes exempts it in the installer');
+  assert.equal(foreignManifestRel('agents./plugins/marketplace.json'), true, 'Win32 strips a trailing dot from the root segment');
+  assert.equal(foreignManifestRel('agents /plugins/hooks.json'), true, 'Win32 strips a trailing space from the root segment');
+  assert.equal(foreignManifestRel('agents/kit/.codex-plugin./plugin.json'), true, 'Win32 strips a trailing dot from the plugin folder segment');
+  assert.equal(foreignManifestRel('agents/wires/marketplace.json.'), true, 'Win32 strips a trailing dot from the file name');
+  assert.equal(foreignManifestRel('agents/wires/hooks.json '), true, 'Win32 strips a trailing space from the file name');
+  assert.equal(foreignManifestRel('agents/plugins/apı_marketplace.json'), true, 'NTFS upcase collation equates the dotless i with i');
 }
 const run = (extra, h = home, env, cwd) => {
   // Neutralize an inherited SKILLSPECTOR_BIN (the container image sets it) unless this call
