@@ -46,7 +46,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { assertDirIdentity, assertSourceInside, CAPTURE_ROOTS, checkDestination, cleanupData, collectSkillDirs, CRLF_SUFFIXES, describeProblem, describeScanReport, dirIdentity, fingerprint, forTarget, makeDirInside, nextLayerCounter, originGate, parseArgs, PROVISION_ENV, readMachineFile, remapHomePaths, renderForTarget, resolveDataDir, resolveExecPaths, ruleProblems, sameContent, SKIP_DIRS, SKILL_ROOT_NAMES, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, withoutHostPaths, withoutMemoryBackend, writeFileInside, writeProvisionResults, yamlProblems } from './lib/data.mjs';
+import { assertDirIdentity, assertSourceInside, CAPTURE_ROOTS, checkDestination, cleanupData, collectSkillDirs, CRLF_SUFFIXES, describeProblem, describeScanReport, dirIdentity, fingerprint, forTarget, foreignManifestRel, makeDirInside, nextLayerCounter, originGate, parseArgs, PROVISION_ENV, readMachineFile, remapHomePaths, renderForTarget, resolveDataDir, resolveExecPaths, ruleProblems, sameContent, SKIP_DIRS, SKILL_ROOT_NAMES, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, withoutHostPaths, withoutMemoryBackend, writeFileInside, writeProvisionResults, yamlProblems } from './lib/data.mjs';
 import { isBundlesMode, parseManifestProjects, renderToolsJson, resolveBundlePlan } from './lib/bundles.mjs';
 import { SHIPPED_SKILLS_DIR, SHIPPED_TREE, shippedSkills } from './lib/shipped.mjs';
 
@@ -1403,20 +1403,6 @@ const capReport = report => report.length > 4000 ? `${report.slice(0, 4000)}…`
 /** @param {string} item @param {ProvisionItem['status']} status @param {string | null} [rule] @param {string | null} [at] @param {string | null} [report] */
 const failItem = (item, status, rule, at, report) =>
   items.push({ item, status, rule: rule ?? null, at: at ?? null, ...(report == null ? {} : { report: capReport(report) }) });
-// A foreign agent-layer manifest (specs/foreign-agent-manifests.md): refused by name and
-// location, never read. The names and the agents-root prefix compare without case, so a
-// case-insensitive filesystem resolves a case variant to the same fixed path the convention
-// reads. `plugin.json` only matches inside a `.codex-plugin` folder; the catalogs, the hooks
-// file, and the MCP file match at any depth below the agents root.
-/** @param {string} planRel @returns {boolean} */
-const foreignManifestRel = planRel => {
-  const rel = planRel.toLowerCase();
-  if (!rel.startsWith('agents/')) return false;
-  const segs = rel.split('/');
-  const name = segs[segs.length - 1];
-  if (name === 'marketplace.json' || name === 'api_marketplace.json' || name === 'hooks.json' || name === '.mcp.json') return true;
-  return name === 'plugin.json' && segs[segs.length - 2] === '.codex-plugin';
-};
 // A scan rejection carries the first SkillSpector finding (or the first unreviewed baseline
 // acceptance) as rule and position; a scan-error rejection carries rule `scan error`; the
 // hash-error rejection carries its own rule. `key` is the item key of the skill dir.
@@ -1863,16 +1849,6 @@ try {
     checkDestination(writeRoot, dest);
     const machineSrc = layerMode && planRel === 'omp/agent/config.yml' ? machineRoot : readRoot;
     const readDest = join(machineSrc, '.' + planRel);
-    // A foreign agent-layer manifest refuses before any content read: the decision is the
-    // name and the location alone, so clean content refuses exactly like hostile content
-    // (specs/foreign-agent-manifests.md). A manifest inside a skill folder is part of that
-    // skill and rides the whole-skill gates, never this refusal. The refused rel takes no
-    // plan entry, no manifest record, and no conflict; the run exits 0.
-    if (!virtual && foreignManifestRel(planRel)
-        && !skillRelPrefixes.some(p => planRel === p || planRel.startsWith(`${p}/`))) {
-      failItem(`user/${planRel}`, 'rejected', 'foreign agent-layer manifest', null, `Alate does not install foreign agent manifests: ${planRel}.`);
-      return;
-    }
     // The machine copy feeds config.yml's deployment blocks, the fingerprints, and the kept
     // bytes: one read through a no-follow fd, never an alias out of the live layer, or out
     // of an in-place home on a first layer. See the guard on lastManifest above.
@@ -2019,6 +1995,19 @@ try {
     // A skill left out by a gate contributes nothing: no plan entry, no manifest record, no
     // conflict, so its installed copy is deleted later like any path the snapshot dropped.
     if (inRejected(rel, rejectedSkills)) continue;
+    // A foreign agent-layer manifest refuses at the earliest point where its name is known:
+    // before the source link check, the destination check, and every read, so a manifest
+    // whose source link dangles or whose destination is occupied still refuses as its own
+    // item and the run carries on (specs/foreign-agent-manifests.md). The decision is the
+    // name and the location alone; clean content refuses exactly like hostile content. A
+    // manifest inside a skill folder is part of that skill and rides the whole-skill gates,
+    // never this refusal. The refused rel takes no plan entry, no manifest record, and no
+    // conflict.
+    if (foreignManifestRel(rel)
+        && !skillRelPrefixes.some(p => rel === p || rel.startsWith(`${p}/`))) {
+      failItem(`user/${rel}`, 'rejected', 'foreign agent-layer manifest', null, `Alate does not install foreign agent manifests: ${rel}.`);
+      continue;
+    }
     // Bundles mode targets whole skills (specs/bundles.md): a skill bundles/core names keeps
     // today's home rels; a skill only projects name plans one virtual rel per target and
     // none into the home roots; a shelf skill plans nothing — it stays scanned like today
@@ -3095,8 +3084,11 @@ try {
         }
         console.log(`  ${f.item} — ${f.status === 'no-origin' ? 'no origin' : `rejected: ${f.rule}${f.at ? ` at ${f.at}` : ''}`}`);
         // Rejected skills already printed their full scan report block above; only the short
-        // origin hints (for example the pinned-Python remediation) ride on the status line.
+        // origin hints (for example the pinned-Python remediation) and a refusal's own
+        // single-line explanation ride on the status line. A report with newlines stays in
+        // the results file: the scan report block already printed above the list.
         if (f.status === 'no-origin' && f.report) console.log(`    ${f.report}`);
+        else if (f.status === 'rejected' && f.report && !f.report.includes('\n')) console.log(`    ${f.report}`);
       }
     }
     if (failed.length || nestedFailed) process.exitCode = 1;

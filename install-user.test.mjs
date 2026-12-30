@@ -11,7 +11,7 @@ import { tmpdir, homedir, availableParallelism } from 'node:os';
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CAPTURE_ROOTS, dirIdentity, fingerprint, forAll, forTarget, keepTemp, makeDirInside, nextLayerCounter, readMachineFile, remapHomePaths, sameContent, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, writeFileInside } from './lib/data.mjs';
+import { CAPTURE_ROOTS, dirIdentity, fingerprint, forAll, forTarget, foreignManifestRel, keepTemp, makeDirInside, nextLayerCounter, readMachineFile, remapHomePaths, sameContent, skillProblems, skillRootAlias, splitDeploymentBlocks, withoutDeploymentBlocks, writeFileInside } from './lib/data.mjs';
 import { BREAK_UI_BASELINE, BREAK_UI_P1_KEY, BREAK_UI_SKILL_MD } from './install-user.fixtures.mjs';
 
 const tmp = mkdtempSync(join(tmpdir(), 'alate-install-'));
@@ -89,6 +89,35 @@ const scanTotal = dataDir => {
 };
 const put = (rel, text) => { mkdirSync(join(data, 'user', rel, '..'), { recursive: true }); writeFileSync(join(data, 'user', rel), text); };
 const skillText = (name, body = `# ${name}\n`) => `---\nname: ${name}\ndescription: Test skill.\n---\n${body}`;
+// Foreign agent-layer manifest name matching (specs/foreign-agent-manifests.md), pinned
+// without spawning anything: this block runs on every platform and under every harness
+// mode, because the matcher is pure string logic — the part of the gate whose case and
+// prefix behavior Windows exercises. The provision-level block further down adds the
+// end-to-end refusal and needs the POSIX scanner stub, so it rides the scanned guard.
+{
+  for (const rel of [
+    'agents/plugins/marketplace.json',
+    'agents/plugins/api_marketplace.json',
+    'AGENTS/PLUGINS/MARKETPLACE.JSON',
+    'agents/kit/.codex-plugin/plugin.json',
+    'agents/kit/.CODEX-PLUGIN/PLUGIN.JSON',
+    'agents/wires/hooks.json',
+    'agents/HOOKS.json',
+    'agents/deep/nest/.mcp.json',
+    'agents/.MCP.json',
+    'agents/skills/mine/.mcp.json',
+  ]) assert.equal(foreignManifestRel(rel), true, rel);
+  for (const rel of [
+    'agents-backup/plugins/marketplace.json',
+    'agentsbackup/hooks.json',
+    'omp/agents/hooks.json',
+    'agents/plugin.json',
+    'agents/kit/codex-plugin/plugin.json',
+    'agents/kit/.codex-plugin/other.json',
+    'agents/notes.txt',
+    'agents',
+  ]) assert.equal(foreignManifestRel(rel), false, rel);
+}
 const run = (extra, h = home, env, cwd) => {
   // Neutralize an inherited SKILLSPECTOR_BIN (the container image sets it) unless this call
   // provides one: the tests below manage scanner resolution explicitly. The check keys on
@@ -5757,11 +5786,18 @@ exit 0
   }
 
   // --- Foreign agent-layer manifests: refusal by name (specs/foreign-agent-manifests.md) ---
-  // Every manifest kind refuses as its own item on name and location alone: the fixtures
-  // hold clean, valid content, so a refusal proves the gate never reads the file. One
-  // provision covers the required cases: one refused file per name, a mixed-case name, a
-  // manifest inside a skill folder that installs with its skill, and a refused manifest
-  // beside a normal file that still installs.
+  // Every manifest kind refuses as its own item on name and location alone, before the
+  // installer touches the source or the destination: the dangling-link fixture has no
+  // readable content and the occupied-destination fixture has a directory at its dest, and
+  // both still refuse per item while the run installs the others — the executable proof
+  // that the gate reads nothing (a read of the dangling link would fail the run). One
+  // provision covers the required cases: one refused file per name, a mixed-case name in
+  // its own folder (so no two fixtures collide by case on a case-insensitive filesystem),
+  // a sibling root that must not match, a manifest inside a skill folder that installs
+  // with its skill, and a refused manifest beside a normal file that still installs. The
+  // pure string matcher itself is pinned in the guard-free unit block near the top of this
+  // file, which runs on every platform; this provision block needs the POSIX scanner stub,
+  // so it rides the scanned guard here.
   {
     const fmData = join(tmp, 'fm-data');
     const fmHome = join(tmp, 'fm-home');
@@ -5776,9 +5812,22 @@ exit 0
     putFm('agents/kit/.codex-plugin/plugin.json', cleanPlugin);
     putFm('agents/wires/hooks.json', cleanHooks);
     putFm('agents/deep/nest/.mcp.json', cleanMcp);
-    putFm('agents/plugins/MARKETPLACE.JSON', cleanCatalog);
+    // Own folder: on a case-insensitive filesystem the case twin would collapse into the
+    // same stored entry as agents/plugins/marketplace.json, so the case fixture lives apart.
+    putFm('agents/kit2/MARKETPLACE.JSON', cleanCatalog);
     putFm('agents/skills/fm-skill/SKILL.md', skillText('fm-skill'));
     putFm('agents/skills/fm-skill/.mcp.json', cleanMcp);
+    // A sibling root never matches: installs as a plain file like any non-manifest rel.
+    putFm('agents-backup/plugins/marketplace.json', cleanCatalog);
+    // A dangling source link: nothing to read, so a clean per-item refusal proves the gate
+    // judged the name alone.
+    mkdirSync(join(fmData, 'user/agents/deep2/nest'), { recursive: true });
+    symlinkSync(join(fmData, 'user', 'no-such-fm-target'), join(fmData, 'user/agents/deep2/nest/.mcp.json'));
+    // A directory already occupies one refused manifest's destination: the refusal still
+    // fires per item before the destination check, so the run is not a whole-run refusal.
+    putFm('agents/occ/.mcp.json', cleanMcp);
+    mkdirSync(join(fmHome, '.agents/occ'), { recursive: true });
+    mkdirSync(join(fmHome, '.agents/occ/.mcp.json'), { recursive: true });
     putFm('omp/agent/config.yml', 'modelRoles:\n  default: zai/glm\n');
     writeStub(0, 'SkillSpector v2.13.6', [], []);
     const fmResults = join(tmp, 'results-fm.json');
@@ -5793,7 +5842,9 @@ exit 0
       'agents/kit/.codex-plugin/plugin.json',
       'agents/wires/hooks.json',
       'agents/deep/nest/.mcp.json',
-      'agents/plugins/MARKETPLACE.JSON',
+      'agents/kit2/MARKETPLACE.JSON',
+      'agents/deep2/nest/.mcp.json',
+      'agents/occ/.mcp.json',
     ];
     for (const rel of refusedRels) {
       const row = fmRes.items.find(i => i.item === `user/${rel}`);
@@ -5802,8 +5853,15 @@ exit 0
       assert.equal(row.rule, 'foreign agent-layer manifest', rel);
       assert.ok(row.report.includes('Alate does not install foreign agent manifests'), rel);
       assert.ok(row.report.includes(rel), rel);
-      assert.ok(!existsSync(join(fmHome, '.' + rel)), `the refused manifest never lands: ${rel}`);
+      if (rel === 'agents/occ/.mcp.json') {
+        assert.ok(statSync(join(fmHome, '.' + rel)).isDirectory(), `the occupied destination stays untouched: ${rel}`);
+      } else {
+        assert.ok(!existsSync(join(fmHome, '.' + rel)), `the refused manifest never lands: ${rel}`);
+      }
     }
+    assert.ok(r.stdout.includes('Alate does not install foreign agent manifests'), 'the default CLI prints the refusal explanation beside the rule');
+    assert.equal(fmRes.items.find(i => i.item === 'user/agents-backup/plugins/marketplace.json')?.status, 'installed', 'a sibling-root catalog is no refusal item and installs as a plain file');
+    assert.equal(readFileSync(join(fmHome, '.agents-backup/plugins/marketplace.json'), 'utf8'), cleanCatalog, 'the sibling-root catalog installs as a plain file');
     assert.equal(fmRes.items.find(i => i.item === 'user/agents/skills/fm-skill/.mcp.json'), undefined, 'an in-skill manifest is not a refusal item of its own');
     assert.equal(readFileSync(join(fmHome, '.agents/skills/fm-skill/SKILL.md'), 'utf8'), skillText('fm-skill'), 'the skill installs');
     assert.equal(readFileSync(join(fmHome, '.agents/skills/fm-skill/.mcp.json'), 'utf8'), cleanMcp, 'a manifest inside a skill folder installs with its skill');

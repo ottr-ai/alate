@@ -37,13 +37,18 @@ Alate refuses every foreign agent-layer manifest below the snapshot's
   exit status to 1 with the item under `Failed items`, while the results
   file keeps `fatal` at `false`: nothing refused the run itself;
 - does not apply to a manifest inside a skill folder: a file under a skill
-  directory (`agents/skills/<name>/`, `agents/managed-skills/<name>/`, or a
-  configured custom directory) is part of that skill and is judged by the
-  whole-skill gates, never by this refusal.
+  directory (`agents/skills/<name>/` or `agents/managed-skills/<name>/`)
+  is part of that skill and is judged by the whole-skill gates, never by
+  this refusal;
+- refuses before the installer touches the source or the destination: no
+  source link check, no destination check, no read happens for a refused
+  manifest, so a manifest whose source link dangles, or whose destination
+  is occupied by a directory, still refuses as its own item while the run
+  installs the other items.
 
-The refusal mirrors the per-file gates beside it (the markdown gate): same
-placement in `planSnapshotRel`, same per-item report shape, same
-leave-the-plan semantics.
+The refusal reports like the per-file gates beside it: same per-item
+report shape, same leave-the-plan semantics; it fires earlier than they
+do, before any filesystem operation on the rel.
 
 ## Out of scope
 
