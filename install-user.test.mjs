@@ -5770,6 +5770,32 @@ exit 0
     assert.equal(readFileSync(join(skHome, '.agents/skills/fm-skill/SKILL.md'), 'utf8'), skillText('fm-skill'), 'the skill installs');
     assert.equal(readFileSync(join(skHome, '.agents/skills/fm-skill/.mcp.json'), 'utf8'), skMcp, 'a manifest inside a skill folder installs with its skill');
   }
+  {
+    // (skill cleanup) A skill that carries in-skill manifests installs with them; when the
+    // skill leaves the snapshot, the next provision deletes every file of it, the in-skill
+    // manifests included — the same dropped-path handling as every other recorded file, no
+    // special case.
+    const scData = join(tmp, 'fm-skillclean-data');
+    const scHome = join(tmp, 'fm-skillclean-home');
+    mkdirSync(join(scData, 'user/omp/agent'), { recursive: true });
+    const putSc = (rel, text) => { mkdirSync(join(scData, 'user', rel, '..'), { recursive: true }); writeFileSync(join(scData, 'user', rel), text); };
+    const scPlugin = JSON.stringify({ name: 'toolkit', version: '1.0.0', hooks: './hooks.json' });
+    const scCatalog = JSON.stringify({ name: 'toolkit', plugins: [] });
+    putSc('omp/agent/config.yml', 'modelRoles:\n  default: zai/glm\n');
+    putSc('agents/skills/toolkit/SKILL.md', skillText('toolkit'));
+    putSc('agents/skills/toolkit/.codex-plugin/plugin.json', scPlugin);
+    putSc('agents/skills/toolkit/.agents/plugins/marketplace.json', scCatalog);
+    writeStub(0, 'SkillSpector v2.13.6', [], []);
+    r = run(['--data', scData, '--skip-plugins'], scHome, { ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv-sc1') });
+    assert.equal(r.status, 0, `the skill with in-skill manifests installs clean: ${r.stderr}`);
+    assert.equal(readFileSync(join(scHome, '.agents/skills/toolkit/.codex-plugin/plugin.json'), 'utf8'), scPlugin, 'the in-skill plugin manifest installs with the skill');
+    assert.equal(readFileSync(join(scHome, '.agents/skills/toolkit/.agents/plugins/marketplace.json'), 'utf8'), scCatalog, 'the in-skill catalog installs with the skill');
+    // The skill leaves the snapshot: the next provision deletes every file of it.
+    rmSync(join(scData, 'user/agents'), { recursive: true, force: true });
+    r = run(['--data', scData, '--skip-plugins'], scHome, { ...process.env, PATH: `${stubDir}${delimiter}${process.env.PATH ?? ''}`, SKILLSPECTOR_VENV: join(tmp, 'no-venv-sc2') });
+    assert.equal(r.status, 0, `the removal run deletes the dropped skill: ${r.stderr}`);
+    assert.ok(!existsSync(join(scHome, '.agents/skills/toolkit')), 'no file of the removed skill is left: the skill folder is gone');
+  }
 
   // --- Foreign agent-layer manifests: refusal by name (specs/foreign-agent-manifests.md) ---
   // Every manifest kind refuses as its own item on name and location alone, before the
@@ -5857,25 +5883,6 @@ exit 0
     assert.equal(readFileSync(join(fmHome, '.agents-backup/plugins/marketplace.json'), 'utf8'), cleanCatalog, 'the sibling-root catalog installs as a plain file');
     assert.equal(readFileSync(join(fmHome, '.omp/agent/config.yml'), 'utf8'), 'modelRoles:\n  default: zai/glm\n', 'the normal file installs beside the refused manifest');
     assert.equal(fmRes.items.find(i => i.item === 'user/omp/agent/config.yml').status, 'installed');
-    // (isolation, layer mode) A refused rel in the previous record whose old copy is a
-    // directory must not abort the drop loop: the loop skips refused rels before any
-    // destination check or read, leaves the old copy exactly as it is, and notes it.
-    const dropData = join(tmp, 'fm-drop-data');
-    const dropHome = join(tmp, 'fm-drop-home');
-    const dropLayer = join(dropHome, '.alate', 'layers', 'fm-drop-a');
-    mkdirSync(join(dropData, 'user/omp/agent'), { recursive: true });
-    writeFileSync(join(dropData, 'user/omp/agent/config.yml'), 'modelRoles:\n  default: zai/glm\n');
-    mkdirSync(join(dropLayer, '.alate'), { recursive: true });
-    writeFileSync(join(dropLayer, '.alate', 'installed.json'), JSON.stringify({ 'agents/plugins/marketplace.json': 'x' }));
-    mkdirSync(join(dropLayer, '.agents', 'plugins', 'marketplace.json'), { recursive: true });
-    let dropLinkMade = false;
-    try { symlinkSync(dropLayer, join(dropHome, '.alate', 'current'), 'dir'); dropLinkMade = true; } catch { /* no dir symlinks without privilege on Windows */ }
-    if (dropLinkMade) {
-      r = run(['--data', dropData, '--layer'], dropHome);
-      assert.equal(r.status, 0, `the layer drop loop skips the refused rel instead of aborting: ${r.stderr}`);
-      assert.ok(existsSync(join(dropLayer, '.agents', 'plugins', 'marketplace.json')), 'the old copy stays exactly as it is');
-      assert.ok(r.stdout.includes('foreign agent-layer manifest left as found'), 'the note names the skipped rel');
-    }
   }
   }
 

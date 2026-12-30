@@ -2583,10 +2583,6 @@ try {
   let layerDropped = 0;
   for (const [rel, fp] of Object.entries(last)) {
     if (Object.hasOwn(current, rel) || typeof fp !== 'string') continue;
-    // A foreign manifest is refused by name before every filesystem operation, and this
-    // loop is no exception: the old copy stays exactly as it is (no destination check, no
-    // read, no delete), the note names it, and the fresh plan's record drops it.
-    if (foreignManifestRel(rel)) { notes.push(`foreign agent-layer manifest left as found: ${rel}`); continue; }
     if (layerMode) {
       // The new layer simply leaves a dropped file out; the live layer stays untouched on
       // disk. A first layer (no resolvable live layer) has nothing to compare with.

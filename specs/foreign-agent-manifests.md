@@ -44,7 +44,12 @@ Alate refuses every foreign agent-layer manifest below the snapshot's
   source link check, no destination check, no read happens for a refused
   manifest, so a manifest whose source link dangles, or whose destination
   is occupied by a directory, still refuses as its own item while the run
-  installs the other items.
+  installs the other items;
+- hands previously installed copies to the normal dropped-path handling:
+  when the snapshot drops a rel the previous record holds, alate deletes
+  an unchanged copy and keeps a copy that changed here with a note,
+  exactly as for any other dropped file. Manifests take no special case in
+  the drop loop, so a removed skill leaves no file of itself behind.
 
 The refusal reports like the per-file gates beside it: same per-item
 report shape, same leave-the-plan semantics; it fires earlier than they
@@ -58,9 +63,11 @@ do, before any filesystem operation on the rel.
   is a new card.
 - The origin gate (`upstreams.json` coverage) never sees these files: a
   refused manifest needs no origin verdict, because it installs nothing.
-- Machine-installed manifests that already sit in a live layer or an
-  in-place home are the machine's own files: alate does not read, gate, or
-  remove them; the refusal only keeps them out of what alate installs.
+- A manifest that alate never installed (no record entry) stays the
+  machine's own file: alate does not read, gate, or remove it. A copy the
+  previous record holds follows the normal dropped-path handling: when the
+  snapshot drops it, an unchanged copy is deleted like every other dropped
+  file, and a copy that changed here is kept with a note.
 - The home guard's `.omp/debug` handling is not part of this card
   (reverted to origin/main).
 
