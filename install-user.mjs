@@ -2583,6 +2583,10 @@ try {
   let layerDropped = 0;
   for (const [rel, fp] of Object.entries(last)) {
     if (Object.hasOwn(current, rel) || typeof fp !== 'string') continue;
+    // A foreign manifest is refused by name before every filesystem operation, and this
+    // loop is no exception: the old copy stays exactly as it is (no destination check, no
+    // read, no delete), the note names it, and the fresh plan's record drops it.
+    if (foreignManifestRel(rel)) { notes.push(`foreign agent-layer manifest left as found: ${rel}`); continue; }
     if (layerMode) {
       // The new layer simply leaves a dropped file out; the live layer stays untouched on
       // disk. A first layer (no resolvable live layer) has nothing to compare with.
@@ -3084,11 +3088,13 @@ try {
         }
         console.log(`  ${f.item} — ${f.status === 'no-origin' ? 'no origin' : `rejected: ${f.rule}${f.at ? ` at ${f.at}` : ''}`}`);
         // Rejected skills already printed their full scan report block above; only the short
-        // origin hints (for example the pinned-Python remediation) and a refusal's own
-        // single-line explanation ride on the status line. A report with newlines stays in
-        // the results file: the scan report block already printed above the list.
+        // origin hints (for example the pinned-Python remediation) and the manifest refusal's
+        // own explanation ride on the status line. The refusal's explanation keys on its
+        // rule, never on the report's shape: a file name may hold a newline, and the
+        // explanation must print all the same. A scan report stays in the results file: the
+        // scan report block already printed above the list.
         if (f.status === 'no-origin' && f.report) console.log(`    ${f.report}`);
-        else if (f.status === 'rejected' && f.report && !f.report.includes('\n')) console.log(`    ${f.report}`);
+        else if (f.status === 'rejected' && f.report && (f.rule ?? '').startsWith('foreign agent-layer manifest')) console.log(`    ${f.report}`);
       }
     }
     if (failed.length || nestedFailed) process.exitCode = 1;
