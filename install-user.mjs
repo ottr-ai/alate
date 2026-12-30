@@ -501,7 +501,7 @@ const hashSkillDir = dir => {
 // O_NONBLOCK too, so a FIFO a turn planted at the path is refused instead of blocking the
 // run. Unreadable or malformed means prove nothing: scan everything and rewrite the file
 // fresh.
-/** @returns {Record<string, boolean>} */
+/** @returns {Record<string, true | string[]>} */
 const readPasses = () => {
   let raw = null;
   try {
@@ -537,7 +537,7 @@ const readPasses = () => {
   return {};
 };
 
-/** @param {Record<string, boolean>} passes @returns {void} */
+/** @param {Record<string, true | string[]>} passes @returns {void} */
 const recordPass = passes => {
   const bytes = `${JSON.stringify(passes, null, 2)}\n`;
   let tmp = null;
