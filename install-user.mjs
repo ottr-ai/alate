@@ -515,13 +515,20 @@ const readPasses = () => {
   try {
     const passes = JSON.parse(raw);
     if (passes && typeof passes === 'object' && !Array.isArray(passes)) {
-      // Only `true` entries keyed with the current format token survive: an older alate's
+      // `true` entries keyed with the current format token are clean passes; an array of
+      // file names under the plain key plus an ` osv-reviewed` suffix is an ALAT-427
+      // reviewed-gap pass (the dependency files a review entry accepted). An older alate's
       // entries miss once and rescan (their keys carry another token), and a readable cache
-      // planted with extra keys carries them no further.
-      /** @type {Record<string, boolean>} */
+      // planted with extra keys carries them no further. A build that does not know the
+      // suffix keeps only the `true` records, and the plain key of a gap-reviewed skill is
+      // never set, so a rollback re-scans that skill and rejects under the strict policy
+      // instead of reusing this pass.
+      /** @type {Record<string, true | string[]>} */
       const kept = {};
       for (const [key, value] of Object.entries(passes)) {
-        if (key.startsWith(SCAN_CACHE_FORMAT) && value === true) kept[key] = true;
+        if (!key.startsWith(SCAN_CACHE_FORMAT)) continue;
+        if (value === true) kept[key] = true;
+        else if (Array.isArray(value) && value.every(v => typeof v === 'string')) kept[key] = value;
       }
       return kept;
     }
@@ -743,11 +750,12 @@ const findingLines = f => [`${oneLine(f.severity)}: ${oneLine(f.id)} - ${oneLine
 // findings past the cap are missing from both lists (`truncated`, the strict scan-error
 // class — a skill can flood an early file with LOW findings its own baseline accepts and push
 // a HIGH finding out of both lists), while the bounded dependency lookups and manifest parses
-// (`phase: "static"`) leave the lists complete with only advisory coverage missing: such an
-// entry lands in `uncovered` as a coverage gap with reason code `output_limit`, reviewable
-// like the other scanner-internal gaps, and an unknown future phase keeps the strict class,
-// fail-closed (an unreviewed output_limit gap rejects with rule `incomplete dependency
-// coverage`). `degraded` marks `runtime_limit` ledger entries: the scan's verdict
+// (`phase: "static"`, and only when the entry names the OSV dependency analyzer) leave the
+// lists complete with only advisory coverage missing: such an entry lands in `uncovered` as
+// the reviewable budget gap (`starved`), and anything else — another static limit, an
+// unknown or missing phase — keeps the strict truncated class, fail-closed (an unreviewed
+// starved gap rejects with rule `incomplete dependency coverage`). `degraded` marks
+// `runtime_limit` ledger entries: the scan's verdict
 // then depends on machine load, not on the skill bytes, and the caller re-scans sequentially.
 // Other partial-coverage reasons (static_parse_limit, reference_missing) are common in benign
 // skills and drop no finding from the lists. Every other ledger reason code — known to mark
@@ -776,8 +784,13 @@ const installSkips = path => typeof path === 'string' && path.split('/').some(pa
 const BENIGN_LEDGER_REASONS = new Set(['static_parse_limit', 'reference_missing']);
 const ACCEPTED_SCOPE_REASONS = new Set(['binary_content', 'baseline_file']);
 /** @type {Set<unknown>} */
-const REVIEWABLE_COVERAGE_REASONS = new Set(['obfuscated_instruction_text', 'binary_text_projection', 'reference_unresolved', 'json_quote_ownership_limit', 'output_limit']);
-/** @typedef {{ reason: string, path: string, code: unknown, file: unknown, startLine: number | null, endLine: number | null }} CoverageGap */
+const REVIEWABLE_COVERAGE_REASONS = new Set(['obfuscated_instruction_text', 'binary_text_projection', 'reference_unresolved', 'json_quote_ownership_limit']);
+// The analyzer field that marks the one output_limit class ALAT-427 made reviewable: the
+// static OSV dependency-lookup starvation. `output_limit` never rides
+// REVIEWABLE_COVERAGE_REASONS, so no other static limit, no scope exclusion, and no foreign
+// report shape can borrow the review route.
+const OSV_DEPENDENCY_LIMIT_ANALYZER = 'static_patterns_supply_chain_dependencies_output_limit';
+/** @typedef {{ reason: string, path: string, code: unknown, file: unknown, startLine: number | null, endLine: number | null, starved?: boolean }} CoverageGap */
 /** @param {CoverageGap} gap @param {string} dir @returns {string | null} */
 const coverageKey = (gap, dir) => {
   const content = hashInside(dir, gap.file);
@@ -803,17 +816,22 @@ const parseScanReport = stdout => {
   if (!issues.every(isFinding) || !suppressed.every(isFinding)) return null;
   const exceptions = isFinding(completeness) ? /** @type {Record<string, unknown>} */ (completeness).ledger_exceptions : undefined;
   // One pass over the ledger classifies every entry; non-object entries prove nothing and
-  // are skipped. Only the exact phase `static` gets the softer class: an output_limit entry
-  // with an unknown phase string keeps the strict truncated class (fail-closed), and a
-  // report carrying both classes sets both flags — the finding_output entry wins at the
-  // rejection site.
+  // are skipped. Only the exact phase `static` with the OSV dependency analyzer gets the
+  // softer class: an output_limit entry with another analyzer, an unknown phase string, or
+  // no phase keeps the strict truncated class (fail-closed), and a report carrying both
+  // classes sets both flags — the finding_output entry wins at the rejection site.
   let truncated = false;
   let degraded = false;
   /** @type {CoverageGap[]} */
   const uncovered = [];
-  /** @param {Record<string, unknown>} entry */
-  const noteUncovered = entry => {
-    if (!installSkips(entry.path)) uncovered.push({ reason: oneLine(entry.reason_code), path: oneLine(entry.path), code: entry.reason_code, file: entry.path, startLine: typeof entry.start_line === 'number' ? entry.start_line : null, endLine: typeof entry.end_line === 'number' ? entry.end_line : null });
+  /**
+   * @param {Record<string, unknown>} entry
+   * @param {boolean} [starved] a parse-verified static OSV dependency-lookup starvation: the
+   * finding lists are complete, so the gap is reviewable, and it must never vanish behind a
+   * skipped path segment — the base policy rejected such a report whatever the path named.
+   */
+  const noteUncovered = (entry, starved = false) => {
+    if (starved || !installSkips(entry.path)) uncovered.push({ reason: oneLine(entry.reason_code), path: oneLine(entry.path), code: entry.reason_code, file: entry.path, startLine: typeof entry.start_line === 'number' ? entry.start_line : null, endLine: typeof entry.end_line === 'number' ? entry.end_line : null, starved: starved || undefined });
   };
   if (Array.isArray(exceptions)) {
     for (const e of exceptions) {
@@ -821,7 +839,7 @@ const parseScanReport = stdout => {
       const entry = /** @type {Record<string, unknown>} */ (e);
       if (entry.reason_code === 'output_limit') {
         if (entry.phase === 'finding_output') truncated = true;
-        else if (entry.phase === 'static') noteUncovered(entry);
+        else if (entry.phase === 'static' && Array.isArray(entry.analyzers) && entry.analyzers.includes(OSV_DEPENDENCY_LIMIT_ANALYZER)) noteUncovered(entry, true);
         else truncated = true;
       } else if (entry.reason_code === 'runtime_limit') degraded = true;
       else if (!BENIGN_LEDGER_REASONS.has(/** @type {string} */ (entry.reason_code))) noteUncovered(entry);
@@ -903,7 +921,12 @@ const scanOne = (scanner, dir, total, display, skill, entries, extraEnv = {}) =>
       /** @type {string[]} */
       const gaps = [];
       for (const u of parsed.uncovered) {
-        if (!REVIEWABLE_COVERAGE_REASONS.has(u.code)) { uncovered.push(u); continue; }
+        // `output_limit` never rides the shared reviewable set: only the parse-verified
+        // static OSV dependency-lookup starvation is matchable, so a scope exclusion or a
+        // foreign static limit with the same reason code stays unreviewable whatever a
+        // review entry names.
+        const reviewable = u.code === 'output_limit' ? u.starved === true : REVIEWABLE_COVERAGE_REASONS.has(u.code);
+        if (!reviewable) { uncovered.push(u); continue; }
         const key = coverageKey(u, dir);
         if (key !== null && entries.some(e => e.skill === skill && e.rule === u.code && e.file === u.file && e.key === key)) {
           // A reviewed lookup gap stays visible: the pass branch logs the accepted files.
@@ -1042,15 +1065,30 @@ const runScan = async (skillDirs, keyOf, reviews, trustedBaselineDir) => {
     }
   }
   const scanList = skillDirs.filter(dir => keys.has(dir));
-  const pending = scanList.filter(dir => passes[/** @type {string} */ (keys.get(dir))] !== true);
+  /** @type {string[]} */
+  const pending = [];
+  for (const dir of scanList) {
+    const key = /** @type {string} */ (keys.get(dir));
+    const reviewed = passes[`${key} osv-reviewed`];
+    if (passes[key] === true) continue;
+    // A cached reviewed-gap pass stays loud on every later install: the warning names the
+    // accepted files, so a cache hit reports the same exception a fresh scan would.
+    if (Array.isArray(reviewed)) {
+      console.log(`SkillSpector accepted a reviewed coverage gap for ${dir} (cached): advisory lookups incomplete for ${reviewed.join(', ')} (output_limit, covered by a review entry); the install proceeds.`);
+      continue;
+    }
+    pending.push(dir);
+  }
   console.log(`Scanning ${pending.length} of ${scanList.length} skill snapshot(s) (${scanList.length - pending.length} cached) with SkillSpector ${SKILLSPECTOR_REF} at ${scanner} (--no-llm, static only, shipped baselines applied up to MEDIUM, above it only with a review entry)...`);
   if (!pending.length) return { rejected, inconclusive };
   // Findings and unreviewed baseline acceptances reject their own skill only; so does any other
   // scan failure (another exit, a signal kill, a report that does not parse): the skill is left
-  // out with rule `scan error` and the scan continues. A static output_limit gap rejects with
-  // rule `incomplete dependency coverage` naming the starved files until a review entry
-  // covers it (ALAT-427): the finding lists are complete, but the advisory coverage the scan
-  // vouches for is missing. A report that leaves installable content uninspected (see
+  // out with rule `scan error` and the scan continues. The static OSV dependency-lookup
+  // starvation (the entry's analyzer field names it) rejects with rule `incomplete dependency
+  // coverage` naming the starved files until a review entry covers it (ALAT-427): the finding
+  // lists are complete, but the advisory coverage the scan vouches for is missing. Any other
+  // static output_limit entry, and an unknown or missing phase, rejects as `scan error`
+  // whatever entries exist. A report that leaves installable content uninspected (see
   // parseScanReport) rejects with rule `incomplete scan coverage` naming the paths.
   // A scan with runtime_limit ledger entries records no verdict at all in the first pass: its
   // verdict varies with machine load, so it re-scans sequentially below and only that verdict
@@ -1107,12 +1145,14 @@ const runScan = async (skillDirs, keyOf, reviews, trustedBaselineDir) => {
       } else if (res.unreviewed.length) {
         rejected.set(dir, { rule: 'unreviewed baseline acceptance', at: findingAt(res.unreviewed[0]), report: res.report });
         console.log(`SkillSpector rejected ${dir}: its shipped baseline accepts ${res.unreviewed.length} finding(s) above MEDIUM that no review entry covers; the skill is left out of this install.`);
-      } else if (res.uncovered.some(u => u.code === 'output_limit')) {
+      } else if (res.uncovered.some(u => u.code === 'output_limit' && u.starved === true)) {
         // A starved dependency lookup rejects until a review entry covers it; scanOne already
         // dropped the covered gaps, so whatever remains proves incompleteness and must not
         // fall through to a cached pass. An entry whose path is missing or unreadable has no
-        // key, so no entry can cover it.
-        const starved = res.uncovered.filter(u => u.code === 'output_limit');
+        // key, so no entry can cover it. A scope exclusion with this reason code never takes
+        // this branch: it is not the OSV starvation, and the generic scan-coverage rule
+        // below rejects it.
+        const starved = res.uncovered.filter(u => u.code === 'output_limit' && u.starved === true);
         const named = starved.map(u => u.path).filter(p => p !== '?' && p !== '');
         const files = named.length > 0 ? named.join(', ') : 'unnamed files';
         const why = `the scanner's dependency lookups stopped at their query budget, so advisory coverage is incomplete for ${files}`;
@@ -1127,9 +1167,15 @@ const runScan = async (skillDirs, keyOf, reviews, trustedBaselineDir) => {
         console.log(`SkillSpector rejected ${dir}: ${why}; the skill is left out of this install.`);
       } else {
         // A reviewed lookup gap keeps its visibility on the pass too: the report block counts
-        // it as reviewed, and this line names the accepted files in the deploy log.
-        if (res.starvedAccepted.length > 0) console.log(`SkillSpector accepted a reviewed coverage gap for ${dir}: advisory lookups incomplete for ${res.starvedAccepted.join(', ')} (output_limit, covered by a review entry); the install proceeds.`);
-        passes[/** @type {string} */ (keys.get(dir))] = true;
+        // it as reviewed, this line names the accepted files in the deploy log, and the pass
+        // is stored under the suffix key the strict readers never reuse, so a rollback
+        // re-scans and rejects under the base policy instead of trusting this pass.
+        if (res.starvedAccepted.length > 0) {
+          console.log(`SkillSpector accepted a reviewed coverage gap for ${dir}: advisory lookups incomplete for ${res.starvedAccepted.join(', ')} (output_limit, covered by a review entry); the install proceeds.`);
+          passes[`${/** @type {string} */ (keys.get(dir))} osv-reviewed`] = [...res.starvedAccepted];
+        } else {
+          passes[/** @type {string} */ (keys.get(dir))] = true;
+        }
         recordPass(passes);
       }
     };

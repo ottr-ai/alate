@@ -55,14 +55,20 @@ build sets truthfully:
   `incomplete dependency coverage`, `at` set to the first such entry's `path`, or no
   position when an entry names none: an unreviewed gap rejects, and a missing path never
   promotes the report to a pass. Never cached, with a report head naming the starved
-  lookups. Since ALAT-427 the gap is reviewable like the other scanner-internal gaps: a
-  matching entry (rule `output_limit`, the starved file, its bytes in the key) drops it,
-  the skill installs like a clean one, and the deploy log names the accepted files. The
-  skill still never installs while the gap is unreviewed.
+  lookups. Since ALAT-427 the gap is reviewable in the one approved shape only: a
+  `phase: "static"` entry whose `analyzers` names
+  `static_patterns_supply_chain_dependencies_output_limit`, with a matching entry (rule
+  `output_limit`, the starved file, its bytes in the key), drops it, the skill installs
+  like a clean one, the pass caches under a suffix key the base never reuses, and the
+  deploy log names the accepted files on the fresh scan and on every cache hit. A static
+  entry without that analyzer, an unknown or missing phase, and a scope exclusion with
+  this reason code stay strict whatever entries exist. The skill still never installs
+  while the gap is unreviewed.
   Precedence is unchanged: real findings reject first (`issues`, then unreviewed baseline
   acceptances), and the coverage rule applies when nothing else rejects.
 - An unknown future `phase` keeps the strict class (fail-closed): only the exact phase
-  `static` gets the softer rule label. A report that carries both classes rejects as
+  `static` with the OSV dependency analyzer gets the softer rule label, and a static
+  entry without that analyzer keeps it too. A report that carries both classes rejects as
   `scan error` — the `finding_output` entry wins.
 
 Rationale: the guard stays; the operator sees the true cause (advisory coverage for named

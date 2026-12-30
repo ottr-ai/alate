@@ -190,9 +190,12 @@ failure; `provisionedSha` still moves only on `ok`.
    `rejected`; a scan error (any other non-zero exit or a killed scan) makes that
    skill `rejected` with rule `scan error`; a judged report with an `output_limit`
    ledger entry outside `phase: "finding_output"` makes that skill `rejected` with
-   rule `incomplete dependency coverage` at the entry's path, unless a review entry
-   covers the gap: then the item installs and the deploy log names the accepted files
-   (findings complete, advisory coverage missing; ALAT-427;
+   rule `incomplete dependency coverage` at the entry's path, unless a review entry covers
+   the one reviewable shape: a `phase: "static"` entry whose `analyzers` names
+   `static_patterns_supply_chain_dependencies_output_limit`; then the item installs, the
+   pass caches under a suffix key, and the deploy log names the accepted files. Any other
+   `output_limit` phase, and a static entry without that analyzer, rejects as `scan error`
+   whatever entries exist (findings complete, advisory coverage missing; ALAT-427;
    `specs/scan-budget-and-ae1-determinism.md`), and a
    judged report with `runtime_limit` entries re-scans sequentially and adopts a clean
    re-scan verdict; a still runtime-limit-limited re-scan runs one pass 3 with raised

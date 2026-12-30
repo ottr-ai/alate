@@ -2894,22 +2894,24 @@ exit 0
     assert.equal(truncCallsGrown.length, 1, `only the truncated skill is rescanned: ${truncCallsGrown.join('\n')}`);
     assert.ok(truncCallsGrown[0].includes(join(truncData, 'user/omp/agent/skills/flood')), truncCallsGrown[0]);
 
-    // (j2) The two output_limit classes and the runtime_limit re-run
+    // (j2) The output_limit classes and the runtime_limit re-run
     // (specs/scan-budget-and-ae1-determinism.md). An output_limit ledger entry with phase
-    // `static` means the dependency lookups stopped at their query budget: the finding lists
-    // are complete, so the skill rejects with rule `incomplete dependency coverage` — at the
-    // entry's path when it names one, without a position when it does not (the flag rejects,
-    // a missing path never becomes a pass) — instead of `scan error`, and the negative verdict
-    // is never cached. A report that also carries a phase `finding_output` entry stays the
-    // strict scan error — the truncation class wins. A runtime_limit ledger makes the scan
+    // `static` AND the OSV dependency analyzer means the dependency lookups stopped at their
+    // query budget: the finding lists are complete, so the skill rejects with rule
+    // `incomplete dependency coverage` — at the entry's path when it names one, without a
+    // position when it does not (an unreviewed gap rejects, a missing path never becomes a
+    // pass) — and the negative verdict is never cached. A static entry without that analyzer
+    // is some other static limit: it keeps the strict scan error whatever entries exist
+    // (send-back 1 blocker 1), as does a report that also carries a phase `finding_output`
+    // entry — the truncation class wins. A runtime_limit ledger makes the scan
     // degraded: no verdict in the concurrent pass, one sequential re-scan decides — a clean
     // re-scan passes, a still-degraded one rejects as `scan error` and is never cached, so a
     // degraded scan can never produce a pass.
     const lookupLimitedEntry = { outcome: 'partial', phase: 'static', reason_code: 'output_limit', message: 'Inspection reached its configured output limit.', path: 'requirements.txt', start_line: null, end_line: null, fatal: false, analyzers: ['static_patterns_supply_chain_dependencies_output_limit'] };
     // Fixture 1: lookup-limited rejection (fails before the fix: the same report rejects as
     // `scan error`), while the benign static_parse_limit/reference_missing combo still passes.
-    // `opaque` carries the same static entry with no `path` key: the flag alone rejects, with
-    // no position, and the skill can never fall through to a cached pass.
+    // `opaque` carries a static entry with no analyzer and no `path`: it is not the OSV
+    // budget gap, so it rejects as `scan error` (send-back 1 blocker 1), never cached.
     const budgetData = join(tmp, 'budget-data');
     const budgetHome = join(tmp, 'budget-home');
     fixtureRepo(budgetData, ['lookup', 'serene', 'opaque']);
@@ -2920,9 +2922,8 @@ exit 0
     r = run(['--data', budgetData, '--skip-plugins'], budgetHome);
     assert.equal(r.status, 1, `a lookup-limited skill fails its run: ${r.stderr}`);
     assert.ok(r.stdout.includes(`${skillItem('lookup')} — rejected: incomplete dependency coverage at requirements.txt`), r.stdout);
-    assert.ok(r.stdout.includes('advisory coverage is incomplete for unnamed files'), r.stdout);
-    assert.ok(r.stdout.includes(`${skillItem('opaque')} — rejected: incomplete dependency coverage`), r.stdout);
-    assert.ok(!r.stdout.includes(`${skillItem('opaque')} — rejected: incomplete dependency coverage at`), 'a pathless entry carries no position');
+    assert.ok(r.stdout.includes(`${skillItem('opaque')} — rejected: scan error`), r.stdout);
+    assert.ok(!r.stdout.includes(`${skillItem('opaque')} — rejected: incomplete dependency coverage`), r.stdout);
     assert.equal(readFileSync(join(budgetHome, '.omp/agent/skills/serene/SKILL.md'), 'utf8'), skillText('serene'), 'the benign skill installs byte-exact');
     r = run(['--data', budgetData, '--skip-plugins'], budgetHome);
     assert.equal(r.status, 1, 'the coverage rejection repeats on the next run: a negative verdict is never cached');
@@ -2948,9 +2949,20 @@ exit 0
     assert.ok(!r.stdout.includes('Unreviewed coverage gap:'), r.stdout);
     assert.ok(r.stdout.includes('advisory lookups incomplete for requirements.txt (output_limit, covered by a review entry)'), r.stdout);
     assert.equal(readFileSync(join(starvedHome, '.omp/agent/skills/starved/SKILL.md'), 'utf8'), skillText('starved'), 'the reviewed skill installs');
+    // Send-back 1 blocker 4: the reviewed pass never stores under the plain cache key, so a
+    // build without this rule finds no `true` record and re-scans under the strict policy.
+    const passStore = () => JSON.parse(readFileSync(join(starvedHome, '.alate/skillspector-pass.json'), 'utf8'));
+    const store1 = passStore();
+    assert.equal(Object.values(store1).filter(v => v === true).length, shippedCount, `only clean shipped passes sit under plain cache keys; the reviewed skill's pass must not: ${JSON.stringify(store1)}`);
+    const reviewedRecord = Object.entries(store1).find(([k, v]) => k.endsWith(' osv-reviewed') && Array.isArray(v));
+    assert.ok(reviewedRecord, `the reviewed pass stores under the osv-reviewed suffix key: ${JSON.stringify(store1)}`);
+    assert.deepEqual(reviewedRecord[1], ['requirements.txt']);
     r = run(['--data', starvedData, '--skip-plugins'], starvedHome);
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /Scanning 0 of \d+ skill snapshot\(s\) \(\d+ cached\)/, r.stdout);
+    // Send-back 1 blocker 6: the cache hit stays loud — it names the accepted files too.
+    assert.ok(r.stdout.includes('accepted a reviewed coverage gap'), r.stdout);
+    assert.ok(r.stdout.includes('(cached): advisory lookups incomplete for requirements.txt'), r.stdout);
     // One changed byte in the starved file: the stale key no longer matches.
     writeFileSync(join(starvedData, 'user/omp/agent/skills/starved/requirements.txt'), 'pydantic==2.5.4\n');
     r = run(['--data', starvedData, '--skip-plugins'], starvedHome);
@@ -5435,7 +5447,7 @@ exit 0
       item = retroItem(bres);
       assert.equal(item?.status, 'inconclusive', `an unreviewed acceptance under a stale baseline is inconclusive: ${JSON.stringify(item)}`);
       assert.equal(item.rule, 'baseline version mismatch');
-      const lookupEntry = { outcome: 'partial', phase: 'static', reason_code: 'output_limit', message: 'Inspection reached its configured output limit.', path: 'requirements.txt', start_line: null, end_line: null, fatal: false };
+      const lookupEntry = { outcome: 'partial', phase: 'static', reason_code: 'output_limit', message: 'Inspection reached its configured output limit.', path: 'requirements.txt', start_line: null, end_line: null, fatal: false, analyzers: ['static_patterns_supply_chain_dependencies_output_limit'] };
       retroReport(scanReport([SC2_ISSUE], [], { analysis_completeness: { is_complete: false, ledger_exceptions: [lookupEntry] } }), 1);
       ({ res: br, results: bres } = lkRun(lbHome, []));
       item = retroItem(bres);

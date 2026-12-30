@@ -156,15 +156,22 @@ misses once and rescans.
   finding (HIGH); the ledger entry for `a/requirements.txt` carries
   `phase: "finding_output"`. A baseline that accepts the LOW flood needs no review, so
   without this rule the HIGH finding passes unseen.
-- An `output_limit` entry in any other phase (v2.13.0: `phase: "static"`, the bounded OSV
-  dependency lookups and manifest parses; proof 2026-11-21, agent-data `shorts`) is a
-  coverage gap with reason code `output_limit`, reviewable like the other scanner-internal
-  gaps (ALAT-427). Until a review entry covers it, the skill rejects with rule
+- An `output_limit` entry in any other phase is reviewable only in the one shape ALAT-427
+  approved: `phase: "static"` AND the entry's `analyzers` names
+  `static_patterns_supply_chain_dependencies_output_limit` (the bounded OSV dependency
+  lookups; proof 2026-11-21, agent-data `shorts`). Such an entry is a coverage gap with
+  reason code `output_limit`. Until a review entry covers it, the skill rejects with rule
   `incomplete dependency coverage` at that entry's `path`, never cached: the finding lists
   are complete, but advisory coverage for the named files is missing. A covered gap drops
-  out, the skill installs like a clean one, the pass caches, and the deploy log names the
-  accepted files. The key binds the starved file's bytes, so any edit to that file needs a
-  new entry. It applies only when no finding and no unreviewed acceptance already rejects.
+  out, the skill installs like a clean one, the pass caches under a suffix key a build
+  without this rule never reuses, and the deploy log names the accepted files — on the
+  fresh scan and on every later cache hit. The key binds the starved file's bytes, so any
+  edit to that file needs a new entry, and a starved path inside a skipped directory
+  (`.git`, `node_modules`, `__pycache__`) still rejects: the gap never vanishes behind the
+  skipped-path bypass. Every other `output_limit` shape stays strict: a static entry
+  without that analyzer, an unknown or missing phase, and a `scope_exclusions` entry with
+  this reason code reject as `scan error` or `incomplete scan coverage` whatever entries
+  exist. It applies only when no finding and no unreviewed acceptance already rejects.
   Decision and risks: `specs/scan-budget-and-ae1-determinism.md`.
 - A judged report with `runtime_limit` ledger entries is a degraded scan (a wall-clock
   budget busted under concurrent load; the AE1 finding set varies with it). The gate
@@ -202,10 +209,11 @@ misses once and rescans.
   this rule the content installs unscanned. `is_complete` is not a usable signal:
   `static_parse_limit` makes it false for benign shipped skills, so `--fail-on-incomplete`
   stays off.
-- Five of these reason codes take a review entry (next section): one entry per file for
-  `obfuscated_instruction_text`, `binary_text_projection`, `json_quote_ownership_limit`, and
-  `output_limit`; one entry per unresolved reference for `reference_unresolved`. A gap with
-  such a code and a matching entry does not reject. Every other code stays unreviewable.
+- Four of these reason codes take a review entry (next section): one entry per file for
+  `obfuscated_instruction_text`, `binary_text_projection`, and `json_quote_ownership_limit`;
+  one entry per unresolved reference for `reference_unresolved`. A gap with such a code and
+  a matching entry does not reject. `output_limit` is not in this set: it is reviewable
+  only through the dedicated static-OSV route above. Every other code stays unreviewable.
 - Verdict for one skill:
   - One or more `issues`: rejected. The status line carries the first issue's rule and
     `file:line`.
@@ -347,13 +355,16 @@ same bytes before the alate change merges.
   no line keys with the `null` line fields. An entry for an unreviewable code
   (`excluded_directory`, `size_limit`) never covers it (`install-user-scan.test.mjs`, ALAT-310
   and ALAT-311 waves).
-- A skill whose report carries a `phase: "static"` `output_limit` entry on a dependency
-  file rejects with rule `incomplete dependency coverage` at that path until a review
-  entry covers the gap; with the entry it installs, caches its pass, and logs a line
-  naming the accepted files. A changed byte in the starved file needs a new entry, and a
-  report that also carries a `phase: "finding_output"` entry still rejects as
-  `scan error` even with the reviewed entry (`install-user.test.mjs` and
-  `install-user-scan.test.mjs`, ALAT-427 fixtures).
+- A skill whose report carries the static OSV `output_limit` entry (the
+  `static_patterns_supply_chain_dependencies_output_limit` analyzer) on a dependency file
+  rejects with rule `incomplete dependency coverage` at that path until a review entry
+  covers the gap; with the entry it installs, caches its pass under the suffix key, and
+  logs a line naming the accepted files on the fresh scan and on every cache hit. A
+  changed byte in the starved file needs a new entry. A static entry without that
+  analyzer, an unknown or missing phase, and a `scope_exclusions` entry with reason
+  `output_limit` reject whatever entries exist, and a report that also carries a
+  `phase: "finding_output"` entry still rejects as `scan error` even with the reviewed
+  entry (`install-user.test.mjs` and `install-user-scan.test.mjs`, ALAT-427 fixtures).
 
 ## Non-goals
 
