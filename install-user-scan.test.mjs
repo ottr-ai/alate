@@ -912,6 +912,69 @@ try {
         assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: scan error'), r.out);
         assert.ok(!installed(t, 'alpha'), r.out);
       },
+    ]);
+    // The send-back 3 shape fixtures run as their own wave: one wave of every fixture
+    // spawns all install children at once and trips the child-spawn storm on a loaded
+    // host (observed: the wave aborted mid-flight and the cleanup hit ENOTEMPTY).
+    waves.push([
+      // osv-path-type (send-back 3 blocker 19): a non-string path value such as `false`
+      // is an invalid shape, not an absent path — it keeps the strict scan error, never
+      // the coverage rule. Fails on the previous gate, which read the path truthily and
+      // routed `false` to the coverage route.
+      async () => {
+        const t = fixture('osv-path-type');
+        t.put(skillDir(t, 'alpha'), 'requirements.txt', REQ);
+        t.put(t.reports, 'alpha.json', gapReport([{ ...OSV('requirements.txt', 5, 4), path: false }]));
+        putGapReviews(t, [gapEntry(t, 'alpha', 'output_limit', 'requirements.txt')]);
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: scan error'), r.out);
+        assert.ok(!r.out.includes('incomplete dependency coverage'), r.out);
+        assert.ok(!installed(t, 'alpha'), r.out);
+      },
+      // osv-package-lock (send-back 3 blocker 20; pinning: passes before and after the
+      // fix, so its strength is proven by a mutation probe — with the manifest set
+      // emptied the fixture fails): the positive path covers a set-listed manifest, not
+      // only the requirements prefix rule, so an empty manifest set cannot hide behind
+      // requirements*.txt fixtures.
+      async () => {
+        const t = fixture('osv-package-lock');
+        t.put(skillDir(t, 'alpha'), 'package-lock.json', '{}\n');
+        t.put(t.reports, 'alpha.json', gapReport([OSV('package-lock.json', 227, 4)]));
+        putGapReviews(t, [gapEntry(t, 'alpha', 'output_limit', 'package-lock.json')]);
+        const r = await runInstall(t);
+        assert.equal(r.status, 0, r.out + r.err);
+        assert.ok(r.out.includes('accepted a reviewed coverage gap'), r.out);
+        assert.ok(r.out.includes('advisory lookups incomplete for package-lock.json'), r.out);
+        assert.ok(installed(t, 'alpha'), r.out);
+      },
+      // osv-txt (send-back 3 blocker 21): a plain .txt file is not a dependency manifest,
+      // so the analyzer on it keeps the strict scan error — a gate that accepts every
+      // .txt filename fails this fixture (mutation probe quoted in the report).
+      async () => {
+        const t = fixture('osv-txt');
+        t.put(skillDir(t, 'alpha'), 'docs/readme.txt', 'release notes\n');
+        t.put(t.reports, 'alpha.json', gapReport([OSV('docs/readme.txt', 5, 4)]));
+        putGapReviews(t, [gapEntry(t, 'alpha', 'output_limit', 'docs/readme.txt')]);
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: scan error'), r.out);
+        assert.ok(!installed(t, 'alpha'), r.out);
+      },
+      // osv-req-prefix (send-back 3 blocker 21): a name that merely starts with
+      // `requirements` is not the requirements*.txt manifest rule, so it keeps the
+      // strict scan error — a gate that accepts every requirements-prefixed filename
+      // fails this fixture (mutation probe quoted in the report).
+      async () => {
+        const t = fixture('osv-req-prefix');
+        t.put(skillDir(t, 'alpha'), 'requirements.lock.md', '# pinned notes\n');
+        t.put(t.reports, 'alpha.json', gapReport([OSV('requirements.lock.md', 5, 4)]));
+        putGapReviews(t, [gapEntry(t, 'alpha', 'output_limit', 'requirements.lock.md')]);
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: scan error'), r.out);
+        assert.ok(!installed(t, 'alpha'), r.out);
+      },
       // osv-mixed (send-back 1 blocker 7; pinning: passes before and after the fix): the
       // truncation entry names the SAME file the review entry covers, so a regression that
       // waives truncation through a matching entry fails here. The truncation class still

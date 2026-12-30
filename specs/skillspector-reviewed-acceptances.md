@@ -367,6 +367,11 @@ same bytes before the alate change merges.
   `output_limit` reject whatever entries exist, and a report that also carries a
   `phase: "finding_output"` entry still rejects as `scan error` even with the reviewed
   entry (`install-user.test.mjs` and `install-user-scan.test.mjs`, ALAT-427 fixtures).
+  A static entry with that analyzer and no path (absent, `null`, or empty) is its own
+  case outside the reviewable shape: it rejects with rule `incomplete dependency
+  coverage` with no position and no entry can cover it; a non-string path value is an
+  invalid shape that rejects as `scan error` (`install-user.test.mjs`, the `opaque`
+  and path-shape fixtures).
 
 ## Non-goals
 

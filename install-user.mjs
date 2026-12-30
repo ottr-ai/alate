@@ -528,9 +528,10 @@ const readPasses = () => {
       for (const [key, value] of Object.entries(passes)) {
         if (!key.startsWith(SCAN_CACHE_FORMAT)) continue;
         if (value === true) kept[key] = true;
-        // An empty list names no accepted file, so it is not a reviewed pass (send-back 2,
-        // blocker 12): keeping it would serve a cache hit that reports no files.
-        else if (Array.isArray(value) && value.length > 0 && value.every(v => typeof v === 'string')) kept[key] = value;
+        // An empty list names no accepted file, and neither does a list of empty
+        // strings (send-back 3, blocker 18): every element must be a non-empty
+        // string, so the record cannot serve a cache hit whose warning names nothing.
+        else if (Array.isArray(value) && value.length > 0 && value.every(v => typeof v === 'string' && v !== '')) kept[key] = value;
       }
       return kept;
     }
@@ -855,7 +856,13 @@ const parseScanReport = stdout => {
       const entry = /** @type {Record<string, unknown>} */ (e);
       if (entry.reason_code === 'output_limit') {
         if (entry.phase === 'finding_output') truncated = true;
-        else if (entry.phase === 'static' && Array.isArray(entry.analyzers) && entry.analyzers.includes(OSV_DEPENDENCY_LIMIT_ANALYZER) && (!entry.path || isDependencyManifest(/** @type {unknown} */ (entry.path)))) noteUncovered(entry, true);
+        // Three cases, decided once (send-back 3, blockers 19/22/23): the reviewable
+        // starvation needs the static phase, the OSV dependency analyzer, and a
+        // dependency-manifest path; a static entry with that analyzer and NO path
+        // (absent, null, or the empty string — never a truthiness check, so `false`
+        // and `0` are invalid shapes that keep the strict class) stays on the coverage
+        // route, unreviewable, with no position; anything else is strict truncation.
+        else if (entry.phase === 'static' && Array.isArray(entry.analyzers) && entry.analyzers.includes(OSV_DEPENDENCY_LIMIT_ANALYZER) && (entry.path === undefined || entry.path === null || entry.path === '' || isDependencyManifest(/** @type {unknown} */ (entry.path)))) noteUncovered(entry, true);
         else truncated = true;
       } else if (entry.reason_code === 'runtime_limit') degraded = true;
       else if (!BENIGN_LEDGER_REASONS.has(/** @type {string} */ (entry.reason_code))) noteUncovered(entry);

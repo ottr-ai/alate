@@ -53,12 +53,17 @@ build sets truthfully:
 - An `output_limit` entry outside `phase: "finding_output"` is reviewable in exactly one
   shape, the approved OSV case: `phase: "static"`, the entry's `analyzers` names
   `static_patterns_supply_chain_dependencies_output_limit`, and the entry's `path` names
-  a dependency manifest. That shape rejects with rule `incomplete dependency coverage`,
-  `at` set to the entry's `path`, or no position when it names none, until a matching
-  entry (rule `output_limit`, the starved file, its bytes in the key) drops it; the
-  negative verdict is never cached. With the entry the skill installs like a clean one,
-  the pass caches under a suffix key the base never reuses, and the deploy log names the
-  accepted files on the fresh scan and on every cache hit.
+  a dependency manifest. A reviewable-shape entry always carries a path: that shape
+  rejects with rule `incomplete dependency coverage`, `at` set to the entry's `path`,
+  until a matching entry (rule `output_limit`, the starved file, its bytes in the key)
+  drops it; the negative verdict is never cached. With the entry the skill installs like
+  a clean one, the pass caches under a suffix key the base never reuses, and the deploy
+  log names the accepted files on the fresh scan and on every cache hit.
+- A static entry with that analyzer and no path — the key absent, `null`, or the empty
+  string — is its own case, outside the reviewable shape: it rejects with rule
+  `incomplete dependency coverage` with no position, no review entry can cover it, and
+  the verdict is never cached. A non-string path value (`false`, `0`) is an invalid
+  shape, not an absent path: it rejects as `scan error`.
 - Every other `output_limit` shape stays strict whatever entries exist: a static entry
   without the analyzer, a static entry on a file that is not a dependency manifest, an
   unknown or missing phase, and a scope exclusion with this reason code reject as

@@ -2978,6 +2978,19 @@ exit 0
     assert.ok(!r.stdout.includes('(cached): advisory lookups incomplete'), r.stdout);
     assert.ok(r.stdout.includes('advisory lookups incomplete for requirements.txt (output_limit, covered by a review entry)'), r.stdout);
     assert.equal(callsNow().length, callsBeforeTamper + 1, `the empty record must not serve a cache hit: ${callsNow().length - callsBeforeTamper} rescans`);
+    // Send-back 3 blocker 18: a list whose only element is an empty string names no
+    // file either — the store drops it, this run rescans, and the warning names the
+    // file only from the fresh scan. Fails before the fix: the record served a cache
+    // hit whose warning named nothing.
+    const storeEmpty = passStore();
+    for (const [k, v] of Object.entries(storeEmpty)) if (k.endsWith(' osv-reviewed')) storeEmpty[k] = [''];
+    writeFileSync(join(starvedHome, '.alate/skillspector-pass.json'), `${JSON.stringify(storeEmpty, null, 2)}\n`);
+    const callsBeforeEmpty = callsNow().length;
+    r = run(['--data', starvedData, '--skip-plugins'], starvedHome);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!r.stdout.includes('(cached): advisory lookups incomplete'), r.stdout);
+    assert.ok(r.stdout.includes('advisory lookups incomplete for requirements.txt (output_limit, covered by a review entry)'), r.stdout);
+    assert.equal(callsNow().length, callsBeforeEmpty + 1, `the empty-string record must not serve a cache hit: ${callsNow().length - callsBeforeEmpty} rescans`);
     // One changed byte in the starved file: the stale key no longer matches.
     writeFileSync(join(starvedData, 'user/omp/agent/skills/starved/requirements.txt'), 'pydantic==2.5.4\n');
     r = run(['--data', starvedData, '--skip-plugins'], starvedHome);

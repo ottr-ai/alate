@@ -194,7 +194,11 @@ failure; `provisionedSha` still moves only on `ok`.
    it: the shape is `phase: "static"`, `analyzers` naming
    `static_patterns_supply_chain_dependencies_output_limit`, and a dependency-manifest
    path; then the item installs, the
-   pass caches under a suffix key, and the deploy log names the accepted files. Every
+   pass caches under a suffix key, and the deploy log names the accepted files. A static
+   entry with that analyzer and no path (absent, `null`, or empty) is its own case,
+   outside the reviewable shape: the item is `rejected` with rule
+   `incomplete dependency coverage` with no position, and no review entry covers it.
+   Every
    other `output_limit` shape — another phase, a missing phase, a static entry without
    that analyzer, a non-manifest path, a scope exclusion — rejects as `scan error` or
    `incomplete scan coverage`
