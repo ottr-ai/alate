@@ -189,12 +189,15 @@ failure; `provisionedSha` still moves only on `ok`.
 6. scan gate over the surviving skills: findings (exit 1) make that skill
    `rejected`; a scan error (any other non-zero exit or a killed scan) makes that
    skill `rejected` with rule `scan error`; a judged report with an `output_limit`
-   ledger entry outside `phase: "finding_output"` makes that skill `rejected` with
+   ledger entry in the reviewable shape makes that skill `rejected` with
    rule `incomplete dependency coverage` at the entry's path, unless a review entry covers
-   the one reviewable shape: a `phase: "static"` entry whose `analyzers` names
-   `static_patterns_supply_chain_dependencies_output_limit`; then the item installs, the
-   pass caches under a suffix key, and the deploy log names the accepted files. Any other
-   `output_limit` phase, and a static entry without that analyzer, rejects as `scan error`
+   it: the shape is `phase: "static"`, `analyzers` naming
+   `static_patterns_supply_chain_dependencies_output_limit`, and a dependency-manifest
+   path; then the item installs, the
+   pass caches under a suffix key, and the deploy log names the accepted files. Every
+   other `output_limit` shape — another phase, a missing phase, a static entry without
+   that analyzer, a non-manifest path, a scope exclusion — rejects as `scan error` or
+   `incomplete scan coverage`
    whatever entries exist (findings complete, advisory coverage missing; ALAT-427;
    `specs/scan-budget-and-ae1-determinism.md`), and a
    judged report with `runtime_limit` entries re-scans sequentially and adopts a clean

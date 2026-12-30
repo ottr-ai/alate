@@ -2910,20 +2910,23 @@ exit 0
     const lookupLimitedEntry = { outcome: 'partial', phase: 'static', reason_code: 'output_limit', message: 'Inspection reached its configured output limit.', path: 'requirements.txt', start_line: null, end_line: null, fatal: false, analyzers: ['static_patterns_supply_chain_dependencies_output_limit'] };
     // Fixture 1: lookup-limited rejection (fails before the fix: the same report rejects as
     // `scan error`), while the benign static_parse_limit/reference_missing combo still passes.
-    // `opaque` carries a static entry with no analyzer and no `path`: it is not the OSV
-    // budget gap, so it rejects as `scan error` (send-back 1 blocker 1), never cached.
+    // `opaque` carries the OSV analyzer on a static entry with no `path` (send-back 2
+    // blocker 16 restores it): the starvation is real, so the skill rejects with rule
+    // `incomplete dependency coverage`, with no position and never cached — the missing
+    // path never promotes the report to a pass.
     const budgetData = join(tmp, 'budget-data');
     const budgetHome = join(tmp, 'budget-home');
     fixtureRepo(budgetData, ['lookup', 'serene', 'opaque']);
     stubReport('lookup', scanReport([], [], { analysis_completeness: { is_complete: false, ledger_exceptions: [lookupLimitedEntry] } }));
-    stubReport('opaque', scanReport([], [], { analysis_completeness: { is_complete: false, ledger_exceptions: [{ outcome: 'partial', phase: 'static', reason_code: 'output_limit', message: 'Inspection reached its configured output limit.', start_line: null, end_line: null, fatal: false }] } }));
+    stubReport('opaque', scanReport([], [], { analysis_completeness: { is_complete: false, ledger_exceptions: [{ outcome: 'partial', phase: 'static', reason_code: 'output_limit', message: 'Inspection reached its configured output limit.', start_line: null, end_line: null, fatal: false, analyzers: ['static_patterns_supply_chain_dependencies_output_limit'] }] } }));
     stubReport('serene', scanReport([], [], { analysis_completeness: { is_complete: false, ledger_exceptions: [{ reason_code: 'static_parse_limit', path: 'docs/big.md', outcome: 'partial' }, { reason_code: 'reference_missing', path: 'x.md', outcome: 'skipped' }] } }));
     const budgetCallsBefore = callsNow().length;
     r = run(['--data', budgetData, '--skip-plugins'], budgetHome);
     assert.equal(r.status, 1, `a lookup-limited skill fails its run: ${r.stderr}`);
     assert.ok(r.stdout.includes(`${skillItem('lookup')} — rejected: incomplete dependency coverage at requirements.txt`), r.stdout);
-    assert.ok(r.stdout.includes(`${skillItem('opaque')} — rejected: scan error`), r.stdout);
-    assert.ok(!r.stdout.includes(`${skillItem('opaque')} — rejected: incomplete dependency coverage`), r.stdout);
+    assert.ok(r.stdout.includes(`${skillItem('opaque')} — rejected: incomplete dependency coverage`), r.stdout);
+    assert.ok(!r.stdout.includes(`${skillItem('opaque')} — rejected: incomplete dependency coverage at`), 'a pathless entry carries no position');
+    assert.ok(r.stdout.includes('advisory coverage is incomplete for unnamed files'), r.stdout);
     assert.equal(readFileSync(join(budgetHome, '.omp/agent/skills/serene/SKILL.md'), 'utf8'), skillText('serene'), 'the benign skill installs byte-exact');
     r = run(['--data', budgetData, '--skip-plugins'], budgetHome);
     assert.equal(r.status, 1, 'the coverage rejection repeats on the next run: a negative verdict is never cached');
@@ -2963,6 +2966,18 @@ exit 0
     // Send-back 1 blocker 6: the cache hit stays loud — it names the accepted files too.
     assert.ok(r.stdout.includes('accepted a reviewed coverage gap'), r.stdout);
     assert.ok(r.stdout.includes('(cached): advisory lookups incomplete for requirements.txt'), r.stdout);
+    // Send-back 2 blocker 12: an empty accepted-file list is not a reviewed pass — the
+    // store drops it, so this run rescans the skill and the cache-hit warning stays
+    // absent. Fails before the fix: the empty record served a cache hit.
+    const storeTampered = passStore();
+    for (const [k, v] of Object.entries(storeTampered)) if (k.endsWith(' osv-reviewed')) storeTampered[k] = [];
+    writeFileSync(join(starvedHome, '.alate/skillspector-pass.json'), `${JSON.stringify(storeTampered, null, 2)}\n`);
+    const callsBeforeTamper = callsNow().length;
+    r = run(['--data', starvedData, '--skip-plugins'], starvedHome);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!r.stdout.includes('(cached): advisory lookups incomplete'), r.stdout);
+    assert.ok(r.stdout.includes('advisory lookups incomplete for requirements.txt (output_limit, covered by a review entry)'), r.stdout);
+    assert.equal(callsNow().length, callsBeforeTamper + 1, `the empty record must not serve a cache hit: ${callsNow().length - callsBeforeTamper} rescans`);
     // One changed byte in the starved file: the stale key no longer matches.
     writeFileSync(join(starvedData, 'user/omp/agent/skills/starved/requirements.txt'), 'pydantic==2.5.4\n');
     r = run(['--data', starvedData, '--skip-plugins'], starvedHome);

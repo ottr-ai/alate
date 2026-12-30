@@ -498,21 +498,20 @@ try {
     };
     const gapEntry = (t, s, code, rel, over = {}) => ({ skill: `user/omp/agent/skills/${s}`, rule: code, file: rel, key: coverageKey(code, rel, skillDir(t, s)), reason: 'reviewed', ...over });
     const putGapReviews = (t, accepted) => t.put(t.data, 'skillspector-reviews.json', `${JSON.stringify({ version: 1, accepted })}\n`);
-    // The README Security list and the gate's reviewable set must name the same codes
+    // The README Security list must name exactly the four shared reviewable codes
     // (AGENTS.md: every doc list that enumerates gate cases gets a pinning check). The
-    // ALAT-427 budget gap is documented separately: it never rides this set.
+    // code side is pinned behaviorally, never by reading the script's source: the gap
+    // waves below prove each listed code passes with a matching entry, and that
+    // `output_limit`, `excluded_directory`, and `size_limit` never pass. Reading the
+    // script's declaration here would break the CLI mutation gate's dry run (send-back 2
+    // blocker 11: Stryker instruments the array literal before the dry run starts).
     {
       const readme = readFileSync(fileURLToPath(new URL('./README.md', import.meta.url)), 'utf8');
-      const script = readFileSync(fileURLToPath(new URL('./install-user.mjs', import.meta.url)), 'utf8');
       const listMatch = readme.match(/only an `([a-z_]+)`, `([a-z_]+)`, `([a-z_]+)`, or `([a-z_]+)` gap can pass/);
       assert.ok(listMatch, 'the README Security section lists the four reviewable gap codes');
-      const setMatch = script.match(/const REVIEWABLE_COVERAGE_REASONS = new Set\(\[([^\]]+)\]\)/);
-      assert.ok(setMatch, 'install-user.mjs declares REVIEWABLE_COVERAGE_REASONS');
-      const docCodes = listMatch.slice(1).sort();
-      const setCodes = [...setMatch[1].matchAll(/'([a-z_]+)'/g)].map(m => m[1]).sort();
-      assert.deepEqual(docCodes, setCodes, `the README reviewable-gap list must equal the gate's set: doc ${JSON.stringify(docCodes)} vs code ${JSON.stringify(setCodes)}`);
+      assert.deepEqual(listMatch.slice(1).sort(), ['binary_text_projection', 'json_quote_ownership_limit', 'obfuscated_instruction_text', 'reference_unresolved'], 'the README reviewable-gap list must name exactly the four shared codes');
       assert.ok(readme.includes('static_patterns_supply_chain_dependencies_output_limit'), 'the README documents the OSV budget-gap route and its analyzer');
-      assert.ok(!setCodes.includes('output_limit'), 'output_limit never rides the shared reviewable set');
+      assert.ok(!readme.includes('`output_limit` gap can pass'), 'output_limit never rides the shared reviewable list in the README');
     }
     const passCount = t => Object.keys(JSON.parse(readFileSync(join(t.home, '.alate/skillspector-pass.json'), 'utf8'))).length;
     waves.push([
@@ -843,17 +842,21 @@ try {
         assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: scan error'), r.out);
         assert.ok(!installed(t, 'alpha'), r.out);
       },
-      // osv-scope (send-back 1 blocker 2): a scope_exclusions entry with reason code
-      // `output_limit` is never the reviewable budget gap — even a perfectly matching
-      // review entry cannot waive it.
+      // osv-scope (send-back 1 blocker 2, strengthened by send-back 2 blocker 15): a
+      // scope_exclusions entry that carries the full otherwise-reviewable OSV shape
+      // (static phase, the analyzer) is still never the reviewable budget gap — the
+      // ledger route alone creates reviewable gaps, so even a perfectly matching review
+      // entry cannot waive it, and it rejects as incomplete scan coverage, never as
+      // incomplete dependency coverage.
       async () => {
         const t = fixture('osv-scope');
         t.put(skillDir(t, 'alpha'), 'deps/a.json', '{}\n');
-        t.put(t.reports, 'alpha.json', gapReport([], [{ outcome: 'out_of_scope', phase: 'cache', reason_code: 'output_limit', path: 'deps/a.json' }]));
+        t.put(t.reports, 'alpha.json', gapReport([], [{ outcome: 'out_of_scope', phase: 'static', reason_code: 'output_limit', analyzers: ['static_patterns_supply_chain_dependencies_output_limit'], path: 'deps/a.json' }]));
         putGapReviews(t, [gapEntry(t, 'alpha', 'output_limit', 'deps/a.json')]);
         const r = await runInstall(t);
         assert.equal(r.status, 1, r.out + r.err);
         assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: incomplete scan coverage at deps/a.json'), r.out);
+        assert.ok(!r.out.includes('incomplete dependency coverage'), r.out);
         assert.ok(!installed(t, 'alpha'), r.out);
       },
       // osv-skipped (send-back 1 blocker 3): the starved gap never vanishes behind a
@@ -876,6 +879,34 @@ try {
         t.put(skillDir(t, 'alpha'), 'requirements.txt', REQ);
         t.put(t.reports, 'alpha.json', gapReport([{ outcome: 'partial', phase: 'future_probe', reason_code: 'output_limit', message: 'Inspection reached its configured output limit.', path: 'requirements.txt', start_line: null, end_line: null, fatal: false }]));
         putGapReviews(t, [gapEntry(t, 'alpha', 'output_limit', 'requirements.txt')]);
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: scan error'), r.out);
+        assert.ok(!installed(t, 'alpha'), r.out);
+      },
+      // osv-no-phase (send-back 2 blocker 14): the analyzer without the phase is not the
+      // reviewable gap — the phase check separates the static budget class from whatever
+      // route an analyzer-only rule would open. Strict scan error even with a matching
+      // entry.
+      async () => {
+        const t = fixture('osv-no-phase');
+        t.put(skillDir(t, 'alpha'), 'requirements.txt', REQ);
+        const { phase, ...noPhase } = OSV('requirements.txt', 5, 4);
+        t.put(t.reports, 'alpha.json', gapReport([noPhase]));
+        putGapReviews(t, [gapEntry(t, 'alpha', 'output_limit', 'requirements.txt')]);
+        const r = await runInstall(t);
+        assert.equal(r.status, 1, r.out + r.err);
+        assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: scan error'), r.out);
+        assert.ok(!installed(t, 'alpha'), r.out);
+      },
+      // osv-wrong-file (send-back 2 blocker 1): the analyzer without a dependency-manifest
+      // path is not the reviewable gap — the budget starvation fires on dependency files,
+      // so a static OSV entry on SKILL.md keeps the strict scan error, and a matching
+      // review entry cannot save it.
+      async () => {
+        const t = fixture('osv-wrong-file');
+        t.put(t.reports, 'alpha.json', gapReport([OSV('SKILL.md', 5, 4)]));
+        putGapReviews(t, [gapEntry(t, 'alpha', 'output_limit', 'SKILL.md')]);
         const r = await runInstall(t);
         assert.equal(r.status, 1, r.out + r.err);
         assert.ok(r.out.includes('user/omp/agent/skills/alpha — rejected: scan error'), r.out);

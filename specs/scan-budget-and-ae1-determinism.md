@@ -50,25 +50,25 @@ build sets truthfully:
 - An `output_limit` entry with `phase: "finding_output"` means the per-scan findings cap
   fired: findings past the cap are missing from both lists. This stays the existing
   `scan error` rejection, uncached, with the existing message.
-- Any other `output_limit` entry (today: `phase: "static"`, the bounded dependency lookups
-  and manifest parses) becomes a per-item rejection with rule
-  `incomplete dependency coverage`, `at` set to the first such entry's `path`, or no
-  position when an entry names none: an unreviewed gap rejects, and a missing path never
-  promotes the report to a pass. Never cached, with a report head naming the starved
-  lookups. Since ALAT-427 the gap is reviewable in the one approved shape only: a
-  `phase: "static"` entry whose `analyzers` names
-  `static_patterns_supply_chain_dependencies_output_limit`, with a matching entry (rule
-  `output_limit`, the starved file, its bytes in the key), drops it, the skill installs
-  like a clean one, the pass caches under a suffix key the base never reuses, and the
-  deploy log names the accepted files on the fresh scan and on every cache hit. A static
-  entry without that analyzer, an unknown or missing phase, and a scope exclusion with
-  this reason code stay strict whatever entries exist. The skill still never installs
-  while the gap is unreviewed.
+- An `output_limit` entry outside `phase: "finding_output"` is reviewable in exactly one
+  shape, the approved OSV case: `phase: "static"`, the entry's `analyzers` names
+  `static_patterns_supply_chain_dependencies_output_limit`, and the entry's `path` names
+  a dependency manifest. That shape rejects with rule `incomplete dependency coverage`,
+  `at` set to the entry's `path`, or no position when it names none, until a matching
+  entry (rule `output_limit`, the starved file, its bytes in the key) drops it; the
+  negative verdict is never cached. With the entry the skill installs like a clean one,
+  the pass caches under a suffix key the base never reuses, and the deploy log names the
+  accepted files on the fresh scan and on every cache hit.
+- Every other `output_limit` shape stays strict whatever entries exist: a static entry
+  without the analyzer, a static entry on a file that is not a dependency manifest, an
+  unknown or missing phase, and a scope exclusion with this reason code reject as
+  `scan error` or `incomplete scan coverage`, never as `incomplete dependency coverage`.
+  The skill never installs while its only gap is unreviewed.
   Precedence is unchanged: real findings reject first (`issues`, then unreviewed baseline
   acceptances), and the coverage rule applies when nothing else rejects.
 - An unknown future `phase` keeps the strict class (fail-closed): only the exact phase
-  `static` with the OSV dependency analyzer gets the softer rule label, and a static
-  entry without that analyzer keeps it too. A report that carries both classes rejects as
+  `static` with the OSV dependency analyzer on a dependency manifest gets the softer rule
+  label. A report that carries both classes rejects as
   `scan error` — the `finding_output` entry wins.
 
 Rationale: the guard stays; the operator sees the true cause (advisory coverage for named

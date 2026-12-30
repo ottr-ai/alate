@@ -157,9 +157,10 @@ misses once and rescans.
   `phase: "finding_output"`. A baseline that accepts the LOW flood needs no review, so
   without this rule the HIGH finding passes unseen.
 - An `output_limit` entry in any other phase is reviewable only in the one shape ALAT-427
-  approved: `phase: "static"` AND the entry's `analyzers` names
-  `static_patterns_supply_chain_dependencies_output_limit` (the bounded OSV dependency
-  lookups; proof 2026-11-21, agent-data `shorts`). Such an entry is a coverage gap with
+  approved: `phase: "static"`, the entry's `analyzers` names
+  `static_patterns_supply_chain_dependencies_output_limit`, and the entry's `path` names
+  a dependency manifest (the bounded OSV dependency lookups; proof 2026-11-21, agent-data
+  `shorts`). Such an entry is a coverage gap with
   reason code `output_limit`. Until a review entry covers it, the skill rejects with rule
   `incomplete dependency coverage` at that entry's `path`, never cached: the finding lists
   are complete, but advisory coverage for the named files is missing. A covered gap drops
@@ -356,12 +357,13 @@ same bytes before the alate change merges.
   (`excluded_directory`, `size_limit`) never covers it (`install-user-scan.test.mjs`, ALAT-310
   and ALAT-311 waves).
 - A skill whose report carries the static OSV `output_limit` entry (the
-  `static_patterns_supply_chain_dependencies_output_limit` analyzer) on a dependency file
-  rejects with rule `incomplete dependency coverage` at that path until a review entry
+  `static_patterns_supply_chain_dependencies_output_limit` analyzer) on a dependency
+  manifest rejects with rule `incomplete dependency coverage` at that path until a review entry
   covers the gap; with the entry it installs, caches its pass under the suffix key, and
   logs a line naming the accepted files on the fresh scan and on every cache hit. A
   changed byte in the starved file needs a new entry. A static entry without that
-  analyzer, an unknown or missing phase, and a `scope_exclusions` entry with reason
+  analyzer, a non-manifest path, an unknown or missing phase, and a `scope_exclusions`
+  entry with reason
   `output_limit` reject whatever entries exist, and a report that also carries a
   `phase: "finding_output"` entry still rejects as `scan error` even with the reviewed
   entry (`install-user.test.mjs` and `install-user-scan.test.mjs`, ALAT-427 fixtures).

@@ -528,7 +528,9 @@ const readPasses = () => {
       for (const [key, value] of Object.entries(passes)) {
         if (!key.startsWith(SCAN_CACHE_FORMAT)) continue;
         if (value === true) kept[key] = true;
-        else if (Array.isArray(value) && value.every(v => typeof v === 'string')) kept[key] = value;
+        // An empty list names no accepted file, so it is not a reviewed pass (send-back 2,
+        // blocker 12): keeping it would serve a cache hit that reports no files.
+        else if (Array.isArray(value) && value.length > 0 && value.every(v => typeof v === 'string')) kept[key] = value;
       }
       return kept;
     }
@@ -790,6 +792,20 @@ const REVIEWABLE_COVERAGE_REASONS = new Set(['obfuscated_instruction_text', 'bin
 // REVIEWABLE_COVERAGE_REASONS, so no other static limit, no scope exclusion, and no foreign
 // report shape can borrow the review route.
 const OSV_DEPENDENCY_LIMIT_ANALYZER = 'static_patterns_supply_chain_dependencies_output_limit';
+// The dependency manifests whose starvation is the reviewable budget gap (send-back 2,
+// blocker 1): the approved exception covers OSV gaps on dependency files only, so a
+// static entry with the OSV analyzer on any other file keeps the strict class. Lowercase
+// basenames; the `requirements` prefix rule covers split requirement files. A manifest
+// outside this set goes strict — widen it here, with a fixture, when a real scan names
+// one.
+const OSV_DEPENDENCY_MANIFESTS = new Set(['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'pipfile', 'pipfile.lock', 'pyproject.toml', 'poetry.lock', 'setup.py', 'go.mod', 'go.sum', 'cargo.toml', 'cargo.lock', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'gemfile', 'gemfile.lock', 'composer.json', 'composer.lock']);
+/** @param {unknown} path @returns {boolean} */
+const isDependencyManifest = path => {
+  if (typeof path !== 'string' || path === '') return false;
+  const parts = path.split('/');
+  const base = (parts[parts.length - 1] ?? '').toLowerCase();
+  return OSV_DEPENDENCY_MANIFESTS.has(base) || (base.startsWith('requirements') && base.endsWith('.txt'));
+};
 /** @typedef {{ reason: string, path: string, code: unknown, file: unknown, startLine: number | null, endLine: number | null, starved?: boolean }} CoverageGap */
 /** @param {CoverageGap} gap @param {string} dir @returns {string | null} */
 const coverageKey = (gap, dir) => {
@@ -839,7 +855,7 @@ const parseScanReport = stdout => {
       const entry = /** @type {Record<string, unknown>} */ (e);
       if (entry.reason_code === 'output_limit') {
         if (entry.phase === 'finding_output') truncated = true;
-        else if (entry.phase === 'static' && Array.isArray(entry.analyzers) && entry.analyzers.includes(OSV_DEPENDENCY_LIMIT_ANALYZER)) noteUncovered(entry, true);
+        else if (entry.phase === 'static' && Array.isArray(entry.analyzers) && entry.analyzers.includes(OSV_DEPENDENCY_LIMIT_ANALYZER) && (!entry.path || isDependencyManifest(/** @type {unknown} */ (entry.path)))) noteUncovered(entry, true);
         else truncated = true;
       } else if (entry.reason_code === 'runtime_limit') degraded = true;
       else if (!BENIGN_LEDGER_REASONS.has(/** @type {string} */ (entry.reason_code))) noteUncovered(entry);
