@@ -151,6 +151,7 @@ release.
 ## Acceptance decisions
 
 - Before implementation, enumerate every acceptance decision that only the user can settle (a proof route, a pin source, a policy exception), probe each against the reachable environment, and ask the unsettled ones in one ask round. Ask for an approval only after the evidence it names exists (ALAT-175: five needs_you rounds, $11.01).
+- The ask round that settles whether to build carries every fact that can flip the answer, and the mechanism alternatives that the facts imply. The facts are the exposure paths, the live instances, and the probe's recommendation. When the probed surface holds no live instance of the target artifact, the round recommends the minimal fail-closed mechanism over a content-inspecting gate. The minimal mechanism refuses the artifact by name and location alone, and never reads its content. Evidence: ALAT-303 turns 1-3 and send-back rounds 1-3.
 - A task that bumps a provisioned pin (a plugin, package, or tool version) takes the current pin from the agent-data snapshot pin files — for plugins `user/omp/plugins/package.json`, `user/omp/plugins/bun.lock`, and `user/omp/plugins/omp-plugins.lock.json` — never from a home copy. When the snapshot already holds the target version, the work turn reports the goal already met with that evidence and lists any stale home copy (for example /root/.omp/plugins) as a note, because the snapshot wins at the next provision.
 
 ## Ready reports
