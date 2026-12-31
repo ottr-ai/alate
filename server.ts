@@ -40,13 +40,8 @@ const SCRIPTS = ['sync.mjs', 'install-user.mjs', 'install-projects.mjs']
 // would hold the provision lock forever: /provision, /config and editor writes would answer
 // 409 and /api/import would wait until restart. SIGTERM at the deadline, SIGKILL after the grace
 // period; the numbers are a gate decision, not a tuning knob.
-// 30 minutes, not 10: the cold first provision scans every skill snapshot before it writes
-// anything (ALAT-288). The vendored archify skill's scan alone measured 490 s on the board PC
-// on 2026-12-31 with SkillSpector v2.13.6 on nearly one processor thread while other tests ran;
-// at 10 minutes a busy PC stops the scan mid-run, installs no skill at all, saves no pass, and
-// every later provision repeats the same scan. The limit only ends a child that hangs; it
-// changes no scan verdict.
-const PROVISION_CHILD_TIMEOUT_MS = 30 * 60 * 1000
+// 90 minutes: one skill may need three scans (install-user.mjs, runScan). SkillSpector 2.13.6 allows 1,080 s each for the first two, and SCAN_RETRY_ENV allows 2,400 s for the third, so 4,560 s. A whole first install may take longer: each finished scan is saved, and the next provision continues with the rest.
+const PROVISION_CHILD_TIMEOUT_MS = 90 * 60 * 1000
 const PROVISION_CHILD_KILL_GRACE_MS = 5000
 // After SIGKILL, how long the run still waits for the streams before it detaches from them.
 const PROVISION_CHILD_DETACH_MS = 1000
