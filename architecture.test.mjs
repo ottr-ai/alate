@@ -1027,46 +1027,27 @@ test('restore: directory at destination refuses, nothing else installed', () => 
   absent(join(home, '.omp', 'agent', 'other.json')); // preflight: no partial restore
 });
 
-// ALAT-435 send-back 2: one shared helper pins the Ready reports constants-composition
-// bullet. Full-line equality holds the whole rule, so a dropped clause fails the pin;
-// the corrected acceptance grep pattern ("exports timing constants") must find the
-// bullet; every check scopes to the bullet line, so an unrelated section may mention
-// the slip phrase freely.
+// ALAT-435: the Ready reports constants-composition bullet is pinned where the card
+// puts it. The line directly after the tolerance bullet must be byte-equal to the
+// card's Change text, and the corrected acceptance grep must print it. Nothing scans
+// the rest of the document, so an unrelated section can neither fail nor satisfy the
+// pin.
 const CONSTANTS_BULLET = "- When the production path behind a flaky timing check exports timing constants (kill graces, hook holds, retry budgets), compose the check's operative bound from those exported constants with the scale and clamp stated, keep a measured control only as printed evidence at the assertion point, and give each window edge a fail-before test; a bound scaled from a measured control is an estimate, not a pinned quantity.";
+const TOLERANCE_ANCHOR = '- A change that adds a tolerance, outlier allowance, or retry window to a flaky timing check';
 
-const constantsBulletProblems = doc => {
-  const lines = doc.split('\n').filter(l => l.includes('timing constants (kill graces'));
-  if (lines.length !== 1) {
-    return [`the constants-composition bullet must appear exactly once, got ${lines.length}`];
-  }
-  const problems = [];
-  if (lines[0] !== CONSTANTS_BULLET) {
-    problems.push('the bullet line must be byte-equal to the card Change text');
-  }
-  if (!lines[0].includes('exports timing constants')) {
-    problems.push('the corrected acceptance grep pattern "exports timing constants" must find the bullet');
-  }
-  if (lines[0].includes('exported timing constants')) {
-    problems.push('the bullet line must carry "exports timing constants", not the slip "exported timing constants"');
-  }
-  return problems;
-};
-
-test('docs: constants-composition bullet is byte-equal to the card text', () => {
-  assert.deepEqual(constantsBulletProblems(text(join(TOOL, 'AGENTS.md'))), []);
+test('docs: constants-composition bullet follows the tolerance bullet with the card text', () => {
+  const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
+  const anchor = lines.findIndex(l => l.startsWith(TOLERANCE_ANCHOR));
+  assert.notEqual(anchor, -1, 'the tolerance bullet anchor must exist in AGENTS.md');
+  assert.strictEqual(lines[anchor + 1], CONSTANTS_BULLET,
+    'the line after the tolerance bullet must be the constants-composition bullet, byte-equal to the card Change text');
 });
 
-test('docs: corrected acceptance grep pattern finds the constants-composition bullet', () => {
-  const lines = text(join(TOOL, 'AGENTS.md')).split('\n').filter(l => l.includes('timing constants (kill graces'));
-  assert.strictEqual(lines.length, 1);
-  assert.ok(lines[0].includes('exports timing constants'),
+test('docs: the corrected acceptance grep prints the constants-composition bullet', () => {
+  const r = spawnSync('grep', ['-n', 'exports timing constants', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, `grep -n "exports timing constants" AGENTS.md found nothing: ${r.stderr}`);
+  assert.ok(r.stdout.includes(CONSTANTS_BULLET),
     'grep -n "exports timing constants" AGENTS.md must print the bullet');
-});
-
-test('docs: constants-composition slip check stays scoped to the bullet line', () => {
-  const synthetic = `# other rules\n\n${CONSTANTS_BULLET}\n\n- An unrelated bullet about exported timing constants in another section.\n`;
-  assert.deepEqual(constantsBulletProblems(synthetic), [],
-    'an unrelated section mentioning the slip phrase must not fail the pin');
 });
 
 // ---- harness --------------------------------------------------------------
