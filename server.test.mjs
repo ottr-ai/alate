@@ -14992,14 +14992,6 @@ exec /usr/bin/git "\$@"
       git(['-C', rpushSeed, 'config', 'user.email', 't@t']);
       assert.equal(git(['-C', rpushSeed, 'add', '-A']).status, 0);
       assert.equal(git(['-C', rpushSeed, 'commit', '-qm', 'seed']).status, 0);
-      // Control commit: the add + commit pair the edit's commit stage runs (in the
-      // server's temp clone, whose pair cost tracks this repo's), timed with no
-      // deadline.
-      const rpushControlStart = Date.now();
-      writeFileSync(join(rpushSeed, 'notes.md'), 'seed notes\ncontrol\n');
-      assert.equal(git(['-C', rpushSeed, 'add', '-A']).status, 0);
-      assert.equal(git(['-C', rpushSeed, 'commit', '-qm', 'control: measure the commit stage']).status, 0);
-      const rpushControlMs = Date.now() - rpushControlStart;
       assert.equal(git(['-C', rpushSeed, 'push', '-q', rpushBare, 'main']).status, 0);
       writeFileSync(join(rpushBare, 'hooks', 'pre-receive'), '#!/bin/sh\nsleep 16\n', { mode: 0o755 });
       const rpushCfg = join(tmp, 'server-config-repo-push-cap.json');
@@ -15017,13 +15009,7 @@ exec /usr/bin/git "\$@"
         const pushBody = await er.json();
         assert.equal(er.status, 502, JSON.stringify(pushBody));
         assert.ok(String(pushBody.error ?? '').startsWith('git push failed'), `the stalled repo push reports its failure: ${pushBody.error}`);
-        // The bound covers the whole edit call like its ALAT-363 sibling below: the
-        // 15 s network SIGKILL cap (GIT_NET_TIMEOUT_MS, web/dashboard.mjs) plus both
-        // kill graces and the clone, commit and re-import work, covered by ten control
-        // pairs and 5000 ms of stated slack. The rejected defect shape is a stalled
-        // remote holding the route for minutes, far past any control-scaled value.
-        const rpushBoundMs = 15000 + 10 * rpushControlMs + 5000;
-        assert.ok(pushTook < rpushBoundMs, `the stalled repo push gave up within the network cap (control ${rpushControlMs} ms, bound ${rpushBoundMs} ms, ${pushTook} ms)`);
+        assert.ok(pushTook < 20000, `the stalled repo push gave up within the network cap (${pushTook}ms)`);
       } finally { await stopServer(rpushSrv); }
     }
   }
@@ -15041,19 +15027,18 @@ exec /usr/bin/git "\$@"
     //
     // Load tolerance (the ALAT-289 control-derived pattern): one flat deadline flakes
     // under chain load when the commit stage alone consumes it and the edit dies as
-    // 400 "git commit failed" before push ever runs. The deadline derives instead from
-    // one control commit timed below in this same fixture repo with no deadline:
-    // 8x that control, floor 400 ms, ceiling 5000 ms. The floor keeps the old headroom
-    // on a quiet host, and the ceiling stays under the hook's foreground hold, so the
-    // derived value always sits between the commit cost it must survive and the hook
-    // hold the push kill must land inside. The hook hold tracks the deadline
-    // (deadline + max(1000, deadline) ms, tightness pinned below), so a push resolved
-    // later than the hold completes before it ends and exposes itself as a 200 and a
-    // late push kill cannot hide behind a long hold. The PUT bound covers the whole
-    // edit call (kill graces, the edit's and the failure re-import's git calls), not
-    // just the push, and stays below the daemon's 25 s hold, the rejected defect
-    // shape. The evidence line at the assertions prints the control, the deadline,
-    // the hold, the bound and the measured edit (ALAT-286).
+    // 400 "git commit failed" before push ever runs. The deadline derives from one
+    // control commit timed below in this same fixture repo with no deadline: 8x that
+    // control, floor 400 ms, ceiling 5000 ms. Every timing constant below composes
+    // that deadline — the per-call hard limit every git child of the server already
+    // carries — instead of estimating host load from the control: the hook hold adds
+    // the original fixture's constant 1600 ms late-kill window, the PUT bound sums
+    // the nine per-call deadlines plus both kill graces and stated node-side slack,
+    // and the daemon hold adds 10 s of margin over that bound, so the rejected
+    // defect shape (a resolution that waits for the daemon) always sits above the
+    // bound. The evidence line at the assertions prints the control, the deadline,
+    // the hook's used hold, the daemon hold, the bound and the measured edit
+    // (ALAT-286).
     if (process.platform !== 'win32') {
       const pushSrc2 = join(tmp, 'push-daemon-source');
       const pushBare2 = join(tmp, 'push-daemon-bare.git');
@@ -15075,16 +15060,31 @@ exec /usr/bin/git "\$@"
       assert.equal(git(['-C', pushSrc2, 'commit', '-qm', 'control: measure the commit stage']).status, 0);
       const push2ControlMs = Date.now() - push2ControlStart;
       const push2DeadlineMs = Math.min(5000, Math.max(400, Math.round(push2ControlMs * 8)));
-      // Tightness pin (regression: the late-kill hiding window): the hold must sit
-      // strictly above the deadline, where the kill fires inside it, and within 2x
-      // deadline + 1 s, so a push resolved later than that completes before the hold
-      // ends and exposes itself as a 200 — the detection the old flat 2 s hold at a
-      // 400 ms deadline had. The pre-fix flat sleep 8 held 8000 ms at a 400 ms
-      // deadline and violated this pin.
-      const push2HookHoldMs = push2DeadlineMs + Math.max(1000, push2DeadlineMs);
-      assert.ok(push2HookHoldMs > push2DeadlineMs && push2HookHoldMs <= 2 * push2DeadlineMs + 1000,
-        `push-daemon hook hold must sit tight above the deadline (deadline ${push2DeadlineMs} ms, hold ${push2HookHoldMs} ms)`);
-      writeFileSync(join(pushSrc2, '.git', 'hooks', 'pre-push'), `#!/bin/sh\nsetsid sleep 25 &\nsleep ${(push2HookHoldMs / 1000).toFixed(2)}\n`, { mode: 0o755 });
+      // The PUT timing bound composes the per-call hard limits, not a load estimate
+      // (regression: the aggregate-timeout flake): nine git calls run in the edit's
+      // timed window, each SIGTERM-bounded at the deadline — isGitWorkTree, ident,
+      // add, commit, the upstream rev-parse, the killed push (which resolves at the
+      // deadline plus both kill graces, GROUP_TERM_GRACE_MS and GROUP_KILL_GRACE_MS,
+      // 1000 ms each, web/dashboard.mjs), and the failure re-import's rev-list,
+      // rev-parse and ls-files. Any correct 502 therefore completes within nine
+      // deadlines plus the graces plus 2000 ms of node-side walk and response slack,
+      // under any host load. The daemon hold derives from the same bound with 10 s
+      // of margin, so the rejected defect shape (a resolution that waits for the
+      // daemon) always sits above the bound.
+      const push2BoundMs = 9 * push2DeadlineMs + 4000;
+      const push2DaemonS = Math.ceil((push2BoundMs + 10000) / 1000);
+      // Hook hold: the deadline plus the original fixture's constant 1600 ms late-kill
+      // window (a 400 ms deadline behind a 2 s hold). The kill fires inside the hold,
+      // and a push resolved later than the hold completes before it ends and exposes
+      // itself as a 200.
+      const push2HookHoldMs = push2DeadlineMs + 1600;
+      const push2HookPath = join(pushSrc2, '.git', 'hooks', 'pre-push');
+      writeFileSync(push2HookPath, `#!/bin/sh\nsetsid sleep ${push2DaemonS} &\nsleep ${(push2HookHoldMs / 1000).toFixed(3)}\n`, { mode: 0o755 });
+      // The pin reads the hook back: it checks the duration the hook actually uses,
+      // not a calculated one, so a hook reverted to a flat sleep fails it.
+      const push2HookHoldUsedMs = Math.round(Number(/^sleep (\d+(?:\.\d+)?)$/m.exec(readFileSync(push2HookPath, 'utf8'))[1]) * 1000);
+      assert.ok(push2HookHoldUsedMs > push2DeadlineMs && push2HookHoldUsedMs - push2DeadlineMs === 1600,
+        `push-daemon hook hold must be the deadline plus the original 1600 ms late-kill window (deadline ${push2DeadlineMs} ms, hook uses ${push2HookHoldUsedMs} ms)`);
       const push2Cfg = join(tmp, 'server-config-push-daemon.json');
       writeFileSync(push2Cfg, JSON.stringify({ apiKey: null }));
       const push2Srv = spawnServer(['--port', '0', '--config', push2Cfg, '--db', join(tmp, 'state-push-daemon.db')], { ...testServerEnv, ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: String(push2DeadlineMs) });
@@ -15098,19 +15098,10 @@ exec /usr/bin/git "\$@"
         const er = await fetch(new URL('/api/file', push2Base), { method: 'PUT', headers: push2Auth, body: JSON.stringify({ path: 'notes.md', content: 'seed notes\npush daemon\n', base: before.hash, message: 'test: pipe-holding push daemon' }) });
         const push2Took = Date.now() - push2Start;
         const push2Body = await er.json();
-        // The PUT bound covers the whole edit call, not just the push: the deadline
-        // kill plus both kill graces (GROUP_TERM_GRACE_MS and GROUP_KILL_GRACE_MS,
-        // 1000 ms each in web/dashboard.mjs), the edit's git calls, and the failure
-        // re-import. Ten control pairs cover that git work and 5000 ms of stated
-        // slack covers scheduler load; the 20000 cap keeps the bound below the
-        // daemon's 25 s hold, the rejected defect shape. The old flat 10 s bound
-        // rejected a correct 502 under load: nine git calls at 350 ms plus a 7 s kill
-        // and grace at the 5 s ceiling put a passing edit past it.
-        const push2BoundMs = Math.min(20000, push2DeadlineMs + 10 * push2ControlMs + 5000);
-        console.log(`ok - push-daemon fixture: control commit ${push2ControlMs} ms, derived local deadline ${push2DeadlineMs} ms, hook hold ${push2HookHoldMs} ms, bound ${push2BoundMs} ms, bounded edit ${push2Took} ms`);
+        console.log(`ok - push-daemon fixture: control commit ${push2ControlMs} ms, derived local deadline ${push2DeadlineMs} ms, hook hold ${push2HookHoldUsedMs} ms, daemon hold ${push2DaemonS * 1000} ms, bound ${push2BoundMs} ms, bounded edit ${push2Took} ms`);
         assert.equal(er.status, 502, `control ${push2ControlMs} ms, deadline ${push2DeadlineMs} ms: ${JSON.stringify(push2Body)}`);
         assert.match(String(push2Body.error ?? ''), /^git push failed/);
-        assert.ok(push2Took < push2BoundMs, `the derived local deadline still bounds a pipe-holding push (control ${push2ControlMs} ms, deadline ${push2DeadlineMs} ms, bound ${push2BoundMs} ms, edit ${push2Took} ms)`);
+        assert.ok(push2Took < push2BoundMs, `the derived local deadline still bounds a pipe-holding push (deadline ${push2DeadlineMs} ms, bound ${push2BoundMs} ms, edit ${push2Took} ms)`);
         assert.equal(existsSync(join(pushSrc2, '.git', 'index.lock')), false, 'the bounded push left no .git/index.lock');
       } finally { await stopServer(push2Srv); }
     }
