@@ -1027,6 +1027,21 @@ test('restore: directory at destination refuses, nothing else installed', () => 
   absent(join(home, '.omp', 'agent', 'other.json')); // preflight: no partial restore
 });
 
+test('docs: constants-composition bullet wording matches the card text', () => {
+  // ALAT-435 send-back 1: the Ready reports bullet must quote the card's Change text
+  // verbatim ("behind a flaky timing check exports timing constants"). The card's own
+  // acceptance grep pattern is the transcription slip ("exported timing constants"):
+  // the first commit shipped the slip and the pre-merge check sent the bullet back.
+  const doc = text(join(TOOL, 'AGENTS.md'));
+  const lines = doc.split('\n').filter(l => l.includes('timing constants (kill graces'));
+  assert.strictEqual(lines.length, 1,
+    `the constants-composition bullet must appear exactly once, got ${lines.length}`);
+  assert.ok(lines[0].includes('behind a flaky timing check exports timing constants'),
+    'the bullet must carry the card wording "behind a flaky timing check exports timing constants"');
+  assert.ok(!doc.includes('exported timing constants'),
+    'the acceptance-grep slip "exported timing constants" must not appear in AGENTS.md');
+});
+
 // ---- harness --------------------------------------------------------------
 
 let failed = 0;
