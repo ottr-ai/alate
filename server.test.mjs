@@ -15017,12 +15017,23 @@ exec /usr/bin/git "\$@"
   {
     // The injected local deadline bounds the whole pipe-holding push (ALAT-346
     // send-back): the path-source push takes the local SIGTERM deadline (ALAT-363),
-    // injected here at 400 ms. The pre-push hook daemonizes a sleep out of the process
-    // group with setsid — it escapes every group kill and holds push's stderr — and
-    // then keeps git push alive in the foreground, so the deadline kill fires mid-push.
-    // Resolving at 'close' would wait for the daemon's whole 25 s sleep; the result
-    // resolves at the last kill plus one reap grace after destroying the pipe ends, and
-    // the edit fails client-safe. POSIX-only: setsid and sh.
+    // injected here at a deadline the fixture derives below. The pre-push hook
+    // daemonizes a sleep out of the process group with setsid — it escapes every group
+    // kill and holds push's stderr — and then keeps git push alive in the foreground,
+    // so the deadline kill fires mid-push. Resolving at 'close' would wait for the
+    // daemon's whole 25 s sleep; the result resolves at the last kill plus one reap
+    // grace after destroying the pipe ends, and the edit fails client-safe.
+    // POSIX-only: setsid and sh.
+    //
+    // Load tolerance (the ALAT-289 control-derived pattern): one flat deadline flakes
+    // under chain load when the commit stage alone consumes it and the edit dies as
+    // 400 "git commit failed" before push ever runs. The deadline derives instead from
+    // one control commit timed below in this same fixture repo with no deadline:
+    // 8x that control, floor 400 ms, ceiling 5000 ms. The floor keeps the old headroom
+    // on a quiet host, and the ceiling stays under the hook's 8 s foreground hold, so
+    // the derived value always sits between the commit cost it must survive and the
+    // hook hold the push kill must land inside. The evidence line at the assertions
+    // prints the measured control and the derived deadline (ALAT-286).
     if (process.platform !== 'win32') {
       const pushSrc2 = join(tmp, 'push-daemon-source');
       const pushBare2 = join(tmp, 'push-daemon-bare.git');
@@ -15035,10 +15046,19 @@ exec /usr/bin/git "\$@"
       assert.equal(git(['-C', pushSrc2, 'commit', '-qm', 'seed']).status, 0);
       assert.equal(git(['-C', pushSrc2, 'remote', 'add', 'origin', pushBare2]).status, 0);
       assert.equal(git(['-C', pushSrc2, 'push', '-q', '-u', 'origin', 'main']).status, 0);
-      writeFileSync(join(pushSrc2, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsetsid sleep 25 &\nsleep 2\n', { mode: 0o755 });
+      // Control commit: the add + commit pair the edit's commit stage runs, timed here
+      // in the same repo the server will commit in, with no deadline (this test
+      // process has none).
+      const push2ControlStart = Date.now();
+      writeFileSync(join(pushSrc2, 'notes.md'), 'seed notes\ncontrol\n');
+      assert.equal(git(['-C', pushSrc2, 'add', '-A']).status, 0);
+      assert.equal(git(['-C', pushSrc2, 'commit', '-qm', 'control: measure the commit stage']).status, 0);
+      const push2ControlMs = Date.now() - push2ControlStart;
+      const push2DeadlineMs = Math.min(5000, Math.max(400, Math.round(push2ControlMs * 8)));
+      writeFileSync(join(pushSrc2, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsetsid sleep 25 &\nsleep 8\n', { mode: 0o755 });
       const push2Cfg = join(tmp, 'server-config-push-daemon.json');
       writeFileSync(push2Cfg, JSON.stringify({ apiKey: null }));
-      const push2Srv = spawnServer(['--port', '0', '--config', push2Cfg, '--db', join(tmp, 'state-push-daemon.db')], { ...testServerEnv, ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: '400' });
+      const push2Srv = spawnServer(['--port', '0', '--config', push2Cfg, '--db', join(tmp, 'state-push-daemon.db')], { ...testServerEnv, ALATE_TEST_GIT_LOCAL_TIMEOUT_MS: String(push2DeadlineMs) });
       try {
         const { apiKey: push2Key, base: push2Base } = await awaitStartup(push2Srv);
         const push2Auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${push2Key}` };
@@ -15049,9 +15069,10 @@ exec /usr/bin/git "\$@"
         const er = await fetch(new URL('/api/file', push2Base), { method: 'PUT', headers: push2Auth, body: JSON.stringify({ path: 'notes.md', content: 'seed notes\npush daemon\n', base: before.hash, message: 'test: pipe-holding push daemon' }) });
         const push2Took = Date.now() - push2Start;
         const push2Body = await er.json();
-        assert.equal(er.status, 502, JSON.stringify(push2Body));
+        console.log(`ok - push-daemon fixture: control commit ${push2ControlMs} ms, derived local deadline ${push2DeadlineMs} ms, bounded edit ${push2Took} ms`);
+        assert.equal(er.status, 502, `control ${push2ControlMs} ms, deadline ${push2DeadlineMs} ms: ${JSON.stringify(push2Body)}`);
         assert.match(String(push2Body.error ?? ''), /^git push failed/);
-        assert.ok(push2Took < 10000, `the injected local deadline still bounds a pipe-holding push (${push2Took} ms)`);
+        assert.ok(push2Took < 10000, `the derived local deadline still bounds a pipe-holding push (control ${push2ControlMs} ms, deadline ${push2DeadlineMs} ms, edit ${push2Took} ms)`);
         assert.equal(existsSync(join(pushSrc2, '.git', 'index.lock')), false, 'the bounded push left no .git/index.lock');
       } finally { await stopServer(push2Srv); }
     }
