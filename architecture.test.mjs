@@ -1027,19 +1027,46 @@ test('restore: directory at destination refuses, nothing else installed', () => 
   absent(join(home, '.omp', 'agent', 'other.json')); // preflight: no partial restore
 });
 
-test('docs: constants-composition bullet wording matches the card text', () => {
-  // ALAT-435 send-back 1: the Ready reports bullet must quote the card's Change text
-  // verbatim ("behind a flaky timing check exports timing constants"). The card's own
-  // acceptance grep pattern is the transcription slip ("exported timing constants"):
-  // the first commit shipped the slip and the pre-merge check sent the bullet back.
-  const doc = text(join(TOOL, 'AGENTS.md'));
+// ALAT-435 send-back 2: one shared helper pins the Ready reports constants-composition
+// bullet. Full-line equality holds the whole rule, so a dropped clause fails the pin;
+// the corrected acceptance grep pattern ("exports timing constants") must find the
+// bullet; every check scopes to the bullet line, so an unrelated section may mention
+// the slip phrase freely.
+const CONSTANTS_BULLET = "- When the production path behind a flaky timing check exports timing constants (kill graces, hook holds, retry budgets), compose the check's operative bound from those exported constants with the scale and clamp stated, keep a measured control only as printed evidence at the assertion point, and give each window edge a fail-before test; a bound scaled from a measured control is an estimate, not a pinned quantity.";
+
+const constantsBulletProblems = doc => {
   const lines = doc.split('\n').filter(l => l.includes('timing constants (kill graces'));
-  assert.strictEqual(lines.length, 1,
-    `the constants-composition bullet must appear exactly once, got ${lines.length}`);
-  assert.ok(lines[0].includes('behind a flaky timing check exports timing constants'),
-    'the bullet must carry the card wording "behind a flaky timing check exports timing constants"');
-  assert.ok(!doc.includes('exported timing constants'),
-    'the acceptance-grep slip "exported timing constants" must not appear in AGENTS.md');
+  if (lines.length !== 1) {
+    return [`the constants-composition bullet must appear exactly once, got ${lines.length}`];
+  }
+  const problems = [];
+  if (lines[0] !== CONSTANTS_BULLET) {
+    problems.push('the bullet line must be byte-equal to the card Change text');
+  }
+  if (!lines[0].includes('exports timing constants')) {
+    problems.push('the corrected acceptance grep pattern "exports timing constants" must find the bullet');
+  }
+  if (lines[0].includes('exported timing constants')) {
+    problems.push('the bullet line must carry "exports timing constants", not the slip "exported timing constants"');
+  }
+  return problems;
+};
+
+test('docs: constants-composition bullet is byte-equal to the card text', () => {
+  assert.deepEqual(constantsBulletProblems(text(join(TOOL, 'AGENTS.md'))), []);
+});
+
+test('docs: corrected acceptance grep pattern finds the constants-composition bullet', () => {
+  const lines = text(join(TOOL, 'AGENTS.md')).split('\n').filter(l => l.includes('timing constants (kill graces'));
+  assert.strictEqual(lines.length, 1);
+  assert.ok(lines[0].includes('exports timing constants'),
+    'grep -n "exports timing constants" AGENTS.md must print the bullet');
+});
+
+test('docs: constants-composition slip check stays scoped to the bullet line', () => {
+  const synthetic = `# other rules\n\n${CONSTANTS_BULLET}\n\n- An unrelated bullet about exported timing constants in another section.\n`;
+  assert.deepEqual(constantsBulletProblems(synthetic), [],
+    'an unrelated section mentioning the slip phrase must not fail the pin');
 });
 
 // ---- harness --------------------------------------------------------------
