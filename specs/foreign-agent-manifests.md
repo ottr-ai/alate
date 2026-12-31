@@ -74,6 +74,27 @@ do, before any filesystem operation on the rel.
   file, and a copy that changed here is kept with a note.
 - The home guard's `.omp/debug` handling is not part of this card
   (reverted to origin/main).
+- Windows 8.3 short-name aliases and the HFS+ ignorable characters beyond
+  the fold table this spec pins are out of scope (operator decision,
+  2026-12-31). The snapshot comes from the own repository, and Git keeps
+  the long names, so the gate compares the plain file name under the
+  documented fold alone: a name-mangled alias class would over-refuse
+  ordinary files, and a refused rel takes no plan entry, so the drop loop
+  would delete the unchanged installed copy of every over-refused name.
+
+## Test coverage on Windows
+
+The guard-free unit block near the top of `install-user.test.mjs` runs on
+every platform and carries the whole decision surface: the manifest names,
+the case spellings, the fold, the prefix boundary, and the in-skill
+exemption. The provision-level fixtures ride the scanned guard, because
+the POSIX scanner stub cannot run on Windows, so the suite skips them
+there by design. No Windows-safe stub is feasible: the scanner candidates
+on Windows are PE executables, CreateProcess launches no script format,
+Node refuses a `.cmd`/`.bat` child, and the chain ships no compiler. The
+dangling-link and newline fixtures skip on Windows by the platform check
+alone; on POSIX their setup failures throw, so a broken setup can never
+hide behind a skip.
 
 ## Acceptance checks
 

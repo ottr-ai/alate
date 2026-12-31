@@ -5837,15 +5837,27 @@ exit 0
     // A sibling root never matches: installs as a plain file like any non-manifest rel.
     putFm('agents-backup/plugins/marketplace.json', cleanCatalog);
     // A dangling source link: nothing to read, so a clean per-item refusal proves the gate
-    // judged the name alone.
+    // judged the name alone. The fixture skips on Windows by the platform check alone (no
+    // file symlinks without privilege there); on POSIX a setup failure throws, so a broken
+    // setup can never hide behind the skip.
     mkdirSync(join(fmData, 'user/agents/deep2/nest'), { recursive: true });
     let danglingMade = false;
-    try { symlinkSync(join(fmData, 'user', 'no-such-fm-target'), join(fmData, 'user/agents/deep2/nest/.mcp.json')); danglingMade = true; } catch { /* no file symlinks without privilege on Windows */ }
+    if (process.platform !== 'win32') {
+      try {
+        symlinkSync(join(fmData, 'user', 'no-such-fm-target'), join(fmData, 'user/agents/deep2/nest/.mcp.json'));
+        danglingMade = true;
+      } catch (error) { throw new Error(`the fm dangling-link fixture could not create its source link: ${error.message}`); }
+    }
     // A newline inside a directory name rides inside the rel (POSIX allows it; Windows
     // filenames do not, so this fixture registers itself only where it can exist): the
     // explanation keys on the rule, never on the report's shape.
     let newlineMade = false;
-    try { putFm('agents/pl\nugin-x/marketplace.json', cleanCatalog); newlineMade = true; } catch { /* Windows filenames cannot hold a newline */ }
+    if (process.platform !== 'win32') {
+      try {
+        putFm('agents/pl\nugin-x/marketplace.json', cleanCatalog);
+        newlineMade = true;
+      } catch (error) { throw new Error(`the fm newline fixture could not create its directory: ${error.message}`); }
+    }
     // A directory already occupies one refused manifest's destination: the refusal still
     // fires per item before the destination check, so the run is not a whole-run refusal.
     putFm('agents/occ/.mcp.json', cleanMcp);
