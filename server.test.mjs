@@ -14,7 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { forAll, isGitSegment, keepTemp } from './lib/data.mjs';
 
 import { checklistRows, diffLines, listNames, setListName } from './web/diff.mjs';
-import { gitSpawnDeadline, groupAlive, killGitGroup, originCovers, withoutOrigin, withOwnText } from './web/dashboard.mjs';
+import { GROUP_KILL_GRACE_MS, GROUP_TERM_GRACE_MS, gitSpawnDeadline, groupAlive, killGitGroup, originCovers, withoutOrigin, withOwnText } from './web/dashboard.mjs';
 import { mergeLineSources, mergeNamedSources, parseNameList } from './lib/bundles.mjs';
 import { checkUpdates, cmpVer, initUpdates, isValidUpdateRecord, loadUpdates, rowErrorText } from './lib/updates.mjs';
 import { SHIPPED_REPO, SHIPPED_PIN, shippedSkills } from './lib/shipped.mjs';
@@ -15061,18 +15061,27 @@ exec /usr/bin/git "\$@"
       const push2ControlMs = Date.now() - push2ControlStart;
       const push2DeadlineMs = Math.min(5000, Math.max(400, Math.round(push2ControlMs * 8)));
       // The PUT timing bound composes the per-call hard limits, not a load estimate
-      // (regression: the aggregate-timeout flake): nine git calls run in the edit's
-      // timed window, each SIGTERM-bounded at the deadline — isGitWorkTree, ident,
-      // add, commit, the upstream rev-parse, the killed push (which resolves at the
-      // deadline plus both kill graces, GROUP_TERM_GRACE_MS and GROUP_KILL_GRACE_MS,
-      // 1000 ms each, web/dashboard.mjs), and the failure re-import's rev-list,
-      // rev-parse and ls-files. Any correct 502 therefore completes within nine
-      // deadlines plus the graces plus 2000 ms of node-side walk and response slack,
-      // under any host load. The daemon hold derives from the same bound with 10 s
-      // of margin, so the rejected defect shape (a resolution that waits for the
-      // daemon) always sits above the bound.
-      const push2BoundMs = 9 * push2DeadlineMs + 4000;
+      // (regression: the aggregate-timeout flake): ten git calls run in the edit's
+      // timed window, each SIGTERM-bounded at the deadline. Five must succeed for
+      // this 502 shape and cost at most one deadline each — isGitWorkTree, add,
+      // commit, the post-commit rev-parse HEAD, and the upstream rev-parse, whose
+      // failure would end the edit as a 200 with a warning, not as this 502. Five
+      // may fail tolerantly and then burn the kill graces too — the ident lookup
+      // (it falls back to -c idents), the killed push, and the failure re-import's
+      // rev-list, rev-parse and ls-files — each costing at most the deadline plus
+      // GROUP_TERM_GRACE_MS + GROUP_KILL_GRACE_MS, imported from web/dashboard.mjs.
+      // Any correct 502 therefore completes within ten deadlines plus ten grace
+      // pairs plus 2000 ms of stated node-side slack, under any host load, and the
+      // bound recomputes itself if the shipped graces ever change. A bound loose
+      // enough to accept every correct resolution cannot also detect a grace
+      // regression, so the pins below carry that detection (the original fixture's
+      // flat 10 s bound rejected a grown grace only incidentally). The daemon hold
+      // derives from the same bound with 10 s of margin, so the rejected defect
+      // shape (a resolution that waits for the daemon) always sits above the bound.
+      const push2BoundMs = 10 * push2DeadlineMs + 10 * (GROUP_TERM_GRACE_MS + GROUP_KILL_GRACE_MS) + 2000;
       const push2DaemonS = Math.ceil((push2BoundMs + 10000) / 1000);
+      assert.equal(GROUP_TERM_GRACE_MS, 1000, 'the kill graces are pinned: this fixture assumes the shipped 1000 ms values in its bound, its late-kill window and its daemon margin');
+      assert.equal(GROUP_KILL_GRACE_MS, 1000, 'the kill graces are pinned: this fixture assumes the shipped 1000 ms values in its bound, its late-kill window and its daemon margin');
       // Hook hold: the deadline plus the original fixture's constant 1600 ms late-kill
       // window (a 400 ms deadline behind a 2 s hold). The kill fires inside the hold,
       // and a push resolved later than the hold completes before it ends and exposes
@@ -15098,7 +15107,7 @@ exec /usr/bin/git "\$@"
         const er = await fetch(new URL('/api/file', push2Base), { method: 'PUT', headers: push2Auth, body: JSON.stringify({ path: 'notes.md', content: 'seed notes\npush daemon\n', base: before.hash, message: 'test: pipe-holding push daemon' }) });
         const push2Took = Date.now() - push2Start;
         const push2Body = await er.json();
-        console.log(`ok - push-daemon fixture: control commit ${push2ControlMs} ms, derived local deadline ${push2DeadlineMs} ms, hook hold ${push2HookHoldUsedMs} ms, daemon hold ${push2DaemonS * 1000} ms, bound ${push2BoundMs} ms, bounded edit ${push2Took} ms`);
+        console.log(`ok - push-daemon fixture: control commit ${push2ControlMs} ms, derived local deadline ${push2DeadlineMs} ms, kill graces ${GROUP_TERM_GRACE_MS}+${GROUP_KILL_GRACE_MS} ms, hook hold ${push2HookHoldUsedMs} ms, daemon hold ${push2DaemonS * 1000} ms, bound ${push2BoundMs} ms, bounded edit ${push2Took} ms`);
         assert.equal(er.status, 502, `control ${push2ControlMs} ms, deadline ${push2DeadlineMs} ms: ${JSON.stringify(push2Body)}`);
         assert.match(String(push2Body.error ?? ''), /^git push failed/);
         assert.ok(push2Took < push2BoundMs, `the derived local deadline still bounds a pipe-holding push (deadline ${push2DeadlineMs} ms, bound ${push2BoundMs} ms, edit ${push2Took} ms)`);
