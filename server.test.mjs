@@ -15021,8 +15021,8 @@ exec /usr/bin/git "\$@"
     // daemonizes a sleep out of the process group with setsid — it escapes every group
     // kill and holds push's stderr — and then keeps git push alive in the foreground,
     // so the deadline kill fires mid-push. Resolving at 'close' would wait for the
-    // daemon's whole 25 s sleep; the result resolves at the last kill plus one reap
-    // grace after destroying the pipe ends, and the edit fails client-safe.
+    // daemon's whole sleep (derived below); the result resolves at the last kill plus
+    // one reap grace after destroying the pipe ends, and the edit fails client-safe.
     // POSIX-only: setsid and sh.
     //
     // Load tolerance (the ALAT-289 control-derived pattern): one flat deadline flakes
@@ -15033,7 +15033,7 @@ exec /usr/bin/git "\$@"
     // that deadline — the per-call hard limit every git child of the server already
     // carries — instead of estimating host load from the control: the hook hold adds
     // the original fixture's constant 1600 ms late-kill window, the PUT bound sums
-    // the nine per-call deadlines plus both kill graces and stated node-side slack,
+    // ten per-call deadlines, their kill graces and stated node-side slack,
     // and the daemon hold adds 10 s of margin over that bound, so the rejected
     // defect shape (a resolution that waits for the daemon) always sits above the
     // bound. The evidence line at the assertions prints the control, the deadline,
@@ -15071,8 +15071,8 @@ exec /usr/bin/git "\$@"
       // rev-list, rev-parse and ls-files — each costing at most the deadline plus
       // GROUP_TERM_GRACE_MS + GROUP_KILL_GRACE_MS, imported from web/dashboard.mjs.
       // Any correct 502 therefore completes within ten deadlines plus ten grace
-      // pairs plus 2000 ms of stated node-side slack, under any host load, and the
-      // bound recomputes itself if the shipped graces ever change. A bound loose
+      // pairs plus 2000 ms of stated node-side slack, however slow each git child
+      // runs, and the bound recomputes itself if the graces change. A bound loose
       // enough to accept every correct resolution cannot also detect a grace
       // regression, so the pins below carry that detection (the original fixture's
       // flat 10 s bound rejected a grown grace only incidentally). The daemon hold
