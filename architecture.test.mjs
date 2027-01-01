@@ -1035,11 +1035,22 @@ test('restore: directory at destination refuses, nothing else installed', () => 
 const CONSTANTS_BULLET = "- When the production path behind a flaky timing check exports timing constants (kill graces, hook holds, retry budgets), compose the check's operative bound from those exported constants with the scale and clamp stated, keep a measured control only as printed evidence at the assertion point, and give each window edge a fail-before test; a bound scaled from a measured control is an estimate, not a pinned quantity.";
 const TOLERANCE_ANCHOR = '- A change that adds a tolerance, outlier allowance, or retry window to a flaky timing check';
 
+// ALAT-439 send-back 1, blocker 4: the position pins search only the Ready reports
+// section. If the tolerance, constants, and quoted-content bullets move together to
+// another section, the whole-file search would still find them; the scoped search
+// must not.
+function readyReportsSection(lines) {
+  const start = lines.indexOf('## Ready reports');
+  assert.notEqual(start, -1, 'the Ready reports heading must exist in AGENTS.md');
+  const end = lines.findIndex((l, i) => i > start && l.startsWith('## '));
+  return lines.slice(start, end === -1 ? lines.length : end);
+}
+
 test('docs: constants-composition bullet follows the tolerance bullet with the card text', () => {
-  const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
-  const anchor = lines.findIndex(l => l.startsWith(TOLERANCE_ANCHOR));
-  assert.notEqual(anchor, -1, 'the tolerance bullet anchor must exist in AGENTS.md');
-  assert.strictEqual(lines[anchor + 1], CONSTANTS_BULLET,
+  const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
+  const anchor = section.findIndex(l => l.startsWith(TOLERANCE_ANCHOR));
+  assert.notEqual(anchor, -1, 'the tolerance bullet anchor must exist in the AGENTS.md Ready reports section');
+  assert.strictEqual(section[anchor + 1], CONSTANTS_BULLET,
     'the line after the tolerance bullet must be the constants-composition bullet, byte-equal to the card Change text');
 });
 
@@ -1090,10 +1101,10 @@ const QUOTED_BULLET = "- When a card's Change text quotes content to add verbati
 const CONSTANTS_ANCHOR = '- When the production path behind a flaky timing check exports timing constants';
 
 test('docs: quoted-content pin bullet follows the constants-composition bullet with the card text', () => {
-  const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
-  const anchor = lines.findIndex(l => l.startsWith(CONSTANTS_ANCHOR));
-  assert.notEqual(anchor, -1, 'the constants-composition bullet anchor must exist in AGENTS.md');
-  assert.strictEqual(lines[anchor + 1], QUOTED_BULLET,
+  const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
+  const anchor = section.findIndex(l => l.startsWith(CONSTANTS_ANCHOR));
+  assert.notEqual(anchor, -1, 'the constants-composition bullet anchor must exist in the AGENTS.md Ready reports section');
+  assert.strictEqual(section[anchor + 1], QUOTED_BULLET,
     'the line after the constants-composition bullet must be the quoted-content pin bullet, byte-equal to the card Change text');
 });
 
@@ -1102,6 +1113,24 @@ test('docs: the acceptance grep prints the quoted-content pin bullet', () => {
   assert.strictEqual(r.status, 0, `grep -n "quotes content to add verbatim" AGENTS.md found nothing: ${r.stderr}`);
   assert.ok(r.stdout.includes(QUOTED_BULLET),
     'grep -n "quotes content to add verbatim" AGENTS.md must print the bullet');
+});
+
+test('docs: the position pins search only the Ready reports section', () => {
+  const lines = [
+    '# alate',
+    '## Ready reports',
+    '- An unrelated bullet stays in the section.',
+    '## Merging changes',
+    CONSTANTS_ANCHOR + ' (kill graces, hook holds, retry budgets), the bullet body moved here; a bound scaled from a measured control is an estimate, not a pinned quantity.',
+    QUOTED_BULLET,
+    '## Another section',
+    '- A later bullet.',
+  ];
+  const section = readyReportsSection(lines);
+  assert.strictEqual(section.findIndex(l => l.startsWith(TOLERANCE_ANCHOR)), -1,
+    'the scoped search must not find the tolerance bullet outside Ready reports');
+  assert.strictEqual(section.findIndex(l => l.startsWith(CONSTANTS_ANCHOR)), -1,
+    'the scoped search must not find the constants bullet outside Ready reports');
 });
 
 // ---- harness --------------------------------------------------------------
