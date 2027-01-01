@@ -1242,8 +1242,11 @@ test('docs: the docs-only pins reject misplaced or partial copies', () => {
     'the step 4 pin must not accept a copy parked in step 5');
   assert.strictEqual(ruleIn(inStep5, findSection(inStep5, '## Commands')), true,
     'the Commands pin still finds its copy in the same layout');
-  // Send-back 1 blocker 5 shape: a copy without the other-diffs sentence.
-  const partial = ['# alate', '## Commands', ruleLine, '## Merging changes', step4Line,
+  // Send-back 1 blocker 5 shape: a copy without the other-diffs sentence. The
+  // copy keeps the CI sentence (finding 9), so only the other-diffs check can
+  // fail this fixture; with both sentences missing, the CI check masked the
+  // other-diffs check's absence.
+  const partial = ['# alate', '## Commands', `${ruleLine} ${CI_SENTENCE}.`, '## Merging changes', step4Line,
     `${ruleLine} ${OTHER_DIFFS_SENTENCE}. ${CI_SENTENCE}.`, step5Line];
   assert.strictEqual(copyIsComplete(partial, findSection(partial, '## Commands')), false,
     'a copy without the other-diffs sentence must fail');
