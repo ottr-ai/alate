@@ -10858,19 +10858,22 @@ exec /usr/bin/git "\$@"
     };
 
     // Polls GET /api/state until the moved remote reads as an update inside the window.
-    // Two bounds pin the deadline: the loop never starts a fetch after it, and a reply
-    // counts only while the clock is still inside it, so a reply that lands late cannot
-    // pass. Each fetch carries a timeout tied to the remaining budget, so a stalled route
-    // cannot hold the poll past the deadline. now and tick are injectable so the regression
-    // tests below can pin both bounds without a server; null means the window closed
-    // without an in-window update.
+    // The deadline is enforced where each fetch is authorized: one clock read per round
+    // yields the remaining budget, a non-positive budget fetches nothing, a positive one
+    // arms the fetch's timeout for exactly that budget and caps the sleep, so authorization,
+    // timeout and sleep cannot disagree and no fetch runs for a closed window. A reply still
+    // counts only while the clock is inside the window, so a fetch that ignores its signal
+    // cannot smuggle in a late update. now and tick are injectable so the regression tests
+    // below can pin the bounds without a server; null means the window closed without an
+    // in-window update.
     const mut10PollUpdate = async (fetchJson, deadline, now = Date.now, tick = 100) => {
-      while (now() < deadline) {
-        const [, polled] = await fetchJson({ signal: AbortSignal.timeout(deadline - now()) });
+      for (;;) {
+        const left = deadline - now();
+        if (left <= 0) return null;
+        const [, polled] = await fetchJson({ signal: AbortSignal.timeout(left) });
         if (polled?.update?.available === true && now() < deadline) return polled;
-        await new Promise(r => setTimeout(r, tick));
+        await new Promise(r => setTimeout(r, Math.min(tick, left)));
       }
-      return null;
     };
 
     // Regression tests for the poll bounds; each failed on the pre-fix loop.
@@ -10894,6 +10897,19 @@ exec /usr/bin/git "\$@"
       const t0 = Date.now();
       await assert.rejects(mut10PollUpdate(stalled, Date.now() + 300, Date.now, 10), err => ['TimeoutError', 'AbortError'].includes(err?.name), 'the stalled reply rejects at the deadline');
       assert.ok(Date.now() - t0 < 2_000, 'the stalled reply cannot hold the poll past the deadline');
+    }
+    {
+      // Poll-deadline round 2: the fetch's timeout must be armed from the same clock read
+      // that authorizes the fetch, so no fetch runs on a spent budget. A clock inside the
+      // window at the authorization read and past it one read later must not produce a
+      // fetch whose signal is already spent; the pre-fix helper armed exactly that.
+      let reads = 0;
+      let seen = null;
+      const now = () => { reads++; return reads === 1 ? 0 : 10_500; };
+      const spy = async opts => { seen = opts?.signal ?? null; return [200, { update: { available: false } }]; };
+      assert.equal(await mut10PollUpdate(spy, 10_000, now, 0), null, 'the poll gives up once the window closes');
+      await new Promise(r => setTimeout(r, 10));
+      assert.ok(seen && !seen.aborted, 'the issued fetch carried the full remaining budget, not a spent one');
     }
 
     // Server A: fresh instance, long interval so no dashboard tick races the asserts.
