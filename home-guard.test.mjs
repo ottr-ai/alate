@@ -2,7 +2,7 @@
 // Three modes: (none) self-check with fake homes; `record [snap]` snapshots the real home;
 // `check [snap]` re-walks and fails with one diff line per finding.
 // The platform's own runtime state (the omp databases and hour logs, .omp/cache,
-// .omp/run, the session stores under .omp — context-mode, custom-session-files,
+// .omp/run, .omp/debug, the session stores under .omp — context-mode, custom-session-files,
 // snapcompact — the cache and session stores of the browser profiles under
 // .omp/browser-profiles, the live worker's .omp/plugins/cache downloads and
 // .omp/plugins/node_modules dependencies (other plugins/ paths stay checked),
@@ -40,7 +40,12 @@ const WATCHED = ['.alate', '.agents', '.omp'];
 // on a shared machine a sibling session creates its own entries there mid-chain,
 // ALAT-227), its oauth state, its native grammar files
 // (.omp/natives), the install-id and marketplaces.json bookkeeping files, and its
-// autoqa.db runtime database with its -wal and -journal files. A sibling session's
+// autoqa.db runtime database with its -wal and -journal files. A sibling session writes
+// and removes its debug runtime markers (<pid>.ready handshake files) under .omp/debug
+// mid-chain (ALAT-442 host, 2027-01-01: five sibling sessions share one layer home;
+// debug/99013.ready appeared mid-chain and left with that session's exit,
+// debug/59311.ready appeared mid-second-chain), so the whole .omp/debug tree is live
+// state like run/. A sibling session's
 // provisioning run (sync.mjs) rewrites the alate rules install record
 // agent/rules/.alate-installed.json mid-chain (ALAT-169 merge turn); the rule files beside
 // it stay checked, so a sync install into the home still fails on the rules themselves.
@@ -51,6 +56,7 @@ const WATCHED = ['.alate', '.agents', '.omp'];
 // The flat .omp runtime predicate, reused for the layer layout below.
 const OMP_LIVE = rel => rel === 'logs' || rel.startsWith('logs/') || rel === 'cache' || rel.startsWith('cache/')
   || rel === 'run' || rel.startsWith('run/')
+  || rel === 'debug' || rel.startsWith('debug/')
   || rel === 'context-mode' || rel.startsWith('context-mode/')
   || rel === 'agent/custom-session-files' || rel.startsWith('agent/custom-session-files/')
   || rel === 'snapcompact-savings.jsonl'
@@ -176,6 +182,26 @@ const check = (snapPathArg) => {
 
 // Self-check: the whole chain runs inside its own temp fixture with a fake home.
 const selfCheck = () => {
+  // Doc-list-vs-code pin: AGENTS.md's home-guard paragraph enumerates this ignore set for
+  // sibling cases (repo rule), so every first-level name the .omp predicate ignores must
+  // be named there. The names come from the predicate's own source, never a second list;
+  // a widening that skips the doc fails the chain here.
+  const agentsLines = readFileSync(fileURLToPath(new URL('./AGENTS.md', import.meta.url)), 'utf8').split('\n');
+  const start = agentsLines.findIndex(l => l.startsWith('- `home-guard.test.mjs`:'));
+  assert.notEqual(start, -1, 'AGENTS.md home-guard bullet anchor must exist');
+  let end = start + 1;
+  while (end < agentsLines.length && !agentsLines[end].startsWith('- ')) end++;
+  const paragraph = agentsLines.slice(start, end).join('\n');
+  const names = new Set();
+  for (const m of OMP_LIVE.toString().matchAll(/rel === '([^']+)'/g)) names.add(m[1]);
+  for (const m of OMP_LIVE.toString().matchAll(/rel\.startsWith\('([^'/]+)\//g)) names.add(m[1]);
+  // The regex-shaped ignores name families; the paragraph names each family too, and the
+  // per-worker agent databases as the omp databases.
+  names.add('browser-profiles').add('autoqa.db');
+  assert.ok(paragraph.includes('omp databases'), 'AGENTS.md home-guard paragraph must name the omp database family');
+  for (const name of names) {
+    assert.ok(paragraph.includes(name), `AGENTS.md home-guard paragraph must name the ignored runtime entry: ${name}`);
+  }
   const tmp = mkdtempSync(join(tmpdir(), 'alate-home-guard-'));
   const fake = join(tmp, 'home');
   for (const rel of ['.alate/state.json', '.alate/in-use.json', '.alate/in-use.owners.json', '.alate/skillspector-pass.json',
@@ -192,6 +218,7 @@ const selfCheck = () => {
     '.agents/skills/x/SKILL.md', '.omp/agent/rules/r.md', '.omp/agent/agent.db', '.omp/agent/agent.db-wal',
     '.omp/agent/skill-descriptions.db-shm', '.omp/agent/skill-descriptions.db-wal',
     '.omp/logs/omp.231.log', '.omp/context-mode/sessions/s.db-shm', '.omp/agent/custom-session-files/a',
+    '.omp/debug/59311.ready',
     '.omp/snapcompact-savings.jsonl', 'unwatched.txt', '.omp/autoqa.db', '.omp/autoqa.db-wal',
     '.omp/autoqa.db-journal',
     '.omp/plugins/cache/marketplaces/idx.json', '.omp/plugins/installed/p/manifest.json',
@@ -211,6 +238,7 @@ const selfCheck = () => {
   // marketplaces.json.
   mkdirSync(join(fake, '.omp/agent/blobs'), { recursive: true });
   mkdirSync(join(fake, '.alate/layers/w1/.omp/cache'), { recursive: true });
+  mkdirSync(join(fake, '.alate/layers/w1/.omp/debug'), { recursive: true });
   const snap = join(tmp, 'snap.json');
   try {
     assert.equal(run('record', fake, snap).status, 0, 'record passes');
@@ -270,6 +298,21 @@ const selfCheck = () => {
     writeFileSync(join(fake, '.alate/layers/w1/.omp/puppeteer/package.json'), '{"puppeteer":true}\n');
     writeFileSync(join(fake, '.alate/layers/w1/.omp/install-id'), 'id-2\n');
     writeFileSync(join(fake, '.alate/layers/w1/.omp/cache/idx'), '{}\n');
+    // A sibling omp session's debug runtime churns the same way (ALAT-442 host, 2027-01-01:
+    // five sibling sessions share one layer home; debug/99013.ready appeared mid-chain and
+    // left with that session's exit, debug/59311.ready appeared mid-second-chain). A marker
+    // added mid-chain, a recorded marker removed, and a debug-dir mtime move with no entry
+    // diff each pass; the layer's .omp/debug ignores the same shapes.
+    writeFileSync(join(fake, '.omp/debug/99013.ready'), '{"pid":99013,"startedAt":1798770017910}\n');
+    const addedDebug = run('check', fake, snap);
+    assert.equal(addedDebug.status, 0, `added debug marker passes: ${addedDebug.stderr.trim()}`);
+    rmSync(join(fake, '.omp/debug/59311.ready'));
+    const removedDebug = run('check', fake, snap);
+    assert.equal(removedDebug.status, 0, `removed debug marker passes: ${removedDebug.stderr.trim()}`);
+    utimesSync(join(fake, '.omp/debug'), new Date(), new Date(Date.now() + 9000));
+    writeFileSync(join(fake, '.alate/layers/w1/.omp/debug/160.ready'), '{"pid":160,"startedAt":1798770017910}\n');
+    const mtimeDebug = run('check', fake, snap);
+    assert.equal(mtimeDebug.status, 0, `debug dir mtime and layer debug marker pass: ${mtimeDebug.stderr.trim()}`);
     assert.equal(run('check', fake, snap).status, 0, 'live runtime churn passes');
     // The outbox ignore stays narrow: a watched sibling of agent/hindsight-outbox still fails.
     mkdirSync(join(fake, '.omp/agent/skills/x'), { recursive: true });

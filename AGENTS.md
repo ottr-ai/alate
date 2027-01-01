@@ -25,8 +25,11 @@ with `--data`. `examples/data` is a neutral fixture used by tests and CI.
   chain when a path or an mtime there changed. A run with no argument is the guard's
   own self-check against fake homes. Chain runs that share one machine set
   `ALATE_HOME_GUARD_SNAPSHOT` to separate snapshot paths. The guard ignores the
-  platform's own runtime files (the omp databases, logs, cache, run, the session
-  stores under `.omp` — context-mode, custom-session-files, snapcompact — the cache
+  platform's own runtime files (the omp databases, logs, cache, run, debug, the session
+  stores under `.omp` — context-mode, `agent/custom-session-files`,
+  `snapcompact-savings.jsonl` — the debug tree `.omp/debug` (the `<pid>.ready`
+  handshake markers that sibling sessions on a shared home write and remove mid-chain,
+  ALAT-442), the cache
   and session stores of the browser profiles under `.omp/browser-profiles` (the
   `Cache`, `Code Cache` and the GPU shader cache trees (`GPUCache`, `GPUPersistentCache`,
   `GrShaderCache`, `ShaderCache`, `GraphiteDawnCache`, `DawnGraphiteCache`,
