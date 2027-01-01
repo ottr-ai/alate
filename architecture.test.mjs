@@ -1235,20 +1235,26 @@ test('docs: the acceptance grep prints the scope-fidelity bullet exactly once', 
 // document, so an unrelated section can neither fail nor satisfy the pin.
 const MIRROR_BULLET = "- Mirror-the-pattern clause: when a Change text names an existing pin pattern to mirror, the first commit ships that pattern as plain fixtures — the section-scoped lookup, the content-proven anchor with raw-byte compare, the moved-position and byte-drift regressions, and the byte-equal acceptance grep that the precedent cases hold — and adds no helper, scan, or guard that no clause names; the anchor compares the complete bullet line byte-for-byte, and a prefix match such as startsWith is not content-proven because an earlier bullet sharing the prefix can carry the pin; harden a fragile pin with more fixtures, never with new machinery.";
 
-test('docs: mirror-the-pattern bullet follows the no-unrequested-mechanism bullet with the card text', () => {
-  const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
+// The mirror pin's one section-scoped lookup, shared by every mirror case below:
+// the file-backed adjacency pin and the prefix-refusal regression run this same
+// selection, so a prefix match in the pin fails the fixture instead of passing
+// beside it (send-back 1 blocker 1: a regression that keeps its own lookup copy
+// cannot guard the file-backed pin).
+const mirrorBulletAfter = lines => {
+  const section = readyReportsSection(lines);
   const anchor = section.findIndex(l => l === SCOPE_FIDELITY_BULLET);
-  assert.notEqual(anchor, -1, 'the complete scope-fidelity bullet anchor must exist in the AGENTS.md Ready reports section');
-  assert.strictEqual(section[anchor + 1], MIRROR_BULLET,
+  return anchor === -1 ? undefined : section[anchor + 1];
+};
+
+test('docs: mirror-the-pattern bullet follows the no-unrequested-mechanism bullet with the card text', () => {
+  const lineAfter = mirrorBulletAfter(text(join(TOOL, 'AGENTS.md')).split('\n'));
+  assert.notEqual(lineAfter, undefined, 'the complete scope-fidelity bullet anchor must exist in the AGENTS.md Ready reports section');
+  assert.strictEqual(lineAfter, MIRROR_BULLET,
     'the line after the scope-fidelity bullet must be the mirror-the-pattern bullet, byte-equal to the card Change text');
 });
 
 test('docs: the mirror-the-pattern pin anchors on the full scope-fidelity bullet', () => {
-  const lineAfter = lines => {
-    const section = readyReportsSection(lines);
-    const anchor = section.findIndex(l => l === SCOPE_FIDELITY_BULLET);
-    return anchor === -1 ? undefined : section[anchor + 1];
-  };
+  const lineAfter = mirrorBulletAfter;
   const ok = ['# alate', '## Ready reports', SCOPE_FIDELITY_BULLET, MIRROR_BULLET, '## Merging changes'];
   assert.strictEqual(lineAfter(ok), MIRROR_BULLET,
     'the shipped anchor-and-bullet layout must still satisfy the pin');
@@ -1266,39 +1272,37 @@ test('docs: the mirror-the-pattern pin compares the raw line bytes', () => {
   // adjacency compare unnormalized, so the byte-equal assert fails on the drift.
   const drifted = ['# alate', '## Ready reports', SCOPE_FIDELITY_BULLET,
     MIRROR_BULLET.replace('never with new machinery', 'never with new tooling'), '## Merging changes'];
-  const driftedSection = readyReportsSection(drifted);
-  const driftedLine = driftedSection[driftedSection.findIndex(l => l === SCOPE_FIDELITY_BULLET) + 1];
+  const driftedLine = mirrorBulletAfter(drifted);
   assert.strictEqual(driftedLine, drifted[3],
     'the section lookup must return the raw drifted line, so no collapse can hide a drift from the recorded sentence');
   assert.notEqual(driftedLine, MIRROR_BULLET, 'a drifted bullet must not byte-match the recorded card text');
   // A trailing space changes no words, so only a raw-byte compare can see it; a
   // helper that trimmed trailing whitespace would hide this loss of byte fidelity.
   const spaced = ['# alate', '## Ready reports', SCOPE_FIDELITY_BULLET, MIRROR_BULLET + ' ', '## Merging changes'];
-  const spacedSection = readyReportsSection(spaced);
-  assert.strictEqual(spacedSection[spacedSection.findIndex(l => l === SCOPE_FIDELITY_BULLET) + 1], MIRROR_BULLET + ' ',
+  assert.strictEqual(mirrorBulletAfter(spaced), MIRROR_BULLET + ' ',
     'the section lookup must keep a trailing space in the returned bytes');
 });
 
 // ALAT-463: the anchor clause names the refusal shape at mechanism grade — the
 // anchor compares the complete bullet line byte-for-byte, and a prefix match is
 // not content-proven because an earlier bullet sharing the prefix can carry the
-// pin. The fixture plants that shape: a strict prefix sibling of the anchor sits
-// before the real anchor with the mirror bullet directly after the sibling, so a
-// startsWith lookup would bind there and the shipped complete-line lookup must
-// refuse it.
+// pin. The fixture plants that shape against the pin's shared lookup
+// (mirrorBulletAfter, the same selection the file-backed pin runs): a strict
+// prefix sibling of the anchor sits before the real anchor with the mirror
+// bullet directly after the sibling, so a prefix match in the pin fails this
+// case instead of passing beside it.
 test('docs: the mirror pin refuses an earlier bullet that only shares the anchor prefix', () => {
   const prefix = SCOPE_FIDELITY_BULLET.slice(0, SCOPE_FIDELITY_BULLET.indexOf(' Leave it out'));
   const sibling = prefix + ' with drifted tail wording after the shared prefix';
   assert.ok(SCOPE_FIDELITY_BULLET.startsWith(prefix), 'the fixture prefix must be a strict prefix of the anchor');
   assert.notEqual(sibling, SCOPE_FIDELITY_BULLET, 'the prefix sibling must not byte-equal the anchor');
   const hijacked = ['# alate', '## Ready reports', sibling, MIRROR_BULLET, SCOPE_FIDELITY_BULLET, '## Merging changes'];
+  assert.strictEqual(mirrorBulletAfter(hijacked), undefined,
+    'the file-backed pin must not bind through a sibling that only shares the anchor prefix');
   const section = readyReportsSection(hijacked);
-  const anchor = section.findIndex(l => l === SCOPE_FIDELITY_BULLET);
-  assert.notEqual(anchor, -1, 'the complete-line anchor must still find the real anchor bullet');
-  assert.notEqual(section[anchor + 1], MIRROR_BULLET,
-    'the pin must not bind through a sibling that only shares the anchor prefix');
   const prefixAnchor = section.findIndex(l => l.startsWith(prefix));
-  assert.notEqual(prefixAnchor, anchor, 'the prefix lookup and the complete-line lookup must disagree on this fixture');
+  assert.notEqual(prefixAnchor, section.indexOf(SCOPE_FIDELITY_BULLET),
+    'the prefix lookup and the pin lookup must disagree on this fixture');
   assert.strictEqual(section[prefixAnchor + 1], MIRROR_BULLET,
     'a prefix match would carry the pin: the sibling must sit before the real anchor, keeping this refusal shape live');
 });
