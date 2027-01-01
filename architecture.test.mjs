@@ -1142,9 +1142,10 @@ test('docs: the position pins search only the Ready reports section', () => {
 
 // ALAT-453: the scope-fidelity bullet is pinned where the card puts it, mirroring
 // the ALAT-435 and ALAT-439 pins. The line directly after the deviation bullet must
-// be byte-equal to the card's Change text, and the acceptance grep must print it.
-// Nothing scans the rest of the document, so an unrelated section can neither fail
-// nor satisfy the pin.
+// be byte-equal to the card's Change text, and the acceptance grep must print it
+// exactly once: the card's check is grep -F -c, and it prints 1. A second copy of
+// the bullet anywhere in the document fails the count. Nothing scans the rest of the
+// document, so an unrelated section can neither fail nor satisfy the pin.
 const SCOPE_FIDELITY_BULLET = '- A first commit adds no guard, helper, or mechanism that no clause of the card or steer names. Leave it out, or ask the user before the first commit, and state the choice in the ready report.';
 const DEVIATION_ANCHOR = '- A ready report states every deviation from the card or steer text';
 
@@ -1156,11 +1157,11 @@ test('docs: scope-fidelity bullet follows the deviation bullet with the card tex
     'the line after the deviation bullet must be the scope-fidelity bullet, byte-equal to the card Change text');
 });
 
-test('docs: the acceptance grep prints the scope-fidelity bullet', () => {
-  const r = spawnSync('grep', ['-n', 'adds no guard, helper, or mechanism', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
-  assert.strictEqual(r.status, 0, `grep -n "adds no guard, helper, or mechanism" AGENTS.md found nothing: ${r.stderr}`);
-  assert.ok(r.stdout.includes(SCOPE_FIDELITY_BULLET),
-    'grep -n "adds no guard, helper, or mechanism" AGENTS.md must print the bullet');
+test('docs: the acceptance grep prints the scope-fidelity bullet exactly once', () => {
+  const r = spawnSync('grep', ['-F', '-c', '-e', SCOPE_FIDELITY_BULLET, 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, `grep -F -c -e <scope-fidelity bullet> AGENTS.md found nothing: ${r.stderr}`);
+  assert.strictEqual(r.stdout.trim(), '1',
+    'the scope-fidelity bullet must appear exactly once in AGENTS.md: the acceptance command prints 1');
 });
 
 // ALAT-451 send-back 3: a directory match runs only when the test's use of the
