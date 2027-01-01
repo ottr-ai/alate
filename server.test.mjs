@@ -11089,7 +11089,15 @@ exec /usr/bin/git "\$@"
       writeFileSync(cfgB, JSON.stringify(stale));
       const B2 = mut10Spawn(['--port', '0', '--config', cfgB, '--db', dbB, '--interval', '100000']);
       let base2 = (await B2.up).base;
-      [st, body] = await mut10Json(base2, '/api/state');
+      // The boot dash check runs fire-and-forget beside listen(): its remoteHead probe can
+      // finish after this first read under load (ALAT-442 merge run at host load 41), so
+      // poll for the moved remote until a 10 s deadline; a stalled probe still fails here.
+      const mut10BootDeadline = Date.now() + 10_000;
+      for (;;) {
+        [st, body] = await mut10Json(base2, '/api/state');
+        if (body.update?.available === true || Date.now() >= mut10BootDeadline) break;
+        await new Promise(r => setTimeout(r, 100));
+      }
       assert.equal(body.update.available, true, 'the boot dash check sees a moved remote');
       assert.equal(typeof body.update.checkedAt, 'string');
       [st, body] = await mut10Json(base2, '/config');
