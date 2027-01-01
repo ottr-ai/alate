@@ -85,10 +85,12 @@ works for a dry run).
   name the mutation gates only. A diff that changes only `.md` files runs the
   standalone tests that read a changed file, and no others. To find them,
   search the `*.test.mjs` files for the file name and for the name of each
-  directory above it. A directory match can select a test that does not read
-  the changed file: the search over-selects on purpose, every selection runs,
-  and a missed reader is the worse fault. It takes no gate slot. The report
-  names the command that proved the docs-only diff, and the tests.
+  directory above it. A name match runs. For a directory match, read how the
+  test uses that directory before the match runs: run the match when that use
+  reaches the changed file, and run it when the use is unclear — a recursive
+  walk reaches every file, while sync.mjs reads rule Markdown at the data root
+  only. It takes no gate slot. The report names the command that proved the
+  docs-only diff, and the tests.
   Each other diff runs the full chain as today: Merging changes step 4 runs it
   on the rebased branch before a merge, also when the card acceptance names
   that command, and the report then names the replaced acceptance line. CI
@@ -224,12 +226,14 @@ Integration keeps linear history; never a merge commit.
 4. Re-run the full verified chain from Commands on the rebased branch; it must pass.
    A diff that changes only `.md` files runs the standalone tests that read a
    changed file, and no others. To find them, search the `*.test.mjs` files for
-   the file name and for the name of each directory above it. A directory match
-   can select a test that does not read the changed file: the search
-   over-selects on purpose, every selection runs, and a missed reader is the
-   worse fault. It takes no gate slot. The report names the command that
-   proved the docs-only diff, and the tests. Each other diff runs the full
-   chain as today, and CI still runs the full chain for each push.
+   the file name and for the name of each directory above it. A name match
+   runs. For a directory match, read how the test uses that directory before
+   the match runs: run the match when that use reaches the changed file, and
+   run it when the use is unclear — a recursive walk reaches every file, while
+   sync.mjs reads rule Markdown at the data root only. It takes no gate slot.
+   The report names the command that proved the docs-only diff, and the tests.
+   Each other diff runs the full chain as today, and CI still runs the full
+   chain for each push.
 5. Report integrated. Do not run git in the main checkout: after you report
    integrated, the board server fast-forwards `main` to the card branch with its
    own git and pushes it. If the fast-forward fails because `main` moved
