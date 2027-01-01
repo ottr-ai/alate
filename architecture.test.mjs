@@ -1133,13 +1133,14 @@ test('docs: the position pins search only the Ready reports section', () => {
     'the scoped search must not find the constants bullet outside Ready reports');
 });
 
-// ALAT-451 send-back 1: the docs-only chain exception must agree in both places
-// that carry it, and each pin must be strict about position and content. The
-// discovery sentence must cover tests that read a changed file through a
-// directory walk or a directory handed to a script, not only by name; without
-// it the search misses crlf.test.mjs for a shipped SKILL.md and
-// architecture.test.mjs for a changed examples/data doc.
-const DOCS_ONLY_RULE = 'A diff that changes only `.md` files runs the standalone tests that read a changed file, and no others. To find them, search the `*.test.mjs` files for the file name and for the name of each directory that contains it: a test that walks a directory or hands one to a script reads every file in it. It takes no gate slot. The report names the command that proved the docs-only diff, and the tests.';
+// ALAT-451 send-back 2: no static search string proves that a test reads the
+// changed file. architecture.test.mjs names examples/data and hands it to
+// sync.mjs, which reads rule Markdown top level only, so the directory match
+// selects this test for a nested example skill it never reads. The rule
+// over-selects on purpose instead — run every selection, claim no per-test
+// certainty — which also keeps round 1's false negatives covered (crlf.test.mjs
+// for a shipped SKILL.md).
+const DOCS_ONLY_RULE = 'A diff that changes only `.md` files runs the standalone tests that read a changed file, and no others. To find them, search the `*.test.mjs` files for the file name and for the name of each directory above it. A directory match can select a test that does not read the changed file: the search over-selects on purpose, every selection runs, and a missed reader is the worse fault. It takes no gate slot. The report names the command that proved the docs-only diff, and the tests.';
 const OTHER_DIFFS_SENTENCE = 'Each other diff runs the full chain as today';
 const CI_SENTENCE = 'CI still runs the full chain for each push';
 
@@ -1174,6 +1175,23 @@ test('docs: the docs-only rule discovery covers directories in both copies', () 
   assert.notEqual(step4, null, 'the step 4 line must exist in AGENTS.md');
   assert.ok(ruleIn(lines, commands), 'the Commands copy must carry the complete docs-only rule, discovery included');
   assert.ok(ruleIn(lines, step4), 'the step 4 copy must carry the complete docs-only rule, discovery included');
+});
+
+test('docs: the docs-only discovery claims no certainty about directory matches', () => {
+  const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
+  const commands = findSection(lines, '## Commands');
+  const step4 = findStep(lines, '4. Re-run the full verified chain', '5. ');
+  assert.notEqual(commands, null, 'the Commands heading must exist in AGENTS.md');
+  assert.notEqual(step4, null, 'the step 4 line must exist in AGENTS.md');
+  // Send-back 2 blockers 7-8: a directory match is not proof of a read; each
+  // copy must state the over-selection instead of the false claim.
+  for (const [name, range] of [['Commands', commands], ['step 4', step4]]) {
+    const t = sliceText(lines, range);
+    assert.ok(!t.includes('reads every file in it'),
+      `the ${name} copy must not treat a directory match as proof of a read`);
+    assert.ok(t.includes('the search over-selects on purpose'),
+      `the ${name} copy must state the over-selection instead`);
+  }
 });
 
 test('docs: the docs-only rule copies sit in Commands and in step 4 only', () => {
