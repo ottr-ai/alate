@@ -10857,6 +10857,45 @@ exec /usr/bin/git "\$@"
       }
     };
 
+    // Polls GET /api/state until the moved remote reads as an update inside the window.
+    // Two bounds pin the deadline: the loop never starts a fetch after it, and a reply
+    // counts only while the clock is still inside it, so a reply that lands late cannot
+    // pass. Each fetch carries a timeout tied to the remaining budget, so a stalled route
+    // cannot hold the poll past the deadline. now and tick are injectable so the regression
+    // tests below can pin both bounds without a server; null means the window closed
+    // without an in-window update.
+    const mut10PollUpdate = async (fetchJson, deadline, now = Date.now, tick = 100) => {
+      while (now() < deadline) {
+        const [, polled] = await fetchJson({ signal: AbortSignal.timeout(deadline - now()) });
+        if (polled?.update?.available === true && now() < deadline) return polled;
+        await new Promise(r => setTimeout(r, tick));
+      }
+      return null;
+    };
+
+    // Regression tests for the poll bounds; each failed on the pre-fix loop.
+    {
+      // Poll-deadline blocker 1: a reply that reports the update only after the deadline
+      // must not pass, and no fetch may start after the deadline.
+      let clock = 0;
+      const started = [];
+      const deadline = 10_000;
+      const lateReply = async () => { started.push(clock); clock = deadline + 500; return [200, { update: { available: true, checkedAt: 'late' } }]; };
+      assert.equal(await mut10PollUpdate(lateReply, deadline, () => clock, 0), null, 'a reply observed after the deadline is refused');
+      assert.ok(started.every(at => at < deadline), 'no fetch starts after the deadline');
+    }
+    {
+      // Poll-deadline blocker 2: a reply that never lands inside the window cannot hold the
+      // poll past the deadline; the fetch timeout fires at the deadline.
+      const stalled = opts => new Promise((resolve, reject) => {
+        if (opts?.signal) opts.signal.addEventListener('abort', () => reject(opts.signal.reason), { once: true });
+        setTimeout(() => resolve([200, { update: { available: true, checkedAt: 'slow' } }]), 5_000);
+      });
+      const t0 = Date.now();
+      await assert.rejects(mut10PollUpdate(stalled, Date.now() + 300, Date.now, 10), err => ['TimeoutError', 'AbortError'].includes(err?.name), 'the stalled reply rejects at the deadline');
+      assert.ok(Date.now() - t0 < 2_000, 'the stalled reply cannot hold the poll past the deadline');
+    }
+
     // Server A: fresh instance, long interval so no dashboard tick races the asserts.
     {
       const cfgA = join(tmp, 'server-config-mutA.json');
@@ -11091,15 +11130,10 @@ exec /usr/bin/git "\$@"
       let base2 = (await B2.up).base;
       // The boot dash check runs fire-and-forget beside listen(): its remoteHead probe can
       // finish after this first read under load (ALAT-442 merge run at host load 41), so
-      // poll for the moved remote until a 10 s deadline; a stalled probe still fails here.
-      const mut10BootDeadline = Date.now() + 10_000;
-      for (;;) {
-        [st, body] = await mut10Json(base2, '/api/state');
-        if (body.update?.available === true || Date.now() >= mut10BootDeadline) break;
-        await new Promise(r => setTimeout(r, 100));
-      }
-      assert.equal(body.update.available, true, 'the boot dash check sees a moved remote');
-      assert.equal(typeof body.update.checkedAt, 'string');
+      // poll for the moved remote; a stalled route cannot hold the poll past the deadline.
+      body = await mut10PollUpdate(opts => mut10Json(base2, '/api/state', opts), Date.now() + 10_000);
+      assert.equal(body?.update.available, true, 'the boot dash check sees a moved remote');
+      assert.equal(typeof body?.update.checkedAt, 'string');
       [st, body] = await mut10Json(base2, '/config');
       assert.equal(body.repo, origin, 'the persisted repo source restores config.repo');
       assert.equal(body.path, null, 'the persisted repo source clears config.path');
