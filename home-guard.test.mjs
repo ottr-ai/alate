@@ -182,25 +182,36 @@ const check = (snapPathArg) => {
 
 // Self-check: the whole chain runs inside its own temp fixture with a fake home.
 const selfCheck = () => {
-  // Doc-list-vs-code pin: AGENTS.md's home-guard paragraph enumerates this ignore set for
-  // sibling cases (repo rule), so every first-level name the .omp predicate ignores must
-  // be named there. The names come from the predicate's own source, never a second list;
-  // a widening that skips the doc fails the chain here.
-  const agentsLines = readFileSync(fileURLToPath(new URL('./AGENTS.md', import.meta.url)), 'utf8').split('\n');
-  const start = agentsLines.findIndex(l => l.startsWith('- `home-guard.test.mjs`:'));
-  assert.notEqual(start, -1, 'AGENTS.md home-guard bullet anchor must exist');
-  let end = start + 1;
-  while (end < agentsLines.length && !agentsLines[end].startsWith('- ')) end++;
-  const paragraph = agentsLines.slice(start, end).join('\n');
-  const names = new Set();
-  for (const m of OMP_LIVE.toString().matchAll(/rel === '([^']+)'/g)) names.add(m[1]);
-  for (const m of OMP_LIVE.toString().matchAll(/rel\.startsWith\('([^'/]+)\//g)) names.add(m[1]);
-  // The regex-shaped ignores name families; the paragraph names each family too, and the
-  // per-worker agent databases as the omp databases.
-  names.add('browser-profiles').add('autoqa.db');
-  assert.ok(paragraph.includes('omp databases'), 'AGENTS.md home-guard paragraph must name the omp database family');
-  for (const name of names) {
-    assert.ok(paragraph.includes(name), `AGENTS.md home-guard paragraph must name the ignored runtime entry: ${name}`);
+  // Doc-list-vs-code pin: every doc list that enumerates gate cases gets a pinning check
+  // (repo rule). The code side derives its names from the predicates' own source — the
+  // equality literals, the startsWith prefixes, and the anchored family regexes with a
+  // character class normalized to <name> — so a rule the guard loses drops out of the
+  // derived set and the match fails. Each doc carries canonical ignore-name lines,
+  // compared as exact sorted sets both ways: a renamed or extra name fails, and a
+  // substring of a name never matches.
+  const literalsOf = src => {
+    const names = new Set();
+    for (const m of src.matchAll(/=== '([^']+)'/g)) names.add(m[1]);
+    for (const m of src.matchAll(/\.startsWith\('([^']+)\/'\)/g)) names.add(m[1]);
+    return names;
+  };
+  const ompNames = literalsOf(OMP_LIVE.toString());
+  for (const m of OMP_LIVE.toString().matchAll(/\/\^((?:[^/\\]|\\.)+)\/[a-z]*\.test\(rel\)/g)) {
+    const family = m[1].replace(/\[[^\]]*\](?:[+*]|\{\d+(?:,\d*)?\})?/g, '<name>')
+      .replace(/\\\//g, '/').replace(/\\\./g, '.')
+      .split(/[+*?()$|]/)[0].replace(/\/$/, '');
+    if (family) ompNames.add(family);
+  }
+  const layerExtras = literalsOf(layerOmpLive.toString());
+  const pinnedNames = (text, doc, label) => {
+    const line = text.split('\n').find(l => l.includes('Ignore names pinned against the predicate') && l.includes(`(${label})`));
+    assert.ok(line, `${doc}: the (${label}) ignore-name pin line must exist`);
+    return line.slice(line.indexOf(': ') + 2).split(/[^A-Za-z0-9_./<>-]+/).filter(Boolean).sort();
+  };
+  for (const doc of ['AGENTS.md', 'README.md']) {
+    const text = readFileSync(fileURLToPath(new URL(`./${doc}`, import.meta.url)), 'utf8');
+    assert.deepEqual(pinnedNames(text, doc, '.omp'), [...ompNames].sort(), `${doc} (.omp) ignore names must match the predicate's set exactly`);
+    assert.deepEqual(pinnedNames(text, doc, 'layer extras'), [...layerExtras].sort(), `${doc} (layer extras) ignore names must match the layer predicate's set exactly`);
   }
   const tmp = mkdtempSync(join(tmpdir(), 'alate-home-guard-'));
   const fake = join(tmp, 'home');
@@ -310,9 +321,18 @@ const selfCheck = () => {
     const removedDebug = run('check', fake, snap);
     assert.equal(removedDebug.status, 0, `removed debug marker passes: ${removedDebug.stderr.trim()}`);
     utimesSync(join(fake, '.omp/debug'), new Date(), new Date(Date.now() + 9000));
+    assert.equal(run('check', fake, snap).status, 0, 'debug dir mtime churn passes');
     writeFileSync(join(fake, '.alate/layers/w1/.omp/debug/160.ready'), '{"pid":160,"startedAt":1798770017910}\n');
-    const mtimeDebug = run('check', fake, snap);
-    assert.equal(mtimeDebug.status, 0, `debug dir mtime and layer debug marker pass: ${mtimeDebug.stderr.trim()}`);
+    const layerDebug = run('check', fake, snap);
+    assert.equal(layerDebug.status, 0, `layer debug marker passes: ${layerDebug.stderr.trim()}`);
+    // The debug ignore is prefix-bounded: a sibling name that only starts with the
+    // entry's text stays checked (the ALAT-409 boundary rule for prefix matchers).
+    mkdirSync(join(fake, '.omp/debug-backup'), { recursive: true });
+    writeFileSync(join(fake, '.omp/debug-backup/keep'), 'x\n');
+    const debugSibling = run('check', fake, snap);
+    assert.notEqual(debugSibling.status, 0, 'debug sibling name stays checked');
+    assert.match(debugSibling.stderr, /^home-guard: added entry: debug-backup\/keep$/m);
+    rmSync(join(fake, '.omp/debug-backup'), { recursive: true, force: true });
     assert.equal(run('check', fake, snap).status, 0, 'live runtime churn passes');
     // The outbox ignore stays narrow: a watched sibling of agent/hindsight-outbox still fails.
     mkdirSync(join(fake, '.omp/agent/skills/x'), { recursive: true });
@@ -360,6 +380,9 @@ const selfCheck = () => {
     assert.match(missing.stderr, /snapshot missing/);
     // The recorded snapshot contains the watched entries and no unwatched one.
     const recorded = JSON.parse(readFileSync(snap, 'utf8'));
+    assert.ok(!('debug' in recorded.mtime) && !('debug' in recorded.dirs)
+      && !('layers/w1/.omp/debug' in recorded.mtime) && !('layers/w1/.omp/debug' in recorded.dirs),
+      'the debug tree stays out of the snapshot: its mtime diff can never fire');
     assert.deepEqual(Object.keys(recorded.mtime).sort(), ['agent', 'agent/rules', 'agent/rules/r.md',
       'browser-profiles', 'browser-profiles/chrome-x', 'browser-profiles/chrome-x/Default',
       'browser-profiles/chrome-x/Default/Preferences',
