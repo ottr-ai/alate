@@ -1081,6 +1081,29 @@ test('docs: the payload bullet keeps a route for payloads larger than the prompt
     'the payload bullet must permit a pinned upstream source plus a rebuild recipe that reproduces the payload for sha256 verification before the gates');
 });
 
+// ALAT-439: the Ready reports quoted-content pin bullet is pinned where the card
+// puts it, mirroring the ALAT-435 pin. The line directly after the
+// constants-composition bullet must be byte-equal to the card's Change text, and the
+// card's acceptance grep must print it. Nothing scans the rest of the document, so an
+// unrelated section can neither fail nor satisfy the pin.
+const QUOTED_BULLET = "- When a card's Change text quotes content to add verbatim (a rule bullet, a message, a literal string), the first commit copies that content byte-for-byte and pins the full quoted text and the named position with chain-wired tests, and adds no mechanism that no card clause names.";
+const CONSTANTS_ANCHOR = '- When the production path behind a flaky timing check exports timing constants';
+
+test('docs: quoted-content pin bullet follows the constants-composition bullet with the card text', () => {
+  const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
+  const anchor = lines.findIndex(l => l.startsWith(CONSTANTS_ANCHOR));
+  assert.notEqual(anchor, -1, 'the constants-composition bullet anchor must exist in AGENTS.md');
+  assert.strictEqual(lines[anchor + 1], QUOTED_BULLET,
+    'the line after the constants-composition bullet must be the quoted-content pin bullet, byte-equal to the card Change text');
+});
+
+test('docs: the acceptance grep prints the quoted-content pin bullet', () => {
+  const r = spawnSync('grep', ['-n', 'quotes content to add verbatim', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, `grep -n "quotes content to add verbatim" AGENTS.md found nothing: ${r.stderr}`);
+  assert.ok(r.stdout.includes(QUOTED_BULLET),
+    'grep -n "quotes content to add verbatim" AGENTS.md must print the bullet');
+});
+
 // ---- harness --------------------------------------------------------------
 
 let failed = 0;
