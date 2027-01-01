@@ -91,6 +91,7 @@ works for a dry run).
   walk reaches every file, while sync.mjs reads rule Markdown at the data root
   only. It takes no gate slot. The report names the command that proved the
   docs-only diff, and the tests.
+  A diff whose non-`.md` changes are only the pin tests that read the changed rule text runs the standalone tests that read the changed files, plus the tree-wide sanity gates `node zero-deps.test.mjs`, `node crlf.test.mjs`, and `node sync.mjs "$(mktemp -d)" --data examples/data`. It takes no gate slot, and CI still runs the full chain after the push. The report names the commands that proved the rule-text diff, and the tests.
   Each other diff runs the full chain as today: Merging changes step 4 runs it
   on the rebased branch before a merge, also when the card acceptance names
   that command, and the report then names the replaced acceptance line. CI
@@ -234,6 +235,7 @@ Integration keeps linear history; never a merge commit.
    run it when the use is unclear — a recursive walk reaches every file, while
    sync.mjs reads rule Markdown at the data root only. It takes no gate slot.
    The report names the command that proved the docs-only diff, and the tests.
+   A diff whose non-`.md` changes are only the pin tests that read the changed rule text runs the standalone tests that read the changed files, plus the tree-wide sanity gates `node zero-deps.test.mjs`, `node crlf.test.mjs`, and `node sync.mjs "$(mktemp -d)" --data examples/data`. It takes no gate slot, and CI still runs the full chain after the push. The report names the commands that proved the rule-text diff, and the tests.
    Each other diff runs the full chain as today, and CI still runs the full
    chain for each push.
 5. Report integrated. Do not run git in the main checkout: after you report

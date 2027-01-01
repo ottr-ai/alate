@@ -1268,6 +1268,84 @@ test('docs: the docs-only pins reject misplaced or partial copies', () => {
     'the complete step 4 copy still passes');
 });
 
+// ALAT-455: the operator-approved rule-text reduced-gate class is recorded beside the
+// docs-only rule in both copies (Commands and Merging changes step 4), mirroring the
+// section-scoped raw-byte pins above. The sentence sits on its own line directly after
+// the docs-only rule's last line ("docs-only diff, and the tests."), so the pin names
+// the next line and compares raw bytes per copy, and the acceptance grep prints both.
+const DOCS_ONLY_TAIL = 'docs-only diff, and the tests.';
+const RULE_TEXT_CLASS = 'A diff whose non-`.md` changes are only the pin tests that read the changed rule text runs the standalone tests that read the changed files, plus the tree-wide sanity gates `node zero-deps.test.mjs`, `node crlf.test.mjs`, and `node sync.mjs "$(mktemp -d)" --data examples/data`. It takes no gate slot, and CI still runs the full chain after the push. The report names the commands that proved the rule-text diff, and the tests.';
+
+// Returns the raw AGENTS.md line after the docs-only rule's last line inside the
+// range, so the caller compares bytes; undefined when the range holds no tail.
+function ruleClassLine(lines, range) {
+  if (range === null) return undefined;
+  const at = lines.slice(range.start, range.end).findIndex(l => l.trim().endsWith(DOCS_ONLY_TAIL));
+  return at === -1 ? undefined : lines[range.start + at + 1];
+}
+
+test('docs: the rule-text class sentence follows the docs-only rule in the Commands copy', () => {
+  const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
+  const commands = findSection(lines, '## Commands');
+  assert.notEqual(commands, null, 'the Commands heading must exist in AGENTS.md');
+  assert.strictEqual(ruleClassLine(lines, commands), `  ${RULE_TEXT_CLASS}`,
+    'the line after the Commands docs-only rule must be the rule-text class sentence, byte-equal at the section indent');
+});
+
+test('docs: the rule-text class sentence follows the docs-only rule in the step 4 copy', () => {
+  const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
+  const step4 = findStep(lines, '4. Re-run the full verified chain', '5. ');
+  assert.notEqual(step4, null, 'the step 4 line must exist in AGENTS.md');
+  assert.strictEqual(ruleClassLine(lines, step4), `   ${RULE_TEXT_CLASS}`,
+    'the line after the step 4 docs-only rule must be the rule-text class sentence, byte-equal at the step indent');
+});
+
+test('docs: the rule-text class wording is identical in both copies', () => {
+  const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
+  const commands = findSection(lines, '## Commands');
+  const step4 = findStep(lines, '4. Re-run the full verified chain', '5. ');
+  const inCommands = ruleClassLine(lines, commands);
+  const inStep4 = ruleClassLine(lines, step4);
+  assert.ok(inCommands !== undefined && inStep4 !== undefined, 'both copies must carry the rule-text class sentence');
+  assert.strictEqual(inCommands.trim(), inStep4.trim(),
+    'the two copies of the rule-text class sentence must be worded identically');
+});
+
+test('docs: the acceptance grep prints the rule-text class sentence in both copies', () => {
+  const r = spawnSync('grep', ['-n', 'tree-wide sanity gates', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, `grep -n "tree-wide sanity gates" AGENTS.md found nothing: ${r.stderr}`);
+  const printed = r.stdout.split('\n').filter(l => l.trim() !== '').map(l => l.replace(/^\d+:/, '').trim());
+  assert.strictEqual(printed.length, 2,
+    'grep -n "tree-wide sanity gates" AGENTS.md must print exactly two lines: one copy per section');
+  assert.strictEqual(printed[0], RULE_TEXT_CLASS, 'the Commands grep line must be byte-equal to the rule-text class sentence');
+  assert.strictEqual(printed[1], RULE_TEXT_CLASS, 'the step 4 grep line must be byte-equal to the rule-text class sentence');
+});
+
+// ALAT-455 regressions: a class sentence parked outside its rule copy, and a copy
+// whose bytes drift from the recorded sentence, must not satisfy the position pins.
+test('docs: the rule-text class pin searches only the rule copies', () => {
+  const indented = `  ${RULE_TEXT_CLASS}`;
+  // The Commands copy parked under another heading must not satisfy the
+  // Commands-scoped pin.
+  const moved = ['# alate', '## Commands', 'Unrelated commands text.', '## Acceptance decisions', indented, '## Merging changes'];
+  assert.strictEqual(ruleClassLine(moved, findSection(moved, '## Commands')), undefined,
+    'the Commands pin must not accept a class sentence parked under another heading');
+  // The step 4 copy parked below step 5 must not satisfy the step-4-scoped pin.
+  const inStep5 = ['# alate', '## Merging changes',
+    '4. Re-run the full verified chain from Commands on the rebased branch; it must pass.',
+    '5. Report integrated.', `   ${RULE_TEXT_CLASS}`];
+  assert.strictEqual(ruleClassLine(inStep5, findStep(inStep5, '4. Re-run the full verified chain', '5. ')), undefined,
+    'the step 4 pin must not accept a class sentence parked in step 5');
+});
+
+test('docs: the rule-text class pin compares the raw line bytes', () => {
+  const drifted = RULE_TEXT_CLASS.replace('full chain after the push', 'full chain after each push');
+  const spaced = ['# alate', '## Commands', 'Unrelated commands text.',
+    'docs-only diff, and the tests.', `  ${drifted}`, '## Merging changes'];
+  assert.strictEqual(ruleClassLine(spaced, findSection(spaced, '## Commands')), `  ${drifted}`,
+    'the pin must return the raw line bytes unchanged, so no collapse can hide a drift from the recorded sentence');
+});
+
 // ALAT-448: the provider-error gate-slot recovery sentence is pinned where the card
 // puts it, mirroring the section-scoped ALAT-439 pin. The search is scoped to step 3,
 // so a move of the anchor and the sentence together into another step cannot satisfy
