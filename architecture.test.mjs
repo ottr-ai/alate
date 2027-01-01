@@ -1050,6 +1050,37 @@ test('docs: the corrected acceptance grep prints the constants-composition bulle
     'grep -n "exports timing constants" AGENTS.md must print the bullet');
 });
 
+// ALAT-441 send-back 1: the cross-project payload bullet must cite the record
+// accurately (AGEN-328 and AGEN-329 rode one local:// archive the destination
+// worker could not read, and send-back 3 reopened the blocker) and must keep a
+// route for payloads larger than the card prompt cap.
+const PAYLOAD_ANCHOR = '- When a card hands a file payload to a card in another board project';
+
+function payloadBullet() {
+  const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
+  const i = lines.findIndex(l => l.startsWith(PAYLOAD_ANCHOR));
+  assert.notEqual(i, -1, 'the cross-project payload bullet must exist in AGENTS.md');
+  return { lines, i };
+}
+
+test('docs: the payload bullet cites the ALAT-288 record, not AGEN-329 as the fix', () => {
+  const { lines, i } = payloadBullet();
+  assert.ok(lines[i + 1].trim() === '' && lines[i + 2] === '## Merging changes',
+    'the payload bullet must be the last bullet of the Ready reports section');
+  const bullet = lines[i];
+  assert.ok(!bullet.includes('fix AGEN-329'),
+    'the payload bullet must not cite AGEN-329 as the fix: AGEN-328 and AGEN-329 rode one local:// archive the destination worker could not read, and send-back 3 reopened the blocker');
+  assert.ok(bullet.includes('local://archify-agentdata-payload.tar.gz') && bullet.includes('send-back 3 reopened'),
+    'the payload bullet must record the local:// miss and the reopened blocker');
+});
+
+test('docs: the payload bullet keeps a route for payloads larger than the prompt cap', () => {
+  const { lines, i } = payloadBullet();
+  const bullet = lines[i];
+  assert.ok(bullet.includes('prompt cap') && bullet.includes('rebuild recipe'),
+    'the payload bullet must permit a pinned upstream source plus a rebuild recipe that reproduces the payload for sha256 verification before the gates');
+});
+
 // ---- harness --------------------------------------------------------------
 
 let failed = 0;
