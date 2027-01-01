@@ -1210,6 +1210,42 @@ test('docs: the acceptance grep prints the scope-fidelity bullet exactly once', 
     'the scope-fidelity bullet must appear exactly once in AGENTS.md: the acceptance command prints 1');
 });
 
+// ALAT-458: the mirror-the-pattern bullet is pinned where the card puts it, mirroring
+// the section-scoped raw-byte pins (ALAT-435, ALAT-439, ALAT-448, ALAT-453, ALAT-455).
+// The line directly after the no-unrequested-mechanism bullet must be byte-equal to
+// the card's Change text, and the search runs only inside the Ready reports section.
+// Nothing scans the rest of the document, so an unrelated section can neither fail
+// nor satisfy the pin.
+const MIRROR_BULLET = "- Mirror-the-pattern clause: when a Change text names an existing pin pattern to mirror, the first commit ships that pattern as plain fixtures — the section-scoped lookup, the content-proven anchor with raw-byte compare, the moved-position and byte-drift regressions, and the byte-equal acceptance grep that the precedent cases hold — and adds no helper, scan, or guard that no clause names; harden a fragile pin with more fixtures, never with new machinery.";
+const NO_GUARD_ANCHOR = '- A first commit adds no guard, helper, or mechanism that no clause of the card or steer names';
+
+test('docs: mirror-the-pattern bullet follows the no-unrequested-mechanism bullet with the card text', () => {
+  const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
+  const anchor = section.findIndex(l => l.startsWith(NO_GUARD_ANCHOR));
+  assert.notEqual(anchor, -1, 'the no-unrequested-mechanism bullet anchor must exist in the AGENTS.md Ready reports section');
+  assert.strictEqual(section[anchor + 1], MIRROR_BULLET,
+    'the line after the no-unrequested-mechanism bullet must be the mirror-the-pattern bullet, byte-equal to the card Change text');
+});
+
+test('docs: the mirror-the-pattern pin compares the raw line bytes', () => {
+  const anchorLine = NO_GUARD_ANCHOR + ' Leave it out, or ask the user before the first commit, and state the choice in the ready report.';
+  // A word drift changes the recorded card text: the section lines must reach the
+  // adjacency compare unnormalized, so the byte-equal assert fails on the drift.
+  const drifted = ['# alate', '## Ready reports', anchorLine,
+    MIRROR_BULLET.replace('never with new machinery', 'never with new tooling'), '## Merging changes'];
+  const driftedSection = readyReportsSection(drifted);
+  const driftedLine = driftedSection[driftedSection.findIndex(l => l.startsWith(NO_GUARD_ANCHOR)) + 1];
+  assert.strictEqual(driftedLine, drifted[3],
+    'the section lookup must return the raw drifted line, so no collapse can hide a drift from the recorded sentence');
+  assert.notEqual(driftedLine, MIRROR_BULLET, 'a drifted bullet must not byte-match the recorded card text');
+  // A trailing space changes no words, so only a raw-byte compare can see it; a
+  // helper that trimmed trailing whitespace would hide this loss of byte fidelity.
+  const spaced = ['# alate', '## Ready reports', anchorLine, MIRROR_BULLET + ' ', '## Merging changes'];
+  const spacedSection = readyReportsSection(spaced);
+  assert.strictEqual(spacedSection[spacedSection.findIndex(l => l.startsWith(NO_GUARD_ANCHOR)) + 1], MIRROR_BULLET + ' ',
+    'the section lookup must keep a trailing space in the returned bytes');
+});
+
 // ALAT-451 send-back 3: a directory match runs only when the test's use of the
 // directory reaches the changed file. Blind over-selection ("every selection
 // runs") still ran architecture.test.mjs for a nested example skill that
