@@ -1128,7 +1128,9 @@ test('docs: the acceptance grep prints the quoted-content pin bullet', () => {
 // it, mirroring the ALAT-435 pin. The line directly after the tolerance bullet must
 // be byte-equal to the card's Change text, and the card's acceptance greps must
 // print it. Nothing scans the rest of the document, so an unrelated section can
-// neither fail nor satisfy the pin.
+// neither fail nor satisfy the pin. The greps use the sibling found-and-printing
+// shape; the section-scoped pin alone enforces the text, so a quote of either
+// phrase in another section cannot fail them.
 const POLL_BULLET = "- When a change adds a deadline-bounded poll or retry loop to a test, the first commit pins the poll's whole contract, not only its success path: the budget arms where the fetch is authorized, the deadline-met path passes under an injected delay, the deadline-exceeded path fails, and the boundary is pinned at equality with the stall injected per request; a chain-green run alone proves none of these.";
 
 test('docs: poll-contract bullet follows the tolerance bullet with the card text', () => {
@@ -1142,16 +1144,28 @@ test('docs: poll-contract bullet follows the tolerance bullet with the card text
 test('docs: the acceptance greps print the poll-contract bullet', () => {
   const poll = spawnSync('grep', ['-n', '-F', 'When a change adds a deadline-bounded poll or retry loop to a test', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
   assert.strictEqual(poll.status, 0, `grep -n -F "When a change adds a deadline-bounded poll or retry loop to a test" AGENTS.md found nothing: ${poll.stderr}`);
-  assert.strictEqual(poll.stdout.trim().split('\n').length, 1,
-    'grep -n -F "When a change adds a deadline-bounded poll or retry loop to a test" AGENTS.md must print exactly one line');
   assert.ok(poll.stdout.includes(POLL_BULLET),
     'grep -n -F "When a change adds a deadline-bounded poll or retry loop to a test" AGENTS.md must print the bullet');
   const chain = spawnSync('grep', ['-n', '-F', 'a chain-green run alone proves none of these', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
   assert.strictEqual(chain.status, 0, `grep -n -F "a chain-green run alone proves none of these" AGENTS.md found nothing: ${chain.stderr}`);
-  assert.strictEqual(chain.stdout.trim().split('\n').length, 1,
-    'grep -n -F "a chain-green run alone proves none of these" AGENTS.md must print exactly one line');
   assert.ok(chain.stdout.includes(POLL_BULLET),
     'grep -n -F "a chain-green run alone proves none of these" AGENTS.md must print the bullet');
+});
+
+test('docs: the poll pin stays scoped when another section quotes its phrases', () => {
+  const lines = [
+    '# alate',
+    '## Ready reports',
+    POLL_BULLET,
+    '## Another section',
+    'An old report quoted: When a change adds a deadline-bounded poll or retry loop to a test',
+    'and: a chain-green run alone proves none of these',
+  ];
+  const section = readyReportsSection(lines);
+  assert.strictEqual(section.filter(l => l.includes('deadline-bounded poll or retry loop')).length, 1,
+    'the scoped search counts the poll bullet once; the quote in another section stays outside the pin');
+  assert.strictEqual(section.filter(l => l.includes('a chain-green run alone proves none of these')).length, 1,
+    'the scoped search counts the closing phrase once; the quote in another section stays outside the pin');
 });
 
 test('docs: the position pins search only the Ready reports section', () => {
