@@ -1276,17 +1276,51 @@ test('docs: the docs-only pins reject misplaced or partial copies', () => {
 const DOCS_ONLY_TAIL = 'docs-only diff, and the tests.';
 const RULE_TEXT_CLASS = 'A diff whose non-`.md` changes are only the pin tests that read the changed rule text runs the standalone tests that read the changed files, plus the tree-wide sanity gates `node zero-deps.test.mjs`, `node crlf.test.mjs`, and `node sync.mjs "$(mktemp -d)" --data examples/data`. It takes no gate slot, and CI still runs the full chain after the push. The report names the commands that proved the rule-text diff, and the tests.';
 
+// ALAT-455 send-back 1: the lookups scope themselves. The Commands lookup matches the
+// exact heading line, so a prefix heading such as "## Commands examples" cannot carry
+// the pin, and the step 4 lookup searches only inside the Merging changes section, so
+// a "4. Re-run" decoy under another heading cannot satisfy it.
+function commandsSectionRange(lines) {
+  const start = lines.indexOf('## Commands');
+  if (start === -1) return null;
+  const end = lines.findIndex((l, i) => i > start && l.startsWith('## '));
+  return { start, end: end === -1 ? lines.length : end };
+}
+
+function mergingChangesRange(lines) {
+  const start = lines.indexOf('## Merging changes');
+  if (start === -1) return null;
+  const end = lines.findIndex((l, i) => i > start && l.startsWith('## '));
+  return { start, end: end === -1 ? lines.length : end };
+}
+
+function mergingStep4Range(lines) {
+  const section = mergingChangesRange(lines);
+  if (section === null) return null;
+  const start = lines.findIndex((l, i) => i >= section.start && i < section.end && l.startsWith('4. Re-run the full verified chain'));
+  if (start === -1) return null;
+  const end = lines.findIndex((l, i) => i > start && i < section.end && /^\d+\. /.test(l));
+  return { start, end: end === -1 ? section.end : end };
+}
+
 // Returns the raw AGENTS.md line after the docs-only rule's last line inside the
-// range, so the caller compares bytes; undefined when the range holds no tail.
+// range, so the caller compares bytes; undefined otherwise. The anchor is the rule
+// itself, not the first line with the tail suffix: the text through the candidate
+// line must contain the complete normalized docs-only rule and end with it, so an
+// unrelated line that only carries the suffix cannot satisfy the pin.
 function ruleClassLine(lines, range) {
   if (range === null) return undefined;
-  const at = lines.slice(range.start, range.end).findIndex(l => l.trim().endsWith(DOCS_ONLY_TAIL));
-  return at === -1 ? undefined : lines[range.start + at + 1];
+  const ruleEnd = norm(DOCS_ONLY_RULE);
+  for (let i = range.start; i < range.end; i++) {
+    if (!lines[i].trim().endsWith(DOCS_ONLY_TAIL)) continue;
+    if (norm(lines.slice(range.start, i + 1).join(' ')).endsWith(ruleEnd)) return lines[i + 1];
+  }
+  return undefined;
 }
 
 test('docs: the rule-text class sentence follows the docs-only rule in the Commands copy', () => {
   const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
-  const commands = findSection(lines, '## Commands');
+  const commands = commandsSectionRange(lines);
   assert.notEqual(commands, null, 'the Commands heading must exist in AGENTS.md');
   assert.strictEqual(ruleClassLine(lines, commands), `  ${RULE_TEXT_CLASS}`,
     'the line after the Commands docs-only rule must be the rule-text class sentence, byte-equal at the section indent');
@@ -1294,7 +1328,7 @@ test('docs: the rule-text class sentence follows the docs-only rule in the Comma
 
 test('docs: the rule-text class sentence follows the docs-only rule in the step 4 copy', () => {
   const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
-  const step4 = findStep(lines, '4. Re-run the full verified chain', '5. ');
+  const step4 = mergingStep4Range(lines);
   assert.notEqual(step4, null, 'the step 4 line must exist in AGENTS.md');
   assert.strictEqual(ruleClassLine(lines, step4), `   ${RULE_TEXT_CLASS}`,
     'the line after the step 4 docs-only rule must be the rule-text class sentence, byte-equal at the step indent');
@@ -1302,8 +1336,8 @@ test('docs: the rule-text class sentence follows the docs-only rule in the step 
 
 test('docs: the rule-text class wording is identical in both copies', () => {
   const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
-  const commands = findSection(lines, '## Commands');
-  const step4 = findStep(lines, '4. Re-run the full verified chain', '5. ');
+  const commands = commandsSectionRange(lines);
+  const step4 = mergingStep4Range(lines);
   const inCommands = ruleClassLine(lines, commands);
   const inStep4 = ruleClassLine(lines, step4);
   assert.ok(inCommands !== undefined && inStep4 !== undefined, 'both copies must carry the rule-text class sentence');
@@ -1321,29 +1355,69 @@ test('docs: the acceptance grep prints the rule-text class sentence in both copi
   assert.strictEqual(printed[1], RULE_TEXT_CLASS, 'the step 4 grep line must be byte-equal to the rule-text class sentence');
 });
 
-// ALAT-455 regressions: a class sentence parked outside its rule copy, and a copy
-// whose bytes drift from the recorded sentence, must not satisfy the position pins.
+// ALAT-455 send-back 1 regressions: each refusal names the scoping that produces it,
+// and each moved fixture carries the anchor (the docs-only rule) next to the sentence,
+// so a boundary leak cannot pass as a missing anchor.
 test('docs: the rule-text class pin searches only the rule copies', () => {
-  const indented = `  ${RULE_TEXT_CLASS}`;
-  // The Commands copy parked under another heading must not satisfy the
-  // Commands-scoped pin.
-  const moved = ['# alate', '## Commands', 'Unrelated commands text.', '## Acceptance decisions', indented, '## Merging changes'];
-  assert.strictEqual(ruleClassLine(moved, findSection(moved, '## Commands')), undefined,
-    'the Commands pin must not accept a class sentence parked under another heading');
-  // The step 4 copy parked below step 5 must not satisfy the step-4-scoped pin.
+  const ruleLine = `  ${DOCS_ONLY_RULE}`;
+  // The anchor and the class sentence moved together under Acceptance decisions must
+  // not satisfy the Commands-scoped pin, while staying findable where they sit.
+  const moved = ['# alate', '## Commands', 'Unrelated commands text.',
+    '## Acceptance decisions', ruleLine, `  ${RULE_TEXT_CLASS}`, '## Merging changes'];
+  const acceptance = { start: moved.indexOf('## Acceptance decisions'), end: moved.indexOf('## Merging changes') };
+  assert.strictEqual(ruleClassLine(moved, acceptance), `  ${RULE_TEXT_CLASS}`,
+    'the moved anchor and sentence must be intact and findable where they sit');
+  assert.strictEqual(ruleClassLine(moved, commandsSectionRange(moved)), undefined,
+    'the Commands pin must not accept the anchor and sentence moved under another heading');
+  // The anchor and the class sentence parked in step 5 must not satisfy the
+  // step-4-scoped pin, while staying findable inside step 5.
   const inStep5 = ['# alate', '## Merging changes',
     '4. Re-run the full verified chain from Commands on the rebased branch; it must pass.',
-    '5. Report integrated.', `   ${RULE_TEXT_CLASS}`];
-  assert.strictEqual(ruleClassLine(inStep5, findStep(inStep5, '4. Re-run the full verified chain', '5. ')), undefined,
-    'the step 4 pin must not accept a class sentence parked in step 5');
+    '5. Report integrated.', `   ${DOCS_ONLY_RULE}`, `   ${RULE_TEXT_CLASS}`];
+  const step5 = { start: inStep5.findIndex(l => l.startsWith('5. ')), end: inStep5.length };
+  assert.strictEqual(ruleClassLine(inStep5, step5), `   ${RULE_TEXT_CLASS}`,
+    'the parked anchor and sentence must be intact and findable inside step 5');
+  assert.strictEqual(ruleClassLine(inStep5, mergingStep4Range(inStep5)), undefined,
+    'the step 4 pin must not accept the anchor and sentence parked in step 5');
+});
+
+test('docs: the step 4 pin searches only the Merging changes section', () => {
+  const decoy = ['# alate', '## Decoys',
+    '4. Re-run the full verified chain from Commands on the rebased branch; it must pass.',
+    `   ${DOCS_ONLY_RULE}`, `   ${RULE_TEXT_CLASS}`,
+    '## Merging changes',
+    '4. Re-run the full verified chain from Commands on the rebased branch; it must pass.',
+    '5. Report integrated.'];
+  assert.strictEqual(ruleClassLine(decoy, mergingStep4Range(decoy)), undefined,
+    'the step 4 pin must not accept a rule copy parked under another heading');
+});
+
+test('docs: the Commands pin matches the Commands heading exactly', () => {
+  const prefixHeading = ['# alate', '## Commands examples',
+    '4. Re-run the full verified chain from Commands on the rebased branch; it must pass.',
+    `  ${DOCS_ONLY_RULE}`, `  ${RULE_TEXT_CLASS}`, '## Merging changes'];
+  assert.strictEqual(commandsSectionRange(prefixHeading), null,
+    'the Commands lookup must not match a heading prefix such as "## Commands examples"');
+});
+
+test('docs: the rule-text class pin anchors on the docs-only rule, not the first suffix', () => {
+  const lines = ['# alate', '## Commands',
+    'Unrelated prose names the docs-only diff, and the tests.', 'More unrelated text.',
+    `  ${DOCS_ONLY_RULE}`, `  ${RULE_TEXT_CLASS}`, '## Merging changes'];
+  assert.strictEqual(ruleClassLine(lines, commandsSectionRange(lines)), `  ${RULE_TEXT_CLASS}`,
+    'the pin must skip an unrelated line that only carries the tail suffix and anchor on the docs-only rule');
 });
 
 test('docs: the rule-text class pin compares the raw line bytes', () => {
   const drifted = RULE_TEXT_CLASS.replace('full chain after the push', 'full chain after each push');
-  const spaced = ['# alate', '## Commands', 'Unrelated commands text.',
-    'docs-only diff, and the tests.', `  ${drifted}`, '## Merging changes'];
-  assert.strictEqual(ruleClassLine(spaced, findSection(spaced, '## Commands')), `  ${drifted}`,
+  const spaced = ['# alate', '## Commands', `  ${DOCS_ONLY_RULE}`, `  ${drifted}`, '## Merging changes'];
+  assert.strictEqual(ruleClassLine(spaced, commandsSectionRange(spaced)), `  ${drifted}`,
     'the pin must return the raw line bytes unchanged, so no collapse can hide a drift from the recorded sentence');
+  // A trailing space changes no words, so only a raw-byte compare can see it; a
+  // helper that trims trailing whitespace would hide this loss of byte fidelity.
+  const trailing = ['# alate', '## Commands', `  ${DOCS_ONLY_RULE}`, `  ${RULE_TEXT_CLASS} `, '## Merging changes'];
+  assert.strictEqual(ruleClassLine(trailing, commandsSectionRange(trailing)), `  ${RULE_TEXT_CLASS} `,
+    'the pin must keep a trailing space in the returned bytes, so a whitespace-stripping helper cannot hide that loss');
 });
 
 // ALAT-448: the provider-error gate-slot recovery sentence is pinned where the card
