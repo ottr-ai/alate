@@ -1140,6 +1140,29 @@ test('docs: the position pins search only the Ready reports section', () => {
     'the scoped search must not find the constants bullet outside Ready reports');
 });
 
+// ALAT-453: the scope-fidelity bullet is pinned where the card puts it, mirroring
+// the ALAT-435 and ALAT-439 pins. The line directly after the deviation bullet must
+// be byte-equal to the card's Change text, and the acceptance grep must print it.
+// Nothing scans the rest of the document, so an unrelated section can neither fail
+// nor satisfy the pin.
+const SCOPE_FIDELITY_BULLET = '- A first commit adds no guard, helper, or mechanism that no clause of the card or steer names. Leave it out, or ask the user before the first commit, and state the choice in the ready report.';
+const DEVIATION_ANCHOR = '- A ready report states every deviation from the card or steer text';
+
+test('docs: scope-fidelity bullet follows the deviation bullet with the card text', () => {
+  const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
+  const anchor = section.findIndex(l => l.startsWith(DEVIATION_ANCHOR));
+  assert.notEqual(anchor, -1, 'the deviation bullet anchor must exist in the AGENTS.md Ready reports section');
+  assert.strictEqual(section[anchor + 1], SCOPE_FIDELITY_BULLET,
+    'the line after the deviation bullet must be the scope-fidelity bullet, byte-equal to the card Change text');
+});
+
+test('docs: the acceptance grep prints the scope-fidelity bullet', () => {
+  const r = spawnSync('grep', ['-n', 'adds no guard, helper, or mechanism', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, `grep -n "adds no guard, helper, or mechanism" AGENTS.md found nothing: ${r.stderr}`);
+  assert.ok(r.stdout.includes(SCOPE_FIDELITY_BULLET),
+    'grep -n "adds no guard, helper, or mechanism" AGENTS.md must print the bullet');
+});
+
 // ALAT-451 send-back 3: a directory match runs only when the test's use of the
 // directory reaches the changed file. Blind over-selection ("every selection
 // runs") still ran architecture.test.mjs for a nested example skill that
