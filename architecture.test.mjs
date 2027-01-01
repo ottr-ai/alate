@@ -1062,8 +1062,8 @@ test('docs: constants-composition bullet follows the tolerance bullet with the c
   assert.notEqual(anchor, -1, 'the complete tolerance bullet anchor must exist in the AGENTS.md Ready reports section');
   assert.strictEqual(section[anchor + 1], POLL_BULLET,
     'ALAT-441 places the poll-contract bullet directly after the tolerance bullet, byte-equal to its card Change text');
-  assert.strictEqual(section[anchor + 2], CONSTANTS_BULLET,
-    'the line after the poll-contract bullet must be the constants-composition bullet, byte-equal to the card Change text');
+  assert.strictEqual(section[anchor + 3], CONSTANTS_BULLET,
+    'the line after the evidence-clause bullet must be the constants-composition bullet, byte-equal to the card Change text');
 });
 
 test('docs: the corrected acceptance grep prints the constants-composition bullet', () => {
@@ -1149,6 +1149,22 @@ test('docs: the acceptance greps print the poll-contract bullet', () => {
   assert.strictEqual(chain.status, 0, `grep -n -F "a chain-green run alone proves none of these" AGENTS.md found nothing: ${chain.stderr}`);
   assert.ok(chain.stdout.includes(POLL_BULLET),
     'grep -n -F "a chain-green run alone proves none of these" AGENTS.md must print the bullet');
+});
+
+// ALAT-460: the Ready reports evidence-clause bullet is pinned where the card puts
+// it, mirroring the ALAT-435, ALAT-439, and ALAT-441 pins. The line directly after
+// the poll-contract bullet must be byte-equal to the card's Change text, and the
+// offsets hold poll +1, evidence +2, constants +3. Nothing scans the rest of the
+// document, so an unrelated section can neither fail nor satisfy the pin. The
+// card's acceptance greps are one-time report evidence, so no assertion runs them.
+const EVIDENCE_BULLET = "- When a card clause asks the ready report to quote a command's output, that quote is one-time acceptance evidence: the report carries the output, the first commit adds no assertion over that output, and permanent enforcement exists only where the card names a test (ALAT-450).";
+
+test('docs: evidence-clause bullet follows the poll-contract bullet with the card text', () => {
+  const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
+  const anchor = section.findIndex(l => l.startsWith(TOLERANCE_ANCHOR));
+  assert.notEqual(anchor, -1, 'the tolerance bullet anchor must exist in the AGENTS.md Ready reports section');
+  assert.strictEqual(section[anchor + 2], EVIDENCE_BULLET,
+    'the line after the poll-contract bullet must be the evidence-clause bullet, byte-equal to the card Change text');
 });
 
 test('docs: the poll pin stays scoped when another section quotes its phrases', () => {
