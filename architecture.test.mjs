@@ -1133,28 +1133,104 @@ test('docs: the position pins search only the Ready reports section', () => {
     'the scoped search must not find the constants bullet outside Ready reports');
 });
 
-// ALAT-451: the docs-only chain exception must agree in both places that carry
-// it. Commands states the rule after the mutation-gate exemptions; Merging
-// changes step 4 states the same sentences as the exception to the step's full
-// chain. Both copies, byte-equal modulo line wrapping, must exist, one under
-// each heading.
-const DOCS_ONLY_RULE = 'A diff that changes only `.md` files runs the standalone tests that read a changed file, and no others. To find them, search the `*.test.mjs` files for the file name. It takes no gate slot. The report names the command that proved the docs-only diff, and the tests.';
+// ALAT-451 send-back 1: the docs-only chain exception must agree in both places
+// that carry it, and each pin must be strict about position and content. The
+// discovery sentence must cover tests that read a changed file through a
+// directory walk or a directory handed to a script, not only by name; without
+// it the search misses crlf.test.mjs for a shipped SKILL.md and
+// architecture.test.mjs for a changed examples/data doc.
+const DOCS_ONLY_RULE = 'A diff that changes only `.md` files runs the standalone tests that read a changed file, and no others. To find them, search the `*.test.mjs` files for the file name and for the name of each directory that contains it: a test that walks a directory or hands one to a script reads every file in it. It takes no gate slot. The report names the command that proved the docs-only diff, and the tests.';
+const OTHER_DIFFS_SENTENCE = 'Each other diff runs the full chain as today';
+const CI_SENTENCE = 'CI still runs the full chain for each push';
 
-test('docs: the docs-only chain exception is stated alike in Commands and step 4', () => {
-  const norm = s => s.replace(/\s+/g, ' ');
-  const full = norm(text(join(TOOL, 'AGENTS.md')));
-  const rule = norm(DOCS_ONLY_RULE);
-  const commands = full.indexOf('## Commands');
-  const merging = full.indexOf('## Merging changes');
-  assert.ok(commands !== -1 && merging !== -1 && commands < merging,
-    'AGENTS.md must hold the Commands and Merging changes headings in order');
-  const first = full.indexOf(rule, commands);
-  assert.notEqual(first, -1, 'the docs-only rule must exist under Commands');
-  assert.ok(first < merging, 'the first docs-only rule copy must sit under Commands');
-  const second = full.indexOf(rule, merging);
-  assert.notEqual(second, -1, 'the docs-only rule must exist again under Merging changes (step 4)');
-  assert.ok(full.includes('CI still runs the full chain for each push'),
-    'the rule must keep CI running the full chain for each push');
+const norm = s => s.replace(/\s+/g, ' ');
+
+function findSection(lines, headingPrefix) {
+  const start = lines.findIndex(l => l.startsWith(headingPrefix));
+  if (start === -1) return null;
+  const end = lines.findIndex((l, i) => i > start && l.startsWith('## '));
+  return { start, end: end === -1 ? lines.length : end };
+}
+
+function findStep(lines, stepPrefix, nextStepPrefix) {
+  const start = lines.findIndex(l => l.startsWith(stepPrefix));
+  if (start === -1) return null;
+  const end = lines.findIndex((l, i) => i > start && l.startsWith(nextStepPrefix));
+  return { start, end: end === -1 ? lines.length : end };
+}
+
+const sliceText = (lines, range) => (range === null ? '' : norm(lines.slice(range.start, range.end).join(' ')));
+const ruleIn = (lines, range) => sliceText(lines, range).includes(DOCS_ONLY_RULE);
+const copyIsComplete = (lines, range) => {
+  const t = sliceText(lines, range);
+  return ruleIn(lines, range) && t.includes(OTHER_DIFFS_SENTENCE) && t.includes(CI_SENTENCE);
+};
+
+test('docs: the docs-only rule discovery covers directories in both copies', () => {
+  const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
+  const commands = findSection(lines, '## Commands');
+  const step4 = findStep(lines, '4. Re-run the full verified chain', '5. ');
+  assert.notEqual(commands, null, 'the Commands heading must exist in AGENTS.md');
+  assert.notEqual(step4, null, 'the step 4 line must exist in AGENTS.md');
+  assert.ok(ruleIn(lines, commands), 'the Commands copy must carry the complete docs-only rule, discovery included');
+  assert.ok(ruleIn(lines, step4), 'the step 4 copy must carry the complete docs-only rule, discovery included');
+});
+
+test('docs: the docs-only rule copies sit in Commands and in step 4 only', () => {
+  const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
+  const full = norm(lines.join(' '));
+  let count = 0;
+  for (let at = full.indexOf(DOCS_ONLY_RULE); at !== -1; at = full.indexOf(DOCS_ONLY_RULE, at + 1)) count++;
+  assert.strictEqual(count, 2, 'the docs-only rule must appear exactly twice: Commands and step 4');
+  const commands = findSection(lines, '## Commands');
+  const step4 = findStep(lines, '4. Re-run the full verified chain', '5. ');
+  assert.notEqual(commands, null, 'the Commands heading must exist in AGENTS.md');
+  assert.notEqual(step4, null, 'the step 4 line must exist in AGENTS.md');
+  assert.ok(ruleIn(lines, commands), 'the Commands section must hold a docs-only copy');
+  assert.ok(ruleIn(lines, step4), 'step 4 must hold a docs-only copy');
+});
+
+test('docs: each docs-only copy keeps the other-diffs and CI sentences', () => {
+  const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
+  const commands = findSection(lines, '## Commands');
+  const step4 = findStep(lines, '4. Re-run the full verified chain', '5. ');
+  assert.notEqual(commands, null, 'the Commands heading must exist in AGENTS.md');
+  assert.notEqual(step4, null, 'the step 4 line must exist in AGENTS.md');
+  assert.ok(copyIsComplete(lines, commands), 'the Commands copy must keep the other-diffs and CI sentences');
+  assert.ok(copyIsComplete(lines, step4), 'the step 4 copy must keep the other-diffs and CI sentences');
+});
+
+test('docs: the docs-only pins reject misplaced or partial copies', () => {
+  const ruleLine = norm(DOCS_ONLY_RULE);
+  const step4Line = '4. Re-run the full verified chain from Commands on the rebased branch; it must pass.';
+  const step5Line = '5. Report integrated.';
+  // Send-back 1 blocker 3 shape: the Commands copy parked under another heading.
+  const inAcceptance = ['# alate', '## Commands', 'Unrelated commands text.', '## Acceptance decisions', ruleLine,
+    '## Merging changes', step4Line, `${ruleLine} ${OTHER_DIFFS_SENTENCE}. ${CI_SENTENCE}.`, step5Line];
+  assert.strictEqual(ruleIn(inAcceptance, findSection(inAcceptance, '## Commands')), false,
+    'the Commands pin must not accept a copy parked under Acceptance decisions');
+  assert.strictEqual(ruleIn(inAcceptance, findStep(inAcceptance, step4Line, '5. ')), true,
+    'the step 4 pin still finds its copy in the same layout');
+  // Send-back 1 blocker 4 shape: the step 4 copy moved below step 5.
+  const inStep5 = ['# alate', '## Commands', `${ruleLine} ${OTHER_DIFFS_SENTENCE}. ${CI_SENTENCE}.`, '## Merging changes', step4Line, step5Line, ruleLine];
+  assert.strictEqual(ruleIn(inStep5, findStep(inStep5, step4Line, '5. ')), false,
+    'the step 4 pin must not accept a copy parked in step 5');
+  assert.strictEqual(ruleIn(inStep5, findSection(inStep5, '## Commands')), true,
+    'the Commands pin still finds its copy in the same layout');
+  // Send-back 1 blocker 5 shape: a copy without the other-diffs sentence.
+  const partial = ['# alate', '## Commands', ruleLine, '## Merging changes', step4Line,
+    `${ruleLine} ${OTHER_DIFFS_SENTENCE}. ${CI_SENTENCE}.`, step5Line];
+  assert.strictEqual(copyIsComplete(partial, findSection(partial, '## Commands')), false,
+    'a copy without the other-diffs sentence must fail');
+  assert.strictEqual(copyIsComplete(partial, findStep(partial, step4Line, '5. ')), true,
+    'the complete step 4 copy still passes');
+  // Send-back 1 blocker 6 shape: a copy that lets CI skip the full chain.
+  const ciSkips = ['# alate', '## Commands', `${ruleLine} ${OTHER_DIFFS_SENTENCE}. CI skips the full chain for each push.`,
+    '## Merging changes', step4Line, `${ruleLine} ${OTHER_DIFFS_SENTENCE}. ${CI_SENTENCE}.`, step5Line];
+  assert.strictEqual(copyIsComplete(ciSkips, findSection(ciSkips, '## Commands')), false,
+    'a copy whose CI sentence skips the chain must fail');
+  assert.strictEqual(copyIsComplete(ciSkips, findStep(ciSkips, step4Line, '5. ')), true,
+    'the complete step 4 copy still passes');
 });
 
 // ---- harness --------------------------------------------------------------
