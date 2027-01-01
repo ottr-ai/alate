@@ -1233,7 +1233,7 @@ test('docs: the acceptance grep prints the scope-fidelity bullet exactly once', 
 // 1: a prefix anchor lets an earlier same-prefix bullet carry the pin), and the
 // search runs only inside the Ready reports section. Nothing scans the rest of the
 // document, so an unrelated section can neither fail nor satisfy the pin.
-const MIRROR_BULLET = "- Mirror-the-pattern clause: when a Change text names an existing pin pattern to mirror, the first commit ships that pattern as plain fixtures — the section-scoped lookup, the content-proven anchor with raw-byte compare, the moved-position and byte-drift regressions, and the byte-equal acceptance grep that the precedent cases hold — and adds no helper, scan, or guard that no clause names; the anchor compares the complete bullet line byte-for-byte, and a prefix match such as startsWith is not content-proven because an earlier bullet sharing the prefix can carry the pin; harden a fragile pin with more fixtures, never with new machinery.";
+const MIRROR_BULLET = "- Mirror-the-pattern clause: when a Change text names an existing pin pattern to mirror, the first commit ships that pattern as plain fixtures — the section-scoped lookup, the content-proven anchor with raw-byte compare, the moved-position and byte-drift regressions, and the byte-equal acceptance grep that the precedent cases hold — and adds no helper, scan, or guard that no clause names; the anchor compares the complete bullet line byte-for-byte, and a prefix match such as startsWith is not content-proven because an earlier bullet sharing the prefix can carry the pin; the refusal regression runs the same section-scoped selection as the pin it guards — a refusal wired to its own lookup copy passes beside a weak pin; harden a fragile pin with more fixtures, never with new machinery.";
 
 // The mirror pin's one section-scoped lookup, shared by every mirror case below:
 // the file-backed adjacency pin and the prefix-refusal regression run this same
@@ -1305,6 +1305,34 @@ test('docs: the mirror pin refuses an earlier bullet that only shares the anchor
     'the prefix lookup and the pin lookup must disagree on this fixture');
   assert.strictEqual(section[prefixAnchor + 1], MIRROR_BULLET,
     'a prefix match would carry the pin: the sibling must sit before the real anchor, keeping this refusal shape live');
+});
+
+// ALAT-465: the bullet's refusal-binding clause is pinned where the card puts it —
+// inside the Mirror-the-pattern bullet, before its final sentence, byte-for-byte,
+// through the same shared mirrorBulletAfter selection. The position pin asserts the
+// head, clause, and tail join to the complete line, so moving the clause or drifting
+// a word inside it fails; the drift regression proves a clause drift stays visible
+// to the byte-equal compare.
+const REFUSAL_CLAUSE = "the refusal regression runs the same section-scoped selection as the pin it guards — a refusal wired to its own lookup copy passes beside a weak pin;";
+const MIRROR_HEAD = "- Mirror-the-pattern clause: when a Change text names an existing pin pattern to mirror, the first commit ships that pattern as plain fixtures — the section-scoped lookup, the content-proven anchor with raw-byte compare, the moved-position and byte-drift regressions, and the byte-equal acceptance grep that the precedent cases hold — and adds no helper, scan, or guard that no clause names; the anchor compares the complete bullet line byte-for-byte, and a prefix match such as startsWith is not content-proven because an earlier bullet sharing the prefix can carry the pin; ";
+const MIRROR_TAIL = " harden a fragile pin with more fixtures, never with new machinery.";
+
+test('docs: the mirror-the-pattern bullet carries the refusal-binding clause byte-for-byte', () => {
+  const lineAfter = mirrorBulletAfter(text(join(TOOL, 'AGENTS.md')).split('\n'));
+  assert.notEqual(lineAfter, undefined, 'the complete scope-fidelity bullet anchor must exist in the AGENTS.md Ready reports section');
+  assert.strictEqual(lineAfter, MIRROR_HEAD + REFUSAL_CLAUSE + MIRROR_TAIL,
+    'the refusal-binding clause must sit before the final sentence with the rest of the bullet byte-identical');
+});
+
+test('docs: the mirror pin sees a byte drift inside the refusal-binding clause', () => {
+  const drifted = ['# alate', '## Ready reports', SCOPE_FIDELITY_BULLET,
+    MIRROR_BULLET.replace('passes beside a weak pin', 'passes beside the weak pin'), '## Merging changes'];
+  const driftedLine = mirrorBulletAfter(drifted);
+  assert.strictEqual(driftedLine, drifted[3],
+    'the shared selection must return the raw drifted line so the byte-equal compare sees a clause drift');
+  assert.notEqual(driftedLine, MIRROR_BULLET, 'a drifted clause must not byte-match the recorded bullet');
+  assert.ok(!driftedLine.includes(REFUSAL_CLAUSE),
+    'the drift must land inside the clause so this regression exercises its bytes');
 });
 
 // ALAT-451 send-back 3: a directory match runs only when the test's use of the
