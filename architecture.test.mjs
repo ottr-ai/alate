@@ -1043,7 +1043,7 @@ test('restore: directory at destination refuses, nothing else installed', () => 
 // the rest of the document, so an unrelated section can neither fail nor satisfy the
 // pin.
 const CONSTANTS_BULLET = "- When the production path behind a flaky timing check exports timing constants (kill graces, hook holds, retry budgets), compose the check's operative bound from those exported constants with the scale and clamp stated, keep a measured control only as printed evidence at the assertion point, and give each window edge a fail-before test; a bound scaled from a measured control is an estimate, not a pinned quantity.";
-const TOLERANCE_ANCHOR = '- A change that adds a tolerance, outlier allowance, or retry window to a flaky timing check';
+const TOLERANCE_BULLET = "- A change that adds a tolerance, outlier allowance, or retry window to a flaky timing check states in its first commit every failure shape that the tolerance must still reject, and the quantity that separates each shape from the tolerated noise. When no single threshold separates the shapes from the noise, the check keys on the separating quantity (an absolute stall floor, a control-derived jitter bound), never on one flat cutoff, and pins each shape with a red-before test. ALAT-289 tuned one outlier threshold through three pre-merge send-backs (about 65 minutes of fix turns) before the two-piece stall ceiling max(controlWorst + bound, 500 ms) replaced it.";
 
 // ALAT-439 send-back 1, blocker 4: the position pins search only the Ready reports
 // section. If the tolerance, constants, and quoted-content bullets move together to
@@ -1058,8 +1058,8 @@ function readyReportsSection(lines) {
 
 test('docs: constants-composition bullet follows the tolerance bullet with the card text', () => {
   const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
-  const anchor = section.findIndex(l => l.startsWith(TOLERANCE_ANCHOR));
-  assert.notEqual(anchor, -1, 'the tolerance bullet anchor must exist in the AGENTS.md Ready reports section');
+  const anchor = section.findIndex(l => l === TOLERANCE_BULLET);
+  assert.notEqual(anchor, -1, 'the complete tolerance bullet anchor must exist in the AGENTS.md Ready reports section');
   assert.strictEqual(section[anchor + 1], POLL_BULLET,
     'ALAT-441 places the poll-contract bullet directly after the tolerance bullet, byte-equal to its card Change text');
   assert.strictEqual(section[anchor + 2], CONSTANTS_BULLET,
@@ -1076,12 +1076,12 @@ test('docs: the corrected acceptance grep prints the constants-composition bulle
 // accurately (AGEN-328 and AGEN-329 rode one local:// archive the destination
 // worker could not read, and send-back 3 reopened the blocker) and must keep a
 // route for payloads larger than the card prompt cap.
-const PAYLOAD_ANCHOR = '- When a card hands a file payload to a card in another board project';
+const PAYLOAD_BULLET = "- When a card hands a file payload to a card in another board project, the filing turn ships bytes the receiving card can verify, never handoff prose: embed the payload as one archive in the card prompt with its sha256 and the exact unpack command when the archive fits the prompt, or pin the upstream source with a rebuild recipe that reproduces the payload and its sha256 when the archive exceeds the prompt cap. The card's acceptance starts with the unpack or rebuild and the sha256 verify before any gate: a payload held only as handoff prose leaves the receiving branch at its base and fails the pre-merge check, and a local:// path does not reach the receiving session (ALAT-288 send-back 1 blocker 1; AGEN-328 and AGEN-329 pinned the payload as local://archify-agentdata-payload.tar.gz, the destination worker could not read it, and send-back 3 reopened the blocker).";
 
 function payloadBullet() {
   const lines = text(join(TOOL, 'AGENTS.md')).split('\n');
-  const i = lines.findIndex(l => l.startsWith(PAYLOAD_ANCHOR));
-  assert.notEqual(i, -1, 'the cross-project payload bullet must exist in AGENTS.md');
+  const i = lines.findIndex(l => l === PAYLOAD_BULLET);
+  assert.notEqual(i, -1, 'the complete cross-project payload bullet must exist in AGENTS.md');
   return { lines, i };
 }
 
@@ -1109,12 +1109,11 @@ test('docs: the payload bullet keeps a route for payloads larger than the prompt
 // card's acceptance grep must print it. Nothing scans the rest of the document, so an
 // unrelated section can neither fail nor satisfy the pin.
 const QUOTED_BULLET = "- When a card's Change text quotes content to add verbatim (a rule bullet, a message, a literal string), the first commit copies that content byte-for-byte and pins the full quoted text and the named position with chain-wired tests, and adds no mechanism that no card clause names.";
-const CONSTANTS_ANCHOR = '- When the production path behind a flaky timing check exports timing constants';
 
 test('docs: quoted-content pin bullet follows the constants-composition bullet with the card text', () => {
   const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
-  const anchor = section.findIndex(l => l.startsWith(CONSTANTS_ANCHOR));
-  assert.notEqual(anchor, -1, 'the constants-composition bullet anchor must exist in the AGENTS.md Ready reports section');
+  const anchor = section.findIndex(l => l === CONSTANTS_BULLET);
+  assert.notEqual(anchor, -1, 'the complete constants-composition bullet anchor must exist in the AGENTS.md Ready reports section');
   assert.strictEqual(section[anchor + 1], QUOTED_BULLET,
     'the line after the constants-composition bullet must be the quoted-content pin bullet, byte-equal to the card Change text');
 });
@@ -1135,8 +1134,8 @@ const POLL_BULLET = "- When a change adds a deadline-bounded poll or retry loop 
 
 test('docs: poll-contract bullet follows the tolerance bullet with the card text', () => {
   const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
-  const anchor = section.findIndex(l => l.startsWith(TOLERANCE_ANCHOR));
-  assert.notEqual(anchor, -1, 'the tolerance bullet anchor must exist in the AGENTS.md Ready reports section');
+  const anchor = section.findIndex(l => l === TOLERANCE_BULLET);
+  assert.notEqual(anchor, -1, 'the complete tolerance bullet anchor must exist in the AGENTS.md Ready reports section');
   assert.strictEqual(section[anchor + 1], POLL_BULLET,
     'the line after the tolerance bullet must be the poll-contract bullet, byte-equal to the card Change text');
 });
@@ -1174,15 +1173,16 @@ test('docs: the position pins search only the Ready reports section', () => {
     '## Ready reports',
     '- An unrelated bullet stays in the section.',
     '## Merging changes',
-    CONSTANTS_ANCHOR + ' (kill graces, hook holds, retry budgets), the bullet body moved here; a bound scaled from a measured control is an estimate, not a pinned quantity.',
+    TOLERANCE_BULLET,
+    CONSTANTS_BULLET,
     QUOTED_BULLET,
     '## Another section',
     '- A later bullet.',
   ];
   const section = readyReportsSection(lines);
-  assert.strictEqual(section.findIndex(l => l.startsWith(TOLERANCE_ANCHOR)), -1,
+  assert.strictEqual(section.findIndex(l => l === TOLERANCE_BULLET), -1,
     'the scoped search must not find the tolerance bullet outside Ready reports');
-  assert.strictEqual(section.findIndex(l => l.startsWith(CONSTANTS_ANCHOR)), -1,
+  assert.strictEqual(section.findIndex(l => l === CONSTANTS_BULLET), -1,
     'the scoped search must not find the constants bullet outside Ready reports');
 });
 
@@ -1193,12 +1193,12 @@ test('docs: the position pins search only the Ready reports section', () => {
 // the bullet anywhere in the document fails the count. Nothing scans the rest of the
 // document, so an unrelated section can neither fail nor satisfy the pin.
 const SCOPE_FIDELITY_BULLET = '- A first commit adds no guard, helper, or mechanism that no clause of the card or steer names. Leave it out, or ask the user before the first commit, and state the choice in the ready report.';
-const DEVIATION_ANCHOR = '- A ready report states every deviation from the card or steer text';
+const DEVIATION_BULLET = "- A ready report states every deviation from the card or steer text, with the reason. The implementation ships the mechanism the card or steer names unless the ready report gives that reason. When a card's Fix text grades two mechanisms (minimal and preferred, for example a 'Better:' clause), ship the preferred one in the first commit. An acceptance section that names fewer cases does not permit the minimal mechanism.";
 
 test('docs: scope-fidelity bullet follows the deviation bullet with the card text', () => {
   const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
-  const anchor = section.findIndex(l => l.startsWith(DEVIATION_ANCHOR));
-  assert.notEqual(anchor, -1, 'the deviation bullet anchor must exist in the AGENTS.md Ready reports section');
+  const anchor = section.findIndex(l => l === DEVIATION_BULLET);
+  assert.notEqual(anchor, -1, 'the complete deviation bullet anchor must exist in the AGENTS.md Ready reports section');
   assert.strictEqual(section[anchor + 1], SCOPE_FIDELITY_BULLET,
     'the line after the deviation bullet must be the scope-fidelity bullet, byte-equal to the card Change text');
 });
@@ -1212,37 +1212,54 @@ test('docs: the acceptance grep prints the scope-fidelity bullet exactly once', 
 
 // ALAT-458: the mirror-the-pattern bullet is pinned where the card puts it, mirroring
 // the section-scoped raw-byte pins (ALAT-435, ALAT-439, ALAT-448, ALAT-453, ALAT-455).
-// The line directly after the no-unrequested-mechanism bullet must be byte-equal to
-// the card's Change text, and the search runs only inside the Ready reports section.
-// Nothing scans the rest of the document, so an unrelated section can neither fail
-// nor satisfy the pin.
+// The line directly after the scope-fidelity bullet must be byte-equal to the card's
+// Change text, the anchor is the complete scope-fidelity bullet (send-back 1 blocker
+// 1: a prefix anchor lets an earlier same-prefix bullet carry the pin), and the
+// search runs only inside the Ready reports section. Nothing scans the rest of the
+// document, so an unrelated section can neither fail nor satisfy the pin.
 const MIRROR_BULLET = "- Mirror-the-pattern clause: when a Change text names an existing pin pattern to mirror, the first commit ships that pattern as plain fixtures — the section-scoped lookup, the content-proven anchor with raw-byte compare, the moved-position and byte-drift regressions, and the byte-equal acceptance grep that the precedent cases hold — and adds no helper, scan, or guard that no clause names; harden a fragile pin with more fixtures, never with new machinery.";
-const NO_GUARD_ANCHOR = '- A first commit adds no guard, helper, or mechanism that no clause of the card or steer names';
 
 test('docs: mirror-the-pattern bullet follows the no-unrequested-mechanism bullet with the card text', () => {
   const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
-  const anchor = section.findIndex(l => l.startsWith(NO_GUARD_ANCHOR));
-  assert.notEqual(anchor, -1, 'the no-unrequested-mechanism bullet anchor must exist in the AGENTS.md Ready reports section');
+  const anchor = section.findIndex(l => l === SCOPE_FIDELITY_BULLET);
+  assert.notEqual(anchor, -1, 'the complete scope-fidelity bullet anchor must exist in the AGENTS.md Ready reports section');
   assert.strictEqual(section[anchor + 1], MIRROR_BULLET,
-    'the line after the no-unrequested-mechanism bullet must be the mirror-the-pattern bullet, byte-equal to the card Change text');
+    'the line after the scope-fidelity bullet must be the mirror-the-pattern bullet, byte-equal to the card Change text');
+});
+
+test('docs: the mirror-the-pattern pin anchors on the full scope-fidelity bullet', () => {
+  const lineAfter = lines => {
+    const section = readyReportsSection(lines);
+    const anchor = section.findIndex(l => l === SCOPE_FIDELITY_BULLET);
+    return anchor === -1 ? undefined : section[anchor + 1];
+  };
+  const ok = ['# alate', '## Ready reports', SCOPE_FIDELITY_BULLET, MIRROR_BULLET, '## Merging changes'];
+  assert.strictEqual(lineAfter(ok), MIRROR_BULLET,
+    'the shipped anchor-and-bullet layout must still satisfy the pin');
+  // Send-back 1 blocker 1: an earlier bullet that only shares the anchor prefix must
+  // not carry the pin even with the bullet directly after it; a prefix lookup would
+  // anchor there and still pass.
+  const impostor = '- A first commit adds no guard, helper, or mechanism that no clause of the card or steer names, with extra wording drifted after the shared prefix';
+  const hijacked = ['# alate', '## Ready reports', impostor, MIRROR_BULLET, SCOPE_FIDELITY_BULLET, '## Merging changes'];
+  assert.strictEqual(lineAfter(hijacked), undefined,
+    'the pin must not accept the bullet moved under a bullet that only shares the anchor prefix');
 });
 
 test('docs: the mirror-the-pattern pin compares the raw line bytes', () => {
-  const anchorLine = NO_GUARD_ANCHOR + ' Leave it out, or ask the user before the first commit, and state the choice in the ready report.';
   // A word drift changes the recorded card text: the section lines must reach the
   // adjacency compare unnormalized, so the byte-equal assert fails on the drift.
-  const drifted = ['# alate', '## Ready reports', anchorLine,
+  const drifted = ['# alate', '## Ready reports', SCOPE_FIDELITY_BULLET,
     MIRROR_BULLET.replace('never with new machinery', 'never with new tooling'), '## Merging changes'];
   const driftedSection = readyReportsSection(drifted);
-  const driftedLine = driftedSection[driftedSection.findIndex(l => l.startsWith(NO_GUARD_ANCHOR)) + 1];
+  const driftedLine = driftedSection[driftedSection.findIndex(l => l === SCOPE_FIDELITY_BULLET) + 1];
   assert.strictEqual(driftedLine, drifted[3],
     'the section lookup must return the raw drifted line, so no collapse can hide a drift from the recorded sentence');
   assert.notEqual(driftedLine, MIRROR_BULLET, 'a drifted bullet must not byte-match the recorded card text');
   // A trailing space changes no words, so only a raw-byte compare can see it; a
   // helper that trimmed trailing whitespace would hide this loss of byte fidelity.
-  const spaced = ['# alate', '## Ready reports', anchorLine, MIRROR_BULLET + ' ', '## Merging changes'];
+  const spaced = ['# alate', '## Ready reports', SCOPE_FIDELITY_BULLET, MIRROR_BULLET + ' ', '## Merging changes'];
   const spacedSection = readyReportsSection(spaced);
-  assert.strictEqual(spacedSection[spacedSection.findIndex(l => l.startsWith(NO_GUARD_ANCHOR)) + 1], MIRROR_BULLET + ' ',
+  assert.strictEqual(spacedSection[spacedSection.findIndex(l => l === SCOPE_FIDELITY_BULLET) + 1], MIRROR_BULLET + ' ',
     'the section lookup must keep a trailing space in the returned bytes');
 });
 
@@ -1551,11 +1568,18 @@ function mergingStep3(lines) {
 }
 
 // Returns the raw AGENTS.md line after the step-3 anchor sentence's last line, so the
-// caller compares bytes; undefined when step 3 holds no anchor tail.
+// caller compares bytes; undefined when step 3 holds no anchor tail. The anchor is
+// the complete hard-wrapped sentence (send-back 1 blocker 1 sibling: the accumulated
+// text through the candidate line must end with it), not the first line with the tail.
+const STEP3_ANCHOR = 'report needs_you and end the turn without starting other work.';
 function step3Sentence(lines) {
   const step3 = mergingStep3(lines);
-  const anchor = step3.findIndex(l => l.trim().endsWith(ANCHOR_TAIL));
-  return anchor === -1 ? undefined : step3[anchor + 1];
+  const anchorText = norm(STEP3_ANCHOR);
+  for (let i = 0; i < step3.length; i++) {
+    if (!step3[i].trim().endsWith(ANCHOR_TAIL)) continue;
+    if (norm(step3.slice(0, i + 1).join(' ')).endsWith(anchorText)) return step3[i + 1];
+  }
+  return undefined;
 }
 
 test('docs: the provider-error slot sentence follows the step-3 anchor with the card text', () => {
@@ -1586,6 +1610,34 @@ test('docs: the position pin searches only step 3 of Merging changes', () => {
   ];
   assert.strictEqual(step3Sentence(moved), undefined,
     'the pin must not accept the anchor and sentence moved together into step 4');
+});
+
+// Send-back 1 blocker 1 sibling: an earlier step-3 line that only carries the tail
+// must not carry the pin; the anchor is the complete hard-wrapped sentence, and the
+// real anchor stays findable in the same layout.
+test('docs: the step 3 pin anchors on the complete anchor sentence, not the first tail', () => {
+  const hijack = [
+    '# alate',
+    '## Merging changes',
+    '3. Finish all local work before joining the gate-slot queue.',
+    '   An earlier sentence ends with other work.',
+    '   returns the GATE_SLOT_WAIT marker, report needs_you and end the turn without starting',
+    `   ${ANCHOR_TAIL}`,
+    `   ${SLOT_SENTENCE}`,
+    '4. Re-run the full verified chain from Commands on the rebased branch; it must pass.',
+  ];
+  assert.strictEqual(step3Sentence(hijack), `   ${SLOT_SENTENCE}`,
+    'the pin must skip an earlier line that only carries the tail and anchor on the complete sentence');
+  const tailOnly = [
+    '# alate',
+    '## Merging changes',
+    '3. Finish all local work before joining the gate-slot queue.',
+    '   An earlier sentence ends with other work.',
+    '   Some later prose that does not carry the tail.',
+    '4. Re-run the full verified chain from Commands on the rebased branch; it must pass.',
+  ];
+  assert.strictEqual(step3Sentence(tailOnly), undefined,
+    'a step-3 line that only carries the tail must not satisfy the pin');
 });
 
 // ALAT-448 send-back 1, blocker 2: the pin must see raw line bytes, so a sentence
