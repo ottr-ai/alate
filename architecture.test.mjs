@@ -70,6 +70,16 @@ const refused = (r, what) => assert(r.status !== null && r.status !== 0,
 const absent = p => assert(!existsSync(p), `must not exist: ${p}`);
 const present = p => assert(existsSync(p), `must exist: ${p}`);
 const sameBytes = (a, b, what) => assert(Buffer.compare(bytes(a), bytes(b)) === 0, `${what}: bytes differ`);
+// Runs an acceptance grep against AGENTS.md and returns the printed line's text
+// without the line-number prefix and list indent, so callers compare printed bytes.
+function grepSentenceLine(needle) {
+  const r = spawnSync('grep', ['-n', needle, 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, `grep -n "${needle}" AGENTS.md found nothing: ${r.stderr}`);
+  const printed = r.stdout.split('\n').filter(l => l.trim() !== '');
+  assert.strictEqual(printed.length, 1, `grep -n "${needle}" AGENTS.md must print exactly one line`);
+  return printed[0].replace(/^\d+:/, '').trim();
+}
+
 
 // ---- static guard: no JSDoc cast sits in template-literal text ---------------------------
 // d30e737 replaced the `${err.message}` interpolation with a bare cast, so five refusal and
@@ -1055,11 +1065,10 @@ test('docs: constants-composition bullet follows the tolerance bullet with the c
 });
 
 test('docs: the corrected acceptance grep prints the constants-composition bullet', () => {
-  const r = spawnSync('grep', ['-n', 'exports timing constants', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
-  assert.strictEqual(r.status, 0, `grep -n "exports timing constants" AGENTS.md found nothing: ${r.stderr}`);
-  assert.ok(r.stdout.includes(CONSTANTS_BULLET),
-    'grep -n "exports timing constants" AGENTS.md must print the bullet');
+  assert.strictEqual(grepSentenceLine('exports timing constants'), CONSTANTS_BULLET,
+    'grep -n "exports timing constants" AGENTS.md must print the bullet byte-equal');
 });
+
 
 // ALAT-441 send-back 1: the cross-project payload bullet must cite the record
 // accurately (AGEN-328 and AGEN-329 rode one local:// archive the destination
@@ -1109,10 +1118,8 @@ test('docs: quoted-content pin bullet follows the constants-composition bullet w
 });
 
 test('docs: the acceptance grep prints the quoted-content pin bullet', () => {
-  const r = spawnSync('grep', ['-n', 'quotes content to add verbatim', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
-  assert.strictEqual(r.status, 0, `grep -n "quotes content to add verbatim" AGENTS.md found nothing: ${r.stderr}`);
-  assert.ok(r.stdout.includes(QUOTED_BULLET),
-    'grep -n "quotes content to add verbatim" AGENTS.md must print the bullet');
+  assert.strictEqual(grepSentenceLine('quotes content to add verbatim'), QUOTED_BULLET,
+    'grep -n "quotes content to add verbatim" AGENTS.md must print the bullet byte-equal');
 });
 
 test('docs: the position pins search only the Ready reports section', () => {
@@ -1262,12 +1269,12 @@ test('docs: the docs-only pins reject misplaced or partial copies', () => {
 });
 
 // ALAT-448: the provider-error gate-slot recovery sentence is pinned where the card
-// puts it, mirroring the section-scoped ALAT-439 pin. Step 3 of Merging changes is a
-// hard-wrapped numbered-list paragraph, so the position pin joins the section's lines
-// and collapses the wrap whitespace; the sentence itself sits on one line, byte-equal
-// to the card's Change text. Nothing scans the rest of the document, so an unrelated
-// section can neither fail nor satisfy the pin.
-const MERGING_ANCHOR = 'report needs_you and end the turn without starting other work.';
+// puts it, mirroring the section-scoped ALAT-439 pin. The search is scoped to step 3,
+// so a move of the anchor and the sentence together into another step cannot satisfy
+// the pin. The anchor sentence "report needs_you and end the turn without starting
+// other work." is hard-wrapped; ANCHOR_TAIL ends its last line, so the pin names the
+// next line and compares its raw bytes against the card's Change text.
+const ANCHOR_TAIL = 'other work.';
 const SLOT_SENTENCE = "After a provider error ends a turn, treat any gate-slot reservation as lost: the restart calls gate_slot acquire again and reports the GATE_SLOT_WAIT marker only from a reservation that this turn's own acquire holds.";
 
 function mergingChangesSection(lines) {
@@ -1277,20 +1284,68 @@ function mergingChangesSection(lines) {
   return lines.slice(start, end === -1 ? lines.length : end);
 }
 
+function mergingStep3(lines) {
+  const section = mergingChangesSection(lines);
+  const start = section.findIndex(l => /^3\. /.test(l));
+  assert.notEqual(start, -1, 'step 3 of the Merging changes section must exist in AGENTS.md');
+  const end = section.findIndex((l, i) => i > start && /^\d+\. /.test(l));
+  return section.slice(start, end === -1 ? section.length : end);
+}
+
+// Returns the raw AGENTS.md line after the step-3 anchor sentence's last line, so the
+// caller compares bytes; undefined when step 3 holds no anchor tail.
+function step3Sentence(lines) {
+  const step3 = mergingStep3(lines);
+  const anchor = step3.findIndex(l => l.trim().endsWith(ANCHOR_TAIL));
+  return anchor === -1 ? undefined : step3[anchor + 1];
+}
+
 test('docs: the provider-error slot sentence follows the step-3 anchor with the card text', () => {
-  const section = mergingChangesSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
-  const joined = section.join(' ').replace(/\s+/g, ' ');
-  const anchor = joined.indexOf(MERGING_ANCHOR);
-  assert.notEqual(anchor, -1, 'the step-3 anchor sentence must exist in the AGENTS.md Merging changes section');
-  assert.ok(joined.startsWith(` ${SLOT_SENTENCE}`, anchor + MERGING_ANCHOR.length),
-    'the sentence directly after the step-3 anchor must be the provider-error gate-slot recovery sentence, byte-equal to the card Change text');
+  const line = step3Sentence(text(join(TOOL, 'AGENTS.md')).split('\n'));
+  assert.strictEqual(line, `   ${SLOT_SENTENCE}`,
+    'the line after the step-3 anchor sentence must be the provider-error gate-slot recovery sentence, byte-equal to the card Change text');
 });
 
 test('docs: the acceptance grep prints the provider-error slot sentence', () => {
-  const r = spawnSync('grep', ['-n', 'gate-slot reservation as lost', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
-  assert.strictEqual(r.status, 0, `grep -n "gate-slot reservation as lost" AGENTS.md found nothing: ${r.stderr}`);
-  assert.ok(r.stdout.includes(SLOT_SENTENCE),
-    'grep -n "gate-slot reservation as lost" AGENTS.md must print the sentence');
+  assert.strictEqual(grepSentenceLine('gate-slot reservation as lost'), SLOT_SENTENCE,
+    'grep -n "gate-slot reservation as lost" AGENTS.md must print the sentence byte-equal');
+});
+
+// ALAT-448 send-back 1, blocker 1: the anchor and the sentence moved together into
+// step 4 must not satisfy the step-3-scoped pin.
+test('docs: the position pin searches only step 3 of Merging changes', () => {
+  const moved = [
+    '# alate',
+    '## Merging changes',
+    '1. In the card worktree, run git fetch origin, then rebase the branch onto origin/main.',
+    '2. Resolve conflicts keeping both intents.',
+    '3. Finish all local work before joining the gate-slot queue.',
+    '4. Re-run the full verified chain from Commands on the rebased branch; it must pass.',
+    '   returns the GATE_SLOT_WAIT marker, report needs_you and end the turn without starting',
+    `   ${ANCHOR_TAIL}`,
+    `   ${SLOT_SENTENCE}`,
+    '5. Report integrated.',
+  ];
+  assert.strictEqual(step3Sentence(moved), undefined,
+    'the pin must not accept the anchor and sentence moved together into step 4');
+});
+
+// ALAT-448 send-back 1, blocker 2: the pin must see raw line bytes, so a sentence
+// whose bytes differ from the card's Change text cannot satisfy it even when a
+// collapsed or prefix comparison would accept the drift.
+test('docs: the sentence pin compares the raw line bytes', () => {
+  const drifted = SLOT_SENTENCE.replace(/holds\.$/, 'holds...');
+  const spaced = [
+    '# alate',
+    '## Merging changes',
+    '3. Finish all local work before joining the gate-slot queue.',
+    '   returns the GATE_SLOT_WAIT marker, report needs_you and end the turn without starting',
+    `   ${ANCHOR_TAIL}`,
+    `   ${drifted}`,
+    '4. Re-run the full verified chain from Commands on the rebased branch; it must pass.',
+  ];
+  assert.strictEqual(step3Sentence(spaced), `   ${drifted}`,
+    'the pin must return the raw line bytes unchanged, so no collapse can hide a drift from the card Change text');
 });
 
 // ---- harness --------------------------------------------------------------
