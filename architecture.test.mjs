@@ -1161,8 +1161,8 @@ const EVIDENCE_BULLET = "- When a card clause asks the ready report to quote a c
 
 test('docs: evidence-clause bullet follows the poll-contract bullet with the card text', () => {
   const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
-  const anchor = section.findIndex(l => l.startsWith(TOLERANCE_ANCHOR));
-  assert.notEqual(anchor, -1, 'the tolerance bullet anchor must exist in the AGENTS.md Ready reports section');
+  const anchor = section.findIndex(l => l === TOLERANCE_BULLET);
+  assert.notEqual(anchor, -1, 'the complete tolerance bullet anchor must exist in the AGENTS.md Ready reports section');
   assert.strictEqual(section[anchor + 2], EVIDENCE_BULLET,
     'the line after the poll-contract bullet must be the evidence-clause bullet, byte-equal to the card Change text');
 });
