@@ -1133,6 +1133,30 @@ test('docs: the position pins search only the Ready reports section', () => {
     'the scoped search must not find the constants bullet outside Ready reports');
 });
 
+// ALAT-451: the docs-only chain exception must agree in both places that carry
+// it. Commands states the rule after the mutation-gate exemptions; Merging
+// changes step 4 states the same sentences as the exception to the step's full
+// chain. Both copies, byte-equal modulo line wrapping, must exist, one under
+// each heading.
+const DOCS_ONLY_RULE = 'A diff that changes only `.md` files runs the standalone tests that read a changed file, and no others. To find them, search the `*.test.mjs` files for the file name. It takes no gate slot. The report names the command that proved the docs-only diff, and the tests.';
+
+test('docs: the docs-only chain exception is stated alike in Commands and step 4', () => {
+  const norm = s => s.replace(/\s+/g, ' ');
+  const full = norm(text(join(TOOL, 'AGENTS.md')));
+  const rule = norm(DOCS_ONLY_RULE);
+  const commands = full.indexOf('## Commands');
+  const merging = full.indexOf('## Merging changes');
+  assert.ok(commands !== -1 && merging !== -1 && commands < merging,
+    'AGENTS.md must hold the Commands and Merging changes headings in order');
+  const first = full.indexOf(rule, commands);
+  assert.notEqual(first, -1, 'the docs-only rule must exist under Commands');
+  assert.ok(first < merging, 'the first docs-only rule copy must sit under Commands');
+  const second = full.indexOf(rule, merging);
+  assert.notEqual(second, -1, 'the docs-only rule must exist again under Merging changes (step 4)');
+  assert.ok(full.includes('CI still runs the full chain for each push'),
+    'the rule must keep CI running the full chain for each push');
+});
+
 // ---- harness --------------------------------------------------------------
 
 let failed = 0;

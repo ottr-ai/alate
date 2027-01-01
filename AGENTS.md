@@ -82,11 +82,15 @@ works for a dry run).
   part of the fast chain.
   Work turns skip `npm run test:mutation` and say so in their report.
   A work turn also skips `npm run test:mutation:delta`. These two exemptions
-  name the mutation gates only. No change class — a docs-only change
-  included — skips the full verified chain: Merging changes step 4 runs it on
-  the rebased branch before a merge. This rule applies
-  also when the card acceptance names that command, and the report then names
-  the replaced acceptance line. When a card names surviving mutants, prove
+  name the mutation gates only. A diff that changes only `.md` files runs the
+  standalone tests that read a changed file, and no others. To find them,
+  search the `*.test.mjs` files for the file name. It takes no gate slot. The
+  report names the command that proved the docs-only diff, and the tests.
+  Each other diff runs the full chain as today: Merging changes step 4 runs it
+  on the rebased branch before a merge, also when the card acceptance names
+  that command, and the report then names the replaced acceptance line. CI
+  still runs the full chain for each push. When a card names surviving
+  mutants, prove
   each kill with a targeted run: apply each named mutant to a scratch copy,
   or mutate only the named lines. The new test must fail on the mutant and
   pass on the original code. When a review files a card for surviving
@@ -215,6 +219,11 @@ Integration keeps linear history; never a merge commit.
    parked in GATE_SLOT_WAIT (570.00 s and 497.73 s), and turn 3, the restart, held the head
    about 28 minutes while it did fix work, until the operator stopped it (1652.98 s).
 4. Re-run the full verified chain from Commands on the rebased branch; it must pass.
+   A diff that changes only `.md` files runs the standalone tests that read a
+   changed file, and no others. To find them, search the `*.test.mjs` files for
+   the file name. It takes no gate slot. The report names the command that
+   proved the docs-only diff, and the tests. Each other diff runs the full
+   chain as today, and CI still runs the full chain for each push.
 5. Report integrated. Do not run git in the main checkout: after you report
    integrated, the board server fast-forwards `main` to the card branch with its
    own git and pushes it. If the fast-forward fails because `main` moved
