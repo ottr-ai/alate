@@ -1060,8 +1060,10 @@ test('docs: constants-composition bullet follows the tolerance bullet with the c
   const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
   const anchor = section.findIndex(l => l.startsWith(TOLERANCE_ANCHOR));
   assert.notEqual(anchor, -1, 'the tolerance bullet anchor must exist in the AGENTS.md Ready reports section');
-  assert.strictEqual(section[anchor + 1], CONSTANTS_BULLET,
-    'the line after the tolerance bullet must be the constants-composition bullet, byte-equal to the card Change text');
+  assert.strictEqual(section[anchor + 1], POLL_BULLET,
+    'ALAT-441 places the poll-contract bullet directly after the tolerance bullet, byte-equal to its card Change text');
+  assert.strictEqual(section[anchor + 2], CONSTANTS_BULLET,
+    'the line after the poll-contract bullet must be the constants-composition bullet, byte-equal to the card Change text');
 });
 
 test('docs: the corrected acceptance grep prints the constants-composition bullet', () => {
@@ -1120,6 +1122,36 @@ test('docs: quoted-content pin bullet follows the constants-composition bullet w
 test('docs: the acceptance grep prints the quoted-content pin bullet', () => {
   assert.strictEqual(grepSentenceLine('quotes content to add verbatim'), QUOTED_BULLET,
     'grep -n "quotes content to add verbatim" AGENTS.md must print the bullet byte-equal');
+});
+
+// ALAT-441: the Ready reports poll-contract bullet is pinned where the card puts
+// it, mirroring the ALAT-435 pin. The line directly after the tolerance bullet must
+// be byte-equal to the card's Change text, and the card's acceptance greps must
+// print it. Nothing scans the rest of the document, so an unrelated section can
+// neither fail nor satisfy the pin.
+const POLL_BULLET = "- When a change adds a deadline-bounded poll or retry loop to a test, the first commit pins the poll's whole contract, not only its success path: the budget arms where the fetch is authorized, the deadline-met path passes under an injected delay, the deadline-exceeded path fails, and the boundary is pinned at equality with the stall injected per request; a chain-green run alone proves none of these.";
+
+test('docs: poll-contract bullet follows the tolerance bullet with the card text', () => {
+  const section = readyReportsSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
+  const anchor = section.findIndex(l => l.startsWith(TOLERANCE_ANCHOR));
+  assert.notEqual(anchor, -1, 'the tolerance bullet anchor must exist in the AGENTS.md Ready reports section');
+  assert.strictEqual(section[anchor + 1], POLL_BULLET,
+    'the line after the tolerance bullet must be the poll-contract bullet, byte-equal to the card Change text');
+});
+
+test('docs: the acceptance greps print the poll-contract bullet', () => {
+  const poll = spawnSync('grep', ['-n', '-F', 'When a change adds a deadline-bounded poll or retry loop to a test', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
+  assert.strictEqual(poll.status, 0, `grep -n -F "When a change adds a deadline-bounded poll or retry loop to a test" AGENTS.md found nothing: ${poll.stderr}`);
+  assert.strictEqual(poll.stdout.trim().split('\n').length, 1,
+    'grep -n -F "When a change adds a deadline-bounded poll or retry loop to a test" AGENTS.md must print exactly one line');
+  assert.ok(poll.stdout.includes(POLL_BULLET),
+    'grep -n -F "When a change adds a deadline-bounded poll or retry loop to a test" AGENTS.md must print the bullet');
+  const chain = spawnSync('grep', ['-n', '-F', 'a chain-green run alone proves none of these', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
+  assert.strictEqual(chain.status, 0, `grep -n -F "a chain-green run alone proves none of these" AGENTS.md found nothing: ${chain.stderr}`);
+  assert.strictEqual(chain.stdout.trim().split('\n').length, 1,
+    'grep -n -F "a chain-green run alone proves none of these" AGENTS.md must print exactly one line');
+  assert.ok(chain.stdout.includes(POLL_BULLET),
+    'grep -n -F "a chain-green run alone proves none of these" AGENTS.md must print the bullet');
 });
 
 test('docs: the position pins search only the Ready reports section', () => {
