@@ -10888,15 +10888,38 @@ exec /usr/bin/git "\$@"
       assert.ok(started.every(at => at < deadline), 'no fetch starts after the deadline');
     }
     {
-      // Poll-deadline blocker 2: a reply that never lands inside the window cannot hold the
-      // poll past the deadline; the fetch timeout fires at the deadline.
-      const stalled = opts => new Promise((resolve, reject) => {
-        if (opts?.signal) opts.signal.addEventListener('abort', () => reject(opts.signal.reason), { once: true });
-        setTimeout(() => resolve([200, { update: { available: true, checkedAt: 'slow' } }]), 5_000);
+      // Deadline boundary: equality is refusal on both clock checks. A reply observed
+      // exactly at the deadline is refused, and a window that opens with zero budget
+      // issues no fetch; a <= on the accept check or a < 0 on the budget check would
+      // accept the one or issue the other, and this block fails on both weakenings.
+      const boundaryReply = async () => [200, { update: { available: true, checkedAt: 'at' } }];
+      let reads = 0;
+      const atDeadline = () => { reads++; return reads === 1 ? 0 : 10_000; };
+      assert.equal(await mut10PollUpdate(boundaryReply, 10_000, atDeadline, 0), null, 'a reply observed exactly at the deadline is refused');
+      let issued = 0;
+      let opened = 0;
+      const closedNow = () => { opened++; return opened === 1 ? 10_000 : 10_500; };
+      const spy = async () => { issued++; return [200, { update: { available: true } }]; };
+      assert.equal(await mut10PollUpdate(spy, 10_000, closedNow, 0), null, 'a zero-budget window gives up without fetching');
+      assert.equal(issued, 0, 'the closed window never called the fetch');
+    }
+    {
+      // Poll-deadline stall bounds, per request: the first reply answers inside the window,
+      // the second stalls, and its abort must beat the fake's give-up timer. The abort is
+      // armed for this fetch's own remaining budget (10 ms), the give-up for 3 s, so timer
+      // expiry order decides — a stale budget from the first request (10 s) or a missing
+      // signal lets the give-up win and the case fails. A paused event loop shifts both
+      // timers without inverting the order, so no wall-clock assert is needed here.
+      let calls = 0;
+      let reads = 0;
+      const now = () => { reads++; return [0, 9_000, 9_990][reads - 1] ?? 10_500; };
+      const fastReply = async () => [200, { update: { available: false, checkedAt: 'fast' } }];
+      const stallingReply = opts => new Promise((resolve, reject) => {
+        const giveUp = setTimeout(() => resolve([200, { update: { available: true, checkedAt: 'unsignalled' } }]), 3_000);
+        if (opts?.signal) opts.signal.addEventListener('abort', () => { clearTimeout(giveUp); reject(opts.signal.reason); }, { once: true });
       });
-      const t0 = Date.now();
-      await assert.rejects(mut10PollUpdate(stalled, Date.now() + 300, Date.now, 10), err => ['TimeoutError', 'AbortError'].includes(err?.name), 'the stalled reply rejects at the deadline');
-      assert.ok(Date.now() - t0 < 2_000, 'the stalled reply cannot hold the poll past the deadline');
+      const fetchJson = async opts => (++calls === 1 ? fastReply() : stallingReply(opts));
+      await assert.rejects(mut10PollUpdate(fetchJson, 10_000, now, 0), err => ['TimeoutError', 'AbortError'].includes(err?.name), 'the stalled second reply rejects at its own remaining budget');
     }
     {
       // Poll-deadline round 2: the fetch's timeout must be armed from the same clock read
