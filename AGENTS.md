@@ -220,7 +220,9 @@ Integration keeps linear history; never a merge commit.
    `gate_slot` acquire with class `suite` only as the step immediately before the full
    verified-chain run. While holding the queue head, run nothing but the chain. When acquire
    returns the GATE_SLOT_WAIT marker, report needs_you and end the turn without starting
-   other work. Evidence: ALAT-331 — turns 2 and 6 joined the queue before the commit and
+   other work.
+   After a provider error ends a turn, treat any gate-slot reservation as lost: the restart calls gate_slot acquire again and reports the GATE_SLOT_WAIT marker only from a reservation that this turn's own acquire holds.
+   Evidence: ALAT-331 — turns 2 and 6 joined the queue before the commit and
    parked in GATE_SLOT_WAIT (570.00 s and 497.73 s), and turn 3, the restart, held the head
    about 28 minutes while it did fix work, until the operator stopped it (1652.98 s).
 4. Re-run the full verified chain from Commands on the rebased branch; it must pass.

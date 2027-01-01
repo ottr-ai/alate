@@ -1261,6 +1261,38 @@ test('docs: the docs-only pins reject misplaced or partial copies', () => {
     'the complete step 4 copy still passes');
 });
 
+// ALAT-448: the provider-error gate-slot recovery sentence is pinned where the card
+// puts it, mirroring the section-scoped ALAT-439 pin. Step 3 of Merging changes is a
+// hard-wrapped numbered-list paragraph, so the position pin joins the section's lines
+// and collapses the wrap whitespace; the sentence itself sits on one line, byte-equal
+// to the card's Change text. Nothing scans the rest of the document, so an unrelated
+// section can neither fail nor satisfy the pin.
+const MERGING_ANCHOR = 'report needs_you and end the turn without starting other work.';
+const SLOT_SENTENCE = "After a provider error ends a turn, treat any gate-slot reservation as lost: the restart calls gate_slot acquire again and reports the GATE_SLOT_WAIT marker only from a reservation that this turn's own acquire holds.";
+
+function mergingChangesSection(lines) {
+  const start = lines.indexOf('## Merging changes');
+  assert.notEqual(start, -1, 'the Merging changes heading must exist in AGENTS.md');
+  const end = lines.findIndex((l, i) => i > start && l.startsWith('## '));
+  return lines.slice(start, end === -1 ? lines.length : end);
+}
+
+test('docs: the provider-error slot sentence follows the step-3 anchor with the card text', () => {
+  const section = mergingChangesSection(text(join(TOOL, 'AGENTS.md')).split('\n'));
+  const joined = section.join(' ').replace(/\s+/g, ' ');
+  const anchor = joined.indexOf(MERGING_ANCHOR);
+  assert.notEqual(anchor, -1, 'the step-3 anchor sentence must exist in the AGENTS.md Merging changes section');
+  assert.ok(joined.startsWith(` ${SLOT_SENTENCE}`, anchor + MERGING_ANCHOR.length),
+    'the sentence directly after the step-3 anchor must be the provider-error gate-slot recovery sentence, byte-equal to the card Change text');
+});
+
+test('docs: the acceptance grep prints the provider-error slot sentence', () => {
+  const r = spawnSync('grep', ['-n', 'gate-slot reservation as lost', 'AGENTS.md'], { cwd: TOOL, encoding: 'utf8' });
+  assert.strictEqual(r.status, 0, `grep -n "gate-slot reservation as lost" AGENTS.md found nothing: ${r.stderr}`);
+  assert.ok(r.stdout.includes(SLOT_SENTENCE),
+    'grep -n "gate-slot reservation as lost" AGENTS.md must print the sentence');
+});
+
 // ---- harness --------------------------------------------------------------
 
 let failed = 0;
